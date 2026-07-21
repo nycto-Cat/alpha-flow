@@ -1,4 +1,5 @@
-import { NavLink, Outlet, useLocation } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 
 const NAV: { to: string; label: string; end?: boolean }[] = [
   { to: "/", label: "工作台", end: true },
@@ -11,9 +12,30 @@ const NAV: { to: string; label: string; end?: boolean }[] = [
   { to: "/settings", label: "设置" },
 ];
 
+type FreshCat = {
+  category: string;
+  label: string;
+  status: string;
+  age_minutes: number | null;
+};
+
 export function AppShell() {
   const location = useLocation();
   const isChat = location.pathname.startsWith("/chat");
+  const [fresh, setFresh] = useState<FreshCat[]>([]);
+
+  useEffect(() => {
+    const load = () =>
+      void fetch("/api/freshness")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d?.categories) setFresh(d.categories);
+        })
+        .catch(() => undefined);
+    load();
+    const t = window.setInterval(load, 60_000);
+    return () => window.clearInterval(t);
+  }, []);
 
   return (
     <div className="flex h-full min-h-0 bg-base text-ink">
@@ -49,14 +71,50 @@ export function AppShell() {
       <div className="flex min-w-0 flex-1 flex-col">
         {!isChat ? (
           <header className="flex h-[var(--topbar-height)] items-center justify-between border-b border-line bg-panel px-5">
-            <div className="flex items-center gap-3 text-[12px] text-muted">
+            <div className="flex flex-wrap items-center gap-3 text-[12px] text-muted">
               <span className="uppercase tracking-[0.05em]">数据新鲜度</span>
-              <FreshDot label="行情" tone="muted" />
-              <FreshDot label="资讯" tone="muted" />
-              <FreshDot label="公告" tone="muted" />
-              <FreshDot label="基本面" tone="muted" />
+              {(fresh.length
+                ? fresh
+                : [
+                    { category: "quote", label: "行情", status: "muted", age_minutes: null },
+                    { category: "news", label: "资讯", status: "muted", age_minutes: null },
+                    {
+                      category: "announcement",
+                      label: "公告",
+                      status: "muted",
+                      age_minutes: null,
+                    },
+                    {
+                      category: "fundamental",
+                      label: "基本面",
+                      status: "muted",
+                      age_minutes: null,
+                    },
+                  ]
+              ).map((c) => (
+                <Link
+                  key={c.category}
+                  to="/plugins"
+                  className="inline-flex items-center gap-1.5 hover:text-ink"
+                  title="查看插件新鲜度"
+                >
+                  <FreshDot
+                    label={c.label}
+                    tone={
+                      c.status === "fresh"
+                        ? "fresh"
+                        : c.status === "stale"
+                          ? "stale"
+                          : c.status === "down"
+                            ? "down-source"
+                            : "muted"
+                    }
+                    age={c.age_minutes}
+                  />
+                </Link>
+              ))}
             </div>
-            <span className="font-num text-[12px] text-muted">M5</span>
+            <span className="font-num text-[12px] text-muted">M6</span>
           </header>
         ) : null}
         <main
@@ -76,9 +134,11 @@ export function AppShell() {
 function FreshDot({
   label,
   tone,
+  age,
 }: {
   label: string;
   tone: "fresh" | "stale" | "down-source" | "muted";
+  age?: number | null;
 }) {
   const color =
     tone === "fresh"
@@ -88,10 +148,13 @@ function FreshDot({
         : tone === "down-source"
           ? "bg-down-source"
           : "bg-muted";
+  const ageText =
+    age == null ? "" : age < 1 ? " · 刚刚" : ` · ${Math.round(age)} 分钟前`;
   return (
     <span className="inline-flex items-center gap-1.5">
       <span className={`h-1.5 w-1.5 rounded-full ${color}`} aria-hidden />
       {label}
+      <span className="text-[11px] opacity-80">{ageText}</span>
     </span>
   );
 }

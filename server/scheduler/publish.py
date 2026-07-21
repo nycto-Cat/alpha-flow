@@ -11,6 +11,7 @@ from server.core.guardrails import GateResult, check_banned_phrases, check_evide
 from server.core.stream import new_session_id
 from server.core.tools import ToolResult
 from server.plugins.notifier import notifier
+from server.plugins.notifier_plugin import mark_notifier_activity
 from server.services.sessions import add_message, ensure_session, update_summary
 from server.storage.db import get_session_factory
 from server.storage.models import JobRunLog, ProactiveMessage, ScheduledJob
@@ -120,6 +121,7 @@ async def publish_proactive(
                 },
             }
         )
+        mark_notifier_activity()
         return {"ok": False, "blocked": True, "reason": gate.reason, "message_id": mid}
 
     text = gate.sanitized_text or body
@@ -168,5 +170,6 @@ async def publish_proactive(
         },
     }
     await notifier.broadcast(event)
+    mark_notifier_activity()
     await append_run_log(job_id, status="pushed", message=title, detail={"message_id": mid})
     return {"ok": True, "blocked": False, "message_id": mid, "session_id": session_id}

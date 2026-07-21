@@ -152,39 +152,54 @@ async def job_news_ingest(job_id: str, **_kw: Any) -> dict[str, Any]:
 
 
 async def job_freshness_scan(job_id: str, **_kw: Any) -> dict[str, Any]:
+    from server.plugins.registry import collect_freshness, get_plugins
+
+    get_plugins()
     settings = get_settings()
     now = datetime.now(timezone.utc)
-    sources = [
-        ("alphaflow.demo.query_quote", "quote", settings.freshness_quote_min),
-        ("rss:demo", "news", settings.freshness_news_min),
-        ("announcement:demo", "announcement", settings.freshness_news_min),
-        ("alphaflow.demo.query_financials", "fundamental", settings.freshness_quote_min),
-    ]
-    factory = get_session_factory()
+    reports = collect_freshness()
     stale = 0
+    factory = get_session_factory()
     async with factory() as db:
-        for source, category, thr in sources:
-            # Demo: mark fresh with now; real plugins later via freshness()
-            status = "fresh"
-            row = await db.get(DataSourceStatus, source)
+        for fr in reports:
+            thr = (
+                settings.freshness_news_min
+                if fr.category in ("news", "announcement")
+                else settings.freshness_quote_min
+            )
+            status = fr.status
+            age = fr.age_minutes(now)
+            if status == "n/a":
+                status = "down"
+            elif age is not None and age > thr and status == "fresh":
+                status = "stale"
+            if status in ("stale", "down"):
+                stale += 1
+            row = await db.get(DataSourceStatus, fr.source)
             if row is None:
                 row = DataSourceStatus(
-                    source=source,
-                    category=category,
-                    last_success_at=now,
-                    last_data_asof=now,
+                    source=fr.source,
+                    category=fr.category,
+                    last_success_at=fr.last_success_at or now,
+                    last_data_asof=fr.last_data_asof or fr.last_success_at or now,
                     threshold_min=thr,
-                    status=status,
+                    status=status if status != "n/a" else "down",
+                    detail={"note": fr.detail},
                 )
                 db.add(row)
             else:
-                row.last_success_at = now
-                row.last_data_asof = now
+                row.category = fr.category
+                row.last_success_at = fr.last_success_at or row.last_success_at or now
+                row.last_data_asof = fr.last_data_asof or fr.last_success_at or now
                 row.threshold_min = thr
-                row.status = status
+                row.status = status if status != "n/a" else "down"
+                row.detail = {"note": fr.detail}
                 row.updated_at = now
         await db.commit()
-    body = f"【数据新鲜度巡检】已更新 {len(sources)} 个数据源状态；过期源 {stale} 个。"
+    body = (
+        f"【数据新鲜度巡检】已采集 {len(reports)} 个插件 freshness()；"
+        f"过期/不可用 {stale} 个。"
+    )
     return await publish_proactive(
         job_id=job_id,
         title="数据新鲜度巡检",

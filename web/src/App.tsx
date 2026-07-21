@@ -5,6 +5,7 @@ import { DashboardPage } from "./pages/DashboardPage";
 import { JobsPage } from "./pages/JobsPage";
 import { MemoryPage } from "./pages/MemoryPage";
 import { PlaceholderPage } from "./pages/PlaceholderPage";
+import { PluginsPage } from "./pages/PluginsPage";
 import { RolesPage } from "./pages/RolesPage";
 
 export default function App() {
@@ -17,7 +18,7 @@ export default function App() {
           <Route path="roles" element={<RolesPage />} />
           <Route path="memory" element={<MemoryPage />} />
           <Route path="research" element={<PlaceholderPage title="研究验证" />} />
-          <Route path="plugins" element={<PlaceholderPage title="插件" />} />
+          <Route path="plugins" element={<PluginsPage />} />
           <Route path="jobs" element={<JobsPage />} />
           <Route path="settings" element={<PlaceholderPage title="设置" />} />
           <Route path="*" element={<Navigate to="/" replace />} />

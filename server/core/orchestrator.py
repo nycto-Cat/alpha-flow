@@ -60,7 +60,7 @@ def _default_plan(task: str) -> list[OrchStep]:
     symbol = _guess_symbol(task)
     return [
         OrchStep(1, "拉取行情与均线", "data_analyst", "query_quote", {"symbol": symbol}),
-        OrchStep(2, "计算均线", "technical_analyst", "calc_simple_ma", {"symbol": symbol, "window": 10}),
+        OrchStep(2, "MACD 技术指标", "technical_analyst", "calc_macd", {"symbol": symbol}),
         OrchStep(3, "财务快照", "fundamental_researcher", "query_financials", {"symbol": symbol}),
         OrchStep(4, "舆情摘要", "sentiment_monitor", "probe_echo", {"payload": f"{symbol} sentiment demo"}),
     ]

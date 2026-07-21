@@ -13,9 +13,11 @@ from server.api.roles import router as roles_router
 from server.api.sessions import router as sessions_router
 from server.api.memory import router as memory_router
 from server.api.jobs import router as jobs_router
+from server.api.plugins import router as plugins_router
 from server.config import ConfigError, get_settings, reload_settings
 from server.core.model_provider import ModelProvider
 from server.core.roles import load_roles
+from server.plugins.registry import get_plugins
 from server.scheduler.manager import start_scheduler, stop_scheduler
 from server.storage.health import check_all_dependencies, init_all_storage, verify_dependencies_or_raise
 
@@ -27,6 +29,7 @@ async def lifespan(_app: FastAPI):
         await verify_dependencies_or_raise(settings)
         await init_all_storage(settings)
         load_roles(force=True)
+        get_plugins(force=True)
         await start_scheduler(settings)
     except ConfigError as exc:
         raise RuntimeError(str(exc)) from exc
@@ -53,6 +56,7 @@ app.include_router(sessions_router)
 app.include_router(roles_router)
 app.include_router(memory_router)
 app.include_router(jobs_router)
+app.include_router(plugins_router)
 
 
 @app.get("/api/health")
