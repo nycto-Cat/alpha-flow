@@ -209,17 +209,21 @@ async def job_freshness_scan(job_id: str, **_kw: Any) -> dict[str, Any]:
 
 
 async def job_factor_eval(job_id: str, **_kw: Any) -> dict[str, Any]:
-    # M5: placeholder until M6 factor tables; still emit gated proactive note
+    from server.research.factors import run_factor_eval_job
+
+    result = await run_factor_eval_job()
+    n = int(result.get("evaluations_written") or 0)
     body = (
-        "【因子评估】本期因子库数据未完全接入时，记录一次评估巡检心跳。"
-        "IC/ICIR/分层将在研究验证里程碑写入 factor_evaluation。"
+        f"【因子评估】已写入 {n} 条 factor_evaluation（IC/ICIR/分层/多空夏普/换手）。"
+        f"记录 ID：{', '.join(result.get('evaluation_ids') or [])}。"
     )
-    return await publish_proactive(
+    pub = await publish_proactive(
         job_id=job_id,
         title="因子评估巡检",
         body=body,
         role_id="quant_researcher",
     )
+    return {**pub, **result}
 
 
 async def job_weekly_evolution(job_id: str, **_kw: Any) -> dict[str, Any]:

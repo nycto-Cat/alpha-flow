@@ -286,9 +286,135 @@ class DataSourceStatus(Base):
     )
 
 
+class SelectionCase(Base):
+    __tablename__ = "selection_cases"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    stance: Mapped[str] = mapped_column(String(32), nullable=False, default="关注")
+    thesis: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    evidence_card_ids: Mapped[list[str]] = mapped_column(ARRAY(String), nullable=False, default=list)
+    factor_ids: Mapped[list[str]] = mapped_column(ARRAY(String), nullable=False, default=list)
+    backtest_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    risks: Mapped[list[str]] = mapped_column(ARRAY(String), nullable=False, default=list)
+    data_asof: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_by: Mapped[str] = mapped_column(String(64), nullable=False, default="strategy_manager")
+    session_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    review_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class Factor(Base):
+    __tablename__ = "factors"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    category: Mapped[str] = mapped_column(String(64), nullable=False, default="momentum")
+    formula: Mapped[str | None] = mapped_column(Text, nullable=True)
+    universe: Mapped[str] = mapped_column(String(128), nullable=False, default="CSI300")
+    frequency: Mapped[str] = mapped_column(String(32), nullable=False, default="daily")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="unevaluated")
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class FactorEvaluation(Base):
+    __tablename__ = "factor_evaluations"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    factor_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("factors.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    start_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    end_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    ic: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    icir: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    ic_win_rate: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    layer_annual: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    long_short_sharpe: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    turnover: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    ic_series: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class Backtest(Base):
+    __tablename__ = "backtests"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(256), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    params: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    start_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    end_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    universe: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    factor_ids: Mapped[list[str]] = mapped_column(ARRAY(String), nullable=False, default=list)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class BacktestResult(Base):
+    __tablename__ = "backtest_results"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    backtest_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("backtests.id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    annual_return: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    sharpe: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    max_drawdown: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    win_rate: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    profit_loss_ratio: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    turnover: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    monthly_returns: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+
+
+class BacktestEquity(Base):
+    __tablename__ = "backtest_equity"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    backtest_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("backtests.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    date: Mapped[str] = mapped_column(String(16), nullable=False)
+    equity: Mapped[float] = mapped_column(Float, nullable=False)
+    drawdown: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+
+
+class BacktestTrade(Base):
+    __tablename__ = "backtest_trades"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    backtest_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("backtests.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    date: Mapped[str] = mapped_column(String(16), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    side: Mapped[str] = mapped_column(String(16), nullable=False)
+    quantity: Mapped[float] = mapped_column(Float, nullable=False, default=0)
+    price: Mapped[float] = mapped_column(Float, nullable=False, default=0)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+
+
 Index("ix_knowledge_items_ingested_at", KnowledgeItem.ingested_at.desc())
 Index("ix_analysis_cards_created_at", AnalysisCard.created_at.desc())
 Index("ix_episodic_created_at", EpisodicMemory.created_at.desc())
 Index("ix_proactive_messages_created_at", ProactiveMessage.created_at.desc())
 Index("ix_job_run_logs_created_at", JobRunLog.created_at.desc())
+Index("ix_selection_cases_created_at", SelectionCase.created_at.desc())
+Index("ix_factor_evaluations_created_at", FactorEvaluation.created_at.desc())
+Index("ix_backtests_created_at", Backtest.created_at.desc())
 

@@ -1,4 +1,5 @@
-import { Badge, Banner, Button, Card } from "../../components/ui";
+import { useEffect, useState, type ReactNode } from "react";
+import { Badge, Banner, Button, Card, Drawer } from "../../components/ui";
 import type { TraceState, UiMessage } from "../../hooks/useSessionChat";
 
 export const ROLE_META: Record<
@@ -15,8 +16,22 @@ export const ROLE_META: Record<
   sentiment_monitor: { label: "舆情监控员", bar: "bg-info", avatar: "舆" },
 };
 
+const STRATEGY_HINTS = ["策略回测", "回测年化", "组合建议", "仓位建议"];
+
 function meta(role?: string | null) {
   return ROLE_META[role || ""] || ROLE_META.agent;
+}
+
+function hasStrategyHint(text: string) {
+  return STRATEGY_HINTS.some((h) => text.includes(h));
+}
+
+function showUntestedBadge(m: UiMessage) {
+  const p = m.payload || {};
+  if (p.backtest_id) return false;
+  if (p.backtest_status === "untested") return true;
+  if (p.is_strategy || p.is_selection) return true;
+  return hasStrategyHint(m.content || "");
 }
 
 export function MessagePane({
@@ -27,6 +42,7 @@ export function MessagePane({
   onSend,
   onAbort,
   onRegenerate,
+  onOpenEvidence,
 }: {
   messages: UiMessage[];
   streaming: boolean;
@@ -35,6 +51,7 @@ export function MessagePane({
   onSend: (text: string) => void;
   onAbort: () => void;
   onRegenerate: () => void;
+  onOpenEvidence?: (caseId: string) => void;
 }) {
   return (
     <section className="flex min-w-0 flex-1 flex-col bg-base">
@@ -98,6 +115,12 @@ export function MessagePane({
             );
           }
           const rm = meta(m.agent_role);
+          const caseId = m.payload?.selection_case_id
+            ? String(m.payload.selection_case_id)
+            : null;
+          const stale = Boolean(m.payload?.data_stale) || m.content.startsWith("⚠️ 数据可能过期");
+          const untested = showUntestedBadge(m);
+
           return (
             <div key={m.id} className="flex gap-3">
               <div
@@ -108,9 +131,24 @@ export function MessagePane({
               </div>
               <div className={`w-1 shrink-0 rounded-full ${rm.bar}`} />
               <div className="min-w-0 flex-1">
-                <div className="mb-1 flex items-center gap-2">
+                {stale ? (
+                  <div className="mb-2">
+                    <Banner tone="warn">数据可能过期</Banner>
+                  </div>
+                ) : null}
+                <div className="mb-1 flex flex-wrap items-center gap-2">
                   <span className="text-[12px] font-medium text-accent">{rm.label}</span>
                   {m.streaming ? <Badge tone="info">生成中</Badge> : null}
+                  {untested && !m.streaming ? <Badge tone="muted">未回测</Badge> : null}
+                  {caseId && !m.streaming ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => onOpenEvidence?.(caseId)}
+                    >
+                      查看证据链
+                    </Button>
+                  ) : null}
                 </div>
                 <div className="whitespace-pre-wrap text-[14px] leading-relaxed text-ink">
                   {m.content}
@@ -292,5 +330,108 @@ export function TracePane({
         ) : null}
       </div>
     </aside>
+  );
+}
+
+/** Evidence-chain drawer used from chat "查看证据链". */
+export function EvidenceCaseDrawer({
+  caseId,
+  onClose,
+}: {
+  caseId: string | null;
+  onClose: () => void;
+}) {
+  const [detail, setDetail] = useState<any | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!caseId) {
+      setDetail(null);
+      return;
+    }
+    setErr(null);
+    void (async () => {
+      const res = await fetch(`/api/research/cases/${caseId}`);
+      if (!res.ok) throw new Error(await res.text());
+      setDetail(await res.json());
+    })().catch((e: Error) => setErr(e.message));
+  }, [caseId]);
+
+  const layers = detail?.completeness?.layers || {};
+
+  return (
+    <Drawer
+      open={!!caseId}
+      title={detail ? `证据链 · ${detail.symbol}` : "证据链"}
+      onClose={onClose}
+      width={460}
+    >
+      {err ? <Banner tone="up">{err}</Banner> : null}
+      {!detail && !err ? <p className="text-[13px] text-muted">加载中…</p> : null}
+      {detail ? (
+        <div className="space-y-3">
+          {(
+            [
+              ["结论", layers.conclusion, <p key="c" className="text-[14px] text-ink"><Badge tone="accent">{detail.stance}</Badge> {detail.symbol}</p>],
+              ["逻辑", layers.thesis, <p key="t" className="whitespace-pre-wrap text-[13px] text-ink">{detail.thesis}</p>],
+              [
+                "证据卡片",
+                layers.evidence_cards,
+                <ul key="e" className="space-y-1 text-[12px] text-ink">
+                  {(detail.evidence_cards || []).map((c: any) => (
+                    <li key={c.id}>{c.missing ? `缺失 ${c.id}` : c.title}</li>
+                  ))}
+                </ul>,
+              ],
+              [
+                "因子",
+                layers.factors,
+                layers.factors ? (
+                  <ul key="f" className="text-[13px] text-ink">
+                    {(detail.factors || []).map((f: any) => (
+                      <li key={f.id}>{f.name || f.id}</li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p key="fm" className="text-[12px] text-muted">本环节缺失：支撑因子</p>
+                ),
+              ],
+              [
+                "回测",
+                layers.backtest,
+                layers.backtest ? (
+                  <p key="b" className="text-[13px] text-ink">{detail.backtest?.name || detail.backtest_id}</p>
+                ) : (
+                  <p key="bm" className="text-[12px] text-muted">本环节缺失：回测记录（未回测）</p>
+                ),
+              ],
+              [
+                "风险",
+                layers.risks,
+                <ul key="r" className="list-disc pl-4 text-[13px] text-ink">
+                  {(detail.risks || []).map((r: string, i: number) => (
+                    <li key={i}>{r}</li>
+                  ))}
+                </ul>,
+              ],
+            ] as [string, boolean, ReactNode][]
+          ).map(([title, ok, body]) => (
+            <section
+              key={title}
+              className={[
+                "rounded-[8px] border px-3 py-3",
+                ok ? "border-line bg-elevated" : "border-line/60 bg-base opacity-70",
+              ].join(" ")}
+            >
+              <h3 className="mb-2 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted">
+                {title}
+                {!ok ? <span className="ml-2 text-warn">缺失</span> : null}
+              </h3>
+              {ok ? body : <p className="text-[12px] text-muted">本环节缺失</p>}
+            </section>
+          ))}
+        </div>
+      ) : null}
+    </Drawer>
   );
 }

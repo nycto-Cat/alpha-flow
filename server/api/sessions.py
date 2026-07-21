@@ -156,8 +156,37 @@ async def _handle_stream_event(session_id: str, event: dict[str, Any], token_buf
             logger.exception("failed to persist analysis card")
         return
 
+    if etype == EventType.CASE_NEW.value:
+        case = payload.get("case") or {}
+        await add_message(
+            session_id,
+            role="event",
+            content=f"选股案例 {case.get('symbol') or ''} · {case.get('stance') or ''}",
+            event_type=etype,
+            payload=payload,
+        )
+        return
+
     if etype == EventType.DONE.value:
         status = str(payload.get("status") or "ok")
+        # Attach research meta onto a durable event so reload restores chat badges
+        if any(
+            payload.get(k) is not None
+            for k in (
+                "selection_case_id",
+                "backtest_status",
+                "data_stale",
+                "is_selection",
+                "is_strategy",
+            )
+        ):
+            await add_message(
+                session_id,
+                role="event",
+                content="研究验证元数据",
+                event_type="research_meta",
+                payload=payload,
+            )
         if status in ("ok", "veto_exhausted", "aborted"):
             try:
                 await episodic_mem.summarize_session(session_id)

@@ -40,6 +40,54 @@ export type TraceState = {
   cards: Array<{ id: string; title: string; symbol?: string }>;
 };
 
+function applyResearchMeta(messages: UiMessage[], meta: Record<string, unknown>): UiMessage[] {
+  // Attach to the latest strategy_manager (or last assistant) bubble
+  let target = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m.role === "assistant" && (m.agent_role === "strategy_manager" || target < 0)) {
+      target = i;
+      if (m.agent_role === "strategy_manager") break;
+    }
+  }
+  if (target < 0) return messages;
+  return messages.map((m, i) =>
+    i === target
+      ? {
+          ...m,
+          payload: {
+            ...(m.payload || {}),
+            ...meta,
+          },
+        }
+      : m,
+  );
+}
+
+function hydrateResearchMeta(messages: UiMessage[]): UiMessage[] {
+  let meta: Record<string, unknown> | null = null;
+  for (const m of messages) {
+    if (m.event_type === "research_meta" && m.payload) {
+      meta = m.payload;
+    }
+    if (m.event_type === "case_new") {
+      const c = (m.payload?.case || {}) as Record<string, unknown>;
+      meta = {
+        ...(meta || {}),
+        selection_case_id: c.id,
+        backtest_id: c.backtest_id ?? null,
+        backtest_status: c.backtest_id ? "tested" : "untested",
+        is_selection: true,
+      };
+    }
+  }
+  if (!meta) return messages;
+  return applyResearchMeta(
+    messages.filter((m) => m.event_type !== "research_meta"),
+    meta,
+  );
+}
+
 function toUi(msg: ChatMessage): UiMessage {
   return {
     id: msg.id,
@@ -87,7 +135,7 @@ export function useSessionChat() {
   const loadSession = useCallback(async (id: string) => {
     const detail = await getSession(id);
     setSessionId(id);
-    setMessages(detail.messages.map(toUi));
+    setMessages(hydrateResearchMeta(detail.messages.map(toUi)));
     setTrace({ steps: [], tools: [], cards: [] });
     typewriter.reset();
     streamMsgIdRef.current = null;
@@ -260,6 +308,19 @@ export function useSessionChat() {
           }
           break;
         }
+        case "case_new": {
+          const c = (payload.case || {}) as Record<string, unknown>;
+          setMessages((prev) =>
+            applyResearchMeta(prev, {
+              selection_case_id: c.id,
+              backtest_id: c.backtest_id ?? null,
+              backtest_status: c.backtest_id ? "tested" : "untested",
+              is_selection: true,
+              data_stale: Boolean((c.meta as { data_stale?: boolean } | undefined)?.data_stale),
+            }),
+          );
+          break;
+        }
         case "error":
           setError(String(payload.message || "error"));
           setStreaming(false);
@@ -269,6 +330,16 @@ export function useSessionChat() {
           setStreaming(false);
           typewriter.flush();
           streamMsgIdRef.current = null;
+          setMessages((prev) =>
+            applyResearchMeta(prev, {
+              selection_case_id: payload.selection_case_id,
+              backtest_id: payload.backtest_id,
+              backtest_status: payload.backtest_status,
+              data_stale: payload.data_stale,
+              is_selection: payload.is_selection,
+              is_strategy: payload.is_strategy,
+            }),
+          );
           void refreshSessions();
           break;
         default:

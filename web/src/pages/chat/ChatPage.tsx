@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { useSessionChat } from "../../hooks/useSessionChat";
-import { MessagePane, TracePane } from "./MessagePane";
+import { EvidenceCaseDrawer, MessagePane, TracePane } from "./MessagePane";
 import { SessionList } from "./SessionList";
 
 export function ChatPage() {
   const chat = useSessionChat();
   const [traceOpen, setTraceOpen] = useState(true);
+  const [evidenceCaseId, setEvidenceCaseId] = useState<string | null>(null);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -32,11 +33,16 @@ export function ChatPage() {
         onSend={(text) => void chat.sendChat(text)}
         onAbort={chat.abort}
         onRegenerate={() => void chat.regenerate()}
+        onOpenEvidence={(caseId) => setEvidenceCaseId(caseId)}
       />
       <TracePane
         open={traceOpen}
         onToggle={() => setTraceOpen((v) => !v)}
         trace={chat.trace}
+      />
+      <EvidenceCaseDrawer
+        caseId={evidenceCaseId}
+        onClose={() => setEvidenceCaseId(null)}
       />
     </div>
   );

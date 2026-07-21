@@ -30,6 +30,7 @@ class EventType(StrEnum):
     ROLE_END = "role_end"
     RISK_GATE = "risk_gate"
     CARD_NEW = "card_new"
+    CASE_NEW = "case_new"
     STAGE_CONCLUSION = "stage_conclusion"
     ERROR = "error"
     DONE = "done"
@@ -178,11 +179,19 @@ def error_event(session_id: str | None, message: str, *, code: str = "error") ->
     )
 
 
-def done_event(session_id: str, *, status: str = "ok") -> StreamEvent:
+def done_event(
+    session_id: str,
+    *,
+    status: str = "ok",
+    meta: dict[str, Any] | None = None,
+) -> StreamEvent:
+    payload: dict[str, Any] = {"status": status}
+    if meta:
+        payload.update(meta)
     return StreamEvent(
         type=EventType.DONE,
         session_id=session_id,
-        payload={"status": status},
+        payload=payload,
     )
 
 
@@ -195,6 +204,18 @@ def card_new_event(
         type=EventType.CARD_NEW,
         session_id=session_id,
         payload={"card": card},
+    )
+
+
+def case_new_event(
+    session_id: str,
+    *,
+    case: dict[str, Any],
+) -> StreamEvent:
+    return StreamEvent(
+        type=EventType.CASE_NEW,
+        session_id=session_id,
+        payload={"case": case},
     )
 
 

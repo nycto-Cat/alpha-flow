@@ -13,12 +13,14 @@ from uuid import uuid4
 
 from server.config import Settings, get_settings
 from server.core import stream as se
-from server.core.guardrails import GateResult, check_numbers, run_risk_gate
+from server.core.guardrails import SELECTION_HINTS, STRATEGY_HINTS, GateResult, check_numbers, run_risk_gate
 from server.core.model_provider import ModelProvider, ModelProviderError
 from server.core.roles import RoleDef, get_role, load_roles
 from server.core.stream import StreamEvent
 from server.core.tools import ToolResult, run_tool, summarize_for_llm
 from server.memory.retriever import format_context_for_llm
+from server.research import cases as case_svc
+from server.research import freshness as fresh_svc
 
 DemoMode = Literal["fabricate_numbers", "missing_evidence"] | None
 
@@ -269,6 +271,7 @@ async def run_orchestrator(
         # ---- Risk gate loop ----
         veto_round = 0
         final_text = draft
+        gate: GateResult | None = None
         # Happy path: if LLM invented figures, fall back to tool-only draft (code enforced)
         if demo is None and check_numbers(final_text, tool_results):
             final_text = _deterministic_draft(task, tool_results)
@@ -357,7 +360,62 @@ async def run_orchestrator(
         if card is not None:
             yield se.card_new_event(sid, card=card)
 
-        yield se.done_event(sid, status="ok")
+        # SelectionCase on successful stock research with evidence (plan §7.1)
+        case_payload: dict[str, Any] | None = None
+        data_stale = any(i.code == "freshness" for i in ((gate.issues if gate else []) or []))
+        try:
+            stale_scan = await fresh_svc.list_source_status()
+            if stale_scan.get("any_stale"):
+                data_stale = True
+        except Exception:  # noqa: BLE001
+            pass
+
+        is_selection = any(h in final_text for h in SELECTION_HINTS) or card is not None
+        is_strategy = any(h in final_text for h in STRATEGY_HINTS)
+        if card is not None and demo != "missing_evidence" and is_selection:
+            asof = datetime.now(timezone.utc)
+            if tool_results:
+                asof = min(
+                    (t.data_asof if t.data_asof.tzinfo else t.data_asof.replace(tzinfo=timezone.utc))
+                    for t in tool_results
+                )
+            risks = [
+                "研究辅助结论，不构成投资建议",
+                "请结合自身风险承受能力独立判断",
+            ]
+            if data_stale:
+                risks.insert(0, "引用数据可能过期，请核对最新行情与资讯")
+            try:
+                case_payload = await case_svc.create_selection_case(
+                    symbol=str(card.get("symbol") or _guess_symbol(task)),
+                    stance=str(card.get("view") or "关注"),
+                    thesis=(final_text[:800] if final_text else str(card.get("excerpt") or "")),
+                    evidence_card_ids=list(evidence_ids),
+                    factor_ids=[],
+                    backtest_id=None,
+                    risks=risks,
+                    data_asof=asof,
+                    created_by="strategy_manager",
+                    session_id=sid,
+                    meta={"task": task[:200], "data_stale": data_stale},
+                )
+                yield se.case_new_event(sid, case=case_payload)
+            except Exception:  # noqa: BLE001
+                case_payload = None
+
+        done_meta = {
+            "selection_case_id": (case_payload or {}).get("id"),
+            "backtest_id": (case_payload or {}).get("backtest_id"),
+            "backtest_status": (
+                "tested"
+                if (case_payload or {}).get("backtest_id")
+                else ("untested" if (is_selection or is_strategy) else None)
+            ),
+            "data_stale": data_stale,
+            "is_selection": is_selection,
+            "is_strategy": is_strategy,
+        }
+        yield se.done_event(sid, status="ok", meta=done_meta)
 
     except ModelProviderError as exc:
         yield se.error_event(sid, str(exc), code="llm_error")

@@ -37,6 +37,10 @@ SELECTION_HINTS = [
 
 STRATEGY_HINTS = ["策略回测", "回测年化", "组合建议", "仓位建议"]
 
+FACTOR_HINTS = ["因子IC", "ICIR", "分层收益", "因子有效", "因子衰减", "多空夏普"]
+
+_EVAL_ID_RE = re.compile(r"(?:factor_evaluation|evaluation_id|评估记录)[:\s#]*([0-9a-fA-F]{8,})")
+
 _NUMBER_RE = re.compile(
     r"(?<![A-Za-z_])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?"
 )
@@ -274,6 +278,28 @@ def check_evidence_chain(
     return issues
 
 
+def check_factor_citation(
+    text: str,
+    *,
+    factor_evaluation_ids: list[str] | None = None,
+) -> list[GateIssue]:
+    """Quant factor conclusions must cite factor_evaluation records (plan §7.2)."""
+    if not any(h in text for h in FACTOR_HINTS):
+        return []
+    cited = list(factor_evaluation_ids or [])
+    if not cited:
+        cited = _EVAL_ID_RE.findall(text or "")
+    if cited:
+        return []
+    return [
+        GateIssue(
+            code="factor_evaluation",
+            message="量化因子结论缺少 factor_evaluation 评估记录引用",
+            severity="veto",
+        )
+    ]
+
+
 def check_banned_phrases(text: str) -> tuple[list[GateIssue], str]:
     sanitized = text
     issues: list[GateIssue] = []
@@ -334,6 +360,7 @@ async def run_risk_gate(
     tool_results: list[ToolResult],
     evidence_card_ids: list[str] | None = None,
     backtest_id: str | None = None,
+    factor_evaluation_ids: list[str] | None = None,
     settings: Settings | None = None,
     provider: ModelProvider | None = None,
     skip_llm: bool = False,
@@ -350,6 +377,7 @@ async def run_risk_gate(
     # warns, still pass code gate but annotate.
     issues.extend(fresh)
     issues.extend(check_evidence_chain(text, evidence_card_ids=evidence_card_ids, backtest_id=backtest_id))
+    issues.extend(check_factor_citation(text, factor_evaluation_ids=factor_evaluation_ids))
     wording_issues, sanitized = check_banned_phrases(text)
     issues.extend(wording_issues)
 
