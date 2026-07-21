@@ -133,6 +133,7 @@ class Settings(BaseSettings):
             "llm_base_url": self.llm_base_url,
             "llm_model": self.llm_model,
             "embed_model": self.embed_model,
+            "max_iterations": self.max_iterations,
             "host": self.host,
             "port": self.port,
             "web_port": self.web_port,

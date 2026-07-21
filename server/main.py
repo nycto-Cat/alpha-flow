@@ -9,7 +9,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from server.api.sessions import router as sessions_router
 from server.config import ConfigError, get_settings, reload_settings
+from server.core.model_provider import ModelProvider
 from server.storage.health import check_all_dependencies, init_all_storage, verify_dependencies_or_raise
 
 
@@ -20,8 +22,6 @@ async def lifespan(_app: FastAPI):
         await verify_dependencies_or_raise(settings)
         await init_all_storage(settings)
     except ConfigError as exc:
-        # Allow process to start only after deps are OK in normal CLI start;
-        # if somehow launched without check, surface clearly.
         raise RuntimeError(str(exc)) from exc
     yield
 
@@ -41,16 +41,25 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(sessions_router)
+
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     settings = get_settings()
     statuses = await check_all_dependencies(settings)
     all_ok = all(s.ok for s in statuses)
+    llm_ok, llm_err = await ModelProvider(settings).healthcheck()
     body = {
         "status": "ok" if all_ok else "degraded",
         "config": settings.summary(),
         "dependencies": [s.to_dict() for s in statuses],
+        "llm": {
+            "ok": llm_ok,
+            "base_url": settings.llm_base_url,
+            "model": settings.llm_model,
+            "error": llm_err,
+        },
     }
     if not all_ok:
         return JSONResponse(status_code=503, content=body)
@@ -59,4 +68,9 @@ async def health() -> dict[str, Any]:
 
 @app.get("/")
 async def root() -> dict[str, str]:
-    return {"service": "alphaflow-api", "docs": "/docs", "health": "/api/health"}
+    return {
+        "service": "alphaflow-api",
+        "docs": "/docs",
+        "health": "/api/health",
+        "ws_session": "/ws/session",
+    }
