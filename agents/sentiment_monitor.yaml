@@ -4,7 +4,7 @@ builtin: true
 description: 新闻/公告/异动监控与摘要；只报事实与情绪打分，不给买卖建议。
 system_prompt_file: prompts/sentiment_monitor.md
 model: null
-allowed_tools: [probe_echo, query_quote]
+allowed_tools: [query_news, query_quote]
 memory_policy:
   read: [working, knowledge]
   write: []

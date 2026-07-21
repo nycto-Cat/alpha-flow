@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from server.core.tools import ToolResult, query_financials, query_quote
+from server.core.tools import ToolResult, query_financials
 from server.plugins.base import AlphaFlowPlugin, FreshnessReport, PluginSpec, Tool, ToolHandler
 
 
@@ -20,73 +20,6 @@ def _stub_result(name: str, message: str, source: str) -> ToolResult:
         source=source,
         data_asof=_now(),
     )
-
-
-class QlibBridgePlugin(AlphaFlowPlugin):
-    spec = PluginSpec(
-        name="qlib_bridge",
-        version="0.1.0",
-        category="data",
-        description="行情/数据集桥接（对接已有 Qlib）",
-        env_keys=["QLIB_DATA_DIR"],
-        status="stub",
-    )
-
-    def tools(self) -> list[Tool]:
-        return [
-            Tool(
-                name="list_instruments",
-                description="列出 Qlib 股票池标的（stub）。",
-                parameters={"type": "object", "properties": {}, "required": []},
-            ),
-            Tool(
-                name="query_kline",
-                description="查询 K 线（stub，当前回落本地演示行情）。",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "symbol": {"type": "string"},
-                        "freq": {"type": "string", "default": "day"},
-                    },
-                    "required": ["symbol"],
-                },
-            ),
-        ]
-
-    def handlers(self) -> dict[str, ToolHandler]:
-        def list_instruments(**_kw: Any) -> ToolResult:
-            return _stub_result(
-                "list_instruments",
-                "qlib_bridge stub：请配置 QLIB_DATA_DIR 后接入真实股票池",
-                "plugin.qlib_bridge.list_instruments",
-            )
-
-        def query_kline(symbol: str = "600519", **_kw: Any) -> ToolResult:
-            # Fallback to local demo quote bars while stub
-            q = query_quote(symbol)
-            return ToolResult(
-                data={"symbol": symbol, "bars_preview": (q.data.get("bars") or [])[-5:], "stub": True},
-                summary=f"{symbol} K 线 stub（演示末 5 根）：{q.summary}",
-                source="plugin.qlib_bridge.query_kline",
-                data_asof=q.data_asof,
-            )
-
-        return {"list_instruments": list_instruments, "query_kline": query_kline}
-
-    def healthcheck(self) -> bool:
-        return True  # skeleton always answers
-
-    def freshness(self) -> FreshnessReport:
-        now = _now()
-        # Stub serves local demo quote bars — treat as fresh for monitoring demos
-        return FreshnessReport(
-            source="plugin.qlib_bridge",
-            category="quote",
-            last_success_at=now,
-            last_data_asof=now,
-            status="fresh",
-            detail="stub：本地演示行情；配置 QLIB_DATA_DIR 后接真实 Qlib",
-        )
 
 
 class TushareBridgePlugin(AlphaFlowPlugin):
@@ -129,55 +62,6 @@ class TushareBridgePlugin(AlphaFlowPlugin):
             category="fundamental",
             status="down" if miss else "stale",
             detail="缺少 TUSHARE_TOKEN" if miss else "planned：未接生产接口",
-        )
-
-
-class AkshareBridgePlugin(AlphaFlowPlugin):
-    spec = PluginSpec(
-        name="akshare_bridge",
-        version="0.0.1",
-        category="data",
-        description="免费行情/宏观补充",
-        env_keys=[],
-        status="planned",
-    )
-
-    def tools(self) -> list[Tool]:
-        return [
-            Tool(
-                name="query_macro",
-                description="查询宏观指标（planned）。",
-                parameters={"type": "object", "properties": {"name": {"type": "string"}}, "required": []},
-            ),
-            Tool(
-                name="query_index",
-                description="查询指数行情（planned）。",
-                parameters={
-                    "type": "object",
-                    "properties": {"code": {"type": "string"}},
-                    "required": ["code"],
-                },
-            ),
-        ]
-
-    def handlers(self) -> dict[str, ToolHandler]:
-        def query_macro(name: str = "CPI", **_kw: Any) -> ToolResult:
-            return _stub_result("query_macro", f"akshare planned：宏观 {name} 未接入", "plugin.akshare_bridge")
-
-        def query_index(code: str = "000001", **_kw: Any) -> ToolResult:
-            return _stub_result("query_index", f"akshare planned：指数 {code} 未接入", "plugin.akshare_bridge")
-
-        return {"query_macro": query_macro, "query_index": query_index}
-
-    def healthcheck(self) -> bool:
-        return False
-
-    def freshness(self) -> FreshnessReport:
-        return FreshnessReport(
-            source="plugin.akshare_bridge",
-            category="quote",
-            status="down",
-            detail="planned",
         )
 
 

@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     risk_gate_enabled: bool = Field(default=True, alias="ALPHAFLOW_RISK_GATE_ENABLED")
     number_check_enabled: bool = Field(default=True, alias="ALPHAFLOW_NUMBER_CHECK_ENABLED")
 
+    # Demo tools (query_quote / calc_simple_ma / probe_echo) — off by default
+    demo_tools: bool = Field(default=False, alias="ALPHAFLOW_DEMO_TOOLS")
+
     # Plugin placeholders
     tushare_token: str = Field(default="", alias="TUSHARE_TOKEN")
     qlib_data_dir: str = Field(default="", alias="QLIB_DATA_DIR")
@@ -146,6 +149,7 @@ class Settings(BaseSettings):
             "timezone": self.timezone,
             "scheduler_enabled": self.scheduler_enabled,
             "risk_gate_enabled": self.risk_gate_enabled,
+            "demo_tools": self.demo_tools,
         }
 
 

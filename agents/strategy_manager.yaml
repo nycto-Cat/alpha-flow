@@ -4,7 +4,7 @@ builtin: true
 description: 接收用户任务、拆解执行计划、调度专家角色并汇总结论；唯一可与用户直接对话的内置角色。
 system_prompt_file: prompts/strategy_manager.md
 model: null
-allowed_tools: [query_quote, calc_simple_ma, query_financials, probe_echo]
+allowed_tools: [query_quote, query_kline, query_financials, query_news, query_macro]
 memory_policy:
   read: [working, cards, graph, knowledge]
   write: [cards]

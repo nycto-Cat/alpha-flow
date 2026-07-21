@@ -5,8 +5,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
+
+# Demo tools required for agent_loop acceptance (query_quote / probe_echo)
+os.environ["ALPHAFLOW_DEMO_TOOLS"] = "true"
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))

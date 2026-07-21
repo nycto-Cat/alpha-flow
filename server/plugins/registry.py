@@ -8,16 +8,16 @@ from typing import Any
 
 from server.config import get_settings
 from server.plugins.base import AlphaFlowPlugin, FreshnessReport
+from server.plugins.akshare_bridge import AkshareBridgePlugin
 from server.plugins.factor_toolkit import FactorToolkitPlugin
 from server.plugins.notifier_plugin import NotifierPlugin
+from server.plugins.qlib_bridge import QlibBridgePlugin
 from server.plugins.stubs import (
-    AkshareBridgePlugin,
     AnnouncementCrawlerPlugin,
     BacktestEnginePlugin,
     BrokerGatewayPlugin,
     MarketSentimentPlugin,
     PaperTradingPlugin,
-    QlibBridgePlugin,
     RssNewsPlugin,
     TushareBridgePlugin,
     ValuationPlugin,
@@ -31,13 +31,13 @@ _PLUGINS: list[AlphaFlowPlugin] | None = None
 
 def _build_plugins() -> list[AlphaFlowPlugin]:
     return [
-        QlibBridgePlugin(),
         TushareBridgePlugin(),
         AkshareBridgePlugin(),
         AnnouncementCrawlerPlugin(),
         RssNewsPlugin(),
         MarketSentimentPlugin(),
         TechIndicatorsPlugin(),
+        QlibBridgePlugin(),  # research dataset (compute) — not realtime quote
         FactorToolkitPlugin(),
         ValuationPlugin(),
         BacktestEnginePlugin(),
@@ -50,6 +50,9 @@ def _build_plugins() -> list[AlphaFlowPlugin]:
 def get_plugins(*, force: bool = False) -> list[AlphaFlowPlugin]:
     global _PLUGINS
     if _PLUGINS is None or force:
+        from server.core.tools import sync_demo_tools
+
+        sync_demo_tools()
         _PLUGINS = _build_plugins()
         sync_tools_from_plugins(_PLUGINS)
     return _PLUGINS
@@ -66,6 +69,7 @@ def sync_tools_from_plugins(plugins: list[AlphaFlowPlugin] | None = None) -> Non
     """Register plugin handlers + OpenAI schemas into server.core.tools."""
     from server.core import tools as tools_mod
 
+    tools_mod.sync_demo_tools()
     plugins = plugins or get_plugins()
     for p in plugins:
         if not p.spec.enabled_by_default and p.spec.status == "planned":
@@ -103,12 +107,13 @@ def _env_map() -> dict[str, str]:
 def plugin_public_dict(p: AlphaFlowPlugin) -> dict[str, Any]:
     env = _env_map()
     missing = p.missing_env(env)
-    fr = p.freshness()
     healthy: bool | None
     try:
         healthy = p.healthcheck()
     except Exception:  # noqa: BLE001
         healthy = False
+    # freshness after healthcheck so active plugins can refresh scrape timestamps
+    fr = p.freshness()
     return {
         "name": p.spec.name,
         "version": p.spec.version,

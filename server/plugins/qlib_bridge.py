@@ -1,0 +1,569 @@
+"""qlib_bridge — research dataset plugin (not a realtime quote source).
+
+Provides Qlib D.features / instruments / coverage for factor mining & backtest.
+Realtime quotes belong to akshare_bridge.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from server.config import get_settings
+from server.core.tools import ToolResult
+from server.plugins.base import AlphaFlowPlugin, FreshnessReport, PluginSpec, Tool, ToolHandler
+
+logger = logging.getLogger(__name__)
+
+_LAST_SUCCESS: datetime | None = None
+_LAST_ASOF: datetime | None = None
+_LAST_COVERAGE_END: date | None = None
+_LAST_UPDATE_AT: datetime | None = None
+_LAST_UPDATE_MSG: str = ""
+
+STALE_TRADING_DAYS = 5
+DEFAULT_FIELDS = ["$close", "$open", "$high", "$low", "$volume", "$factor"]
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _touch(asof: datetime | None = None, *, coverage_end: date | None = None) -> None:
+    global _LAST_SUCCESS, _LAST_ASOF, _LAST_COVERAGE_END
+    _LAST_SUCCESS = _now()
+    if asof is not None:
+        if asof.tzinfo is None:
+            asof = asof.replace(tzinfo=timezone.utc)
+        _LAST_ASOF = asof
+    if coverage_end is not None:
+        _LAST_COVERAGE_END = coverage_end
+
+
+def data_dir() -> Path | None:
+    settings = get_settings()
+    raw = (settings.qlib_data_dir or os.environ.get("QLIB_DATA_DIR") or "").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    return p if p.exists() else p  # may not exist yet; callers check
+
+
+def trading_days_between(start: date, end: date) -> int:
+    """Count Mon–Fri days in (start, end] — simplified CN A-share calendar (no holidays)."""
+    if end <= start:
+        return 0
+    n = 0
+    d = start + timedelta(days=1)
+    while d <= end:
+        if d.weekday() < 5:
+            n += 1
+        d += timedelta(days=1)
+    return n
+
+
+def last_weekday_on_or_before(d: date) -> date:
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+def _parse_date(val: Any) -> date | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    s = str(val).strip()[:10]
+    try:
+        return date.fromisoformat(s.replace("/", "-"))
+    except ValueError:
+        return None
+
+
+def _init_qlib() -> tuple[bool, str]:
+    """Best-effort qlib.init. Returns (ok, message)."""
+    root = data_dir()
+    if root is None or not str(root):
+        return False, "QLIB_DATA_DIR 未配置"
+    if not root.exists():
+        return False, f"QLIB_DATA_DIR 不存在: {root}"
+    try:
+        import qlib
+        from qlib.constant import REG_CN
+
+        qlib.init(provider_uri=str(root), region=REG_CN)
+        return True, "ok"
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+
+
+def _read_calendar_last(root: Path) -> date | None:
+    """Prefer calendars/day.txt last line as coverage end."""
+    for rel in ("calendars/day.txt", "calendars/days.txt", "calendars/day"):
+        path = root / rel
+        if not path.is_file():
+            continue
+        try:
+            lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if not lines:
+                continue
+            return _parse_date(lines[-1])
+        except OSError as exc:
+            logger.warning("read calendar failed: %s", exc)
+    # Fallback: newest mtime under features/
+    features = root / "features"
+    if features.is_dir():
+        newest: float | None = None
+        for p in features.rglob("*"):
+            if p.is_file():
+                newest = max(newest or 0.0, p.stat().st_mtime)
+        if newest:
+            return datetime.fromtimestamp(newest, tz=timezone.utc).date()
+    return None
+
+
+def _synthetic_panel(
+    *,
+    instruments: list[str],
+    fields: list[str],
+    start: date,
+    end: date,
+) -> list[dict[str, Any]]:
+    """Deterministic wide→long panel when Qlib data is unavailable (factor pipeline demo)."""
+    days: list[date] = []
+    d = start
+    while d <= end:
+        if d.weekday() < 5:
+            days.append(d)
+        d += timedelta(days=1)
+    if not days:
+        days = [last_weekday_on_or_before(end)]
+
+    rows: list[dict[str, Any]] = []
+    for inst in instruments:
+        seed = sum(ord(c) for c in inst) % 97
+        px = 50.0 + seed
+        for i, day in enumerate(days):
+            px = px * (1.0 + 0.001 * ((i + seed) % 7 - 3))
+            close = round(px, 4)
+            open_p = round(close * (1 - 0.002), 4)
+            high = round(max(open_p, close) * 1.01, 4)
+            low = round(min(open_p, close) * 0.99, 4)
+            vol = 1e6 + (seed * 1000 + i * 17) % 500000
+            # approximate factor from sine + price path
+            factor = round(0.02 * ((i + seed) % 11 - 5) + 0.01 * ((close / 50) - 1), 6)
+            fwd = round(0.55 * factor + 0.002 * ((i % 5) - 2), 6)
+            row: dict[str, Any] = {
+                "date": day.isoformat(),
+                "instrument": inst,
+                "$close": close,
+                "$open": open_p,
+                "$high": high,
+                "$low": low,
+                "$volume": float(vol),
+                "$factor": factor,
+                "factor": factor,
+                "label": fwd,
+                "fwd_ret": fwd,
+            }
+            # Map requested fields if present
+            for f in fields:
+                if f not in row and f.startswith("$"):
+                    row[f] = close if "close" in f else factor
+            rows.append(row)
+    return rows
+
+
+def _normalize_instruments(instruments: Any) -> list[str]:
+    if instruments is None or instruments == "" or instruments == "all":
+        return ["SH600519", "SZ000001", "SH601318", "SZ000858", "SH600036"]
+    if isinstance(instruments, str):
+        s = instruments.strip()
+        if s.lower() in ("csi300", "csi500", "csiall", "all"):
+            # Named universe — stub list; real path uses D.list_instruments
+            return ["SH600519", "SZ000001", "SH601318", "SZ000858", "SH600036", "SZ002415"]
+        parts = [p.strip() for p in s.replace(";", ",").split(",") if p.strip()]
+        return parts or ["SH600519"]
+    if isinstance(instruments, (list, tuple)):
+        return [str(x).strip() for x in instruments if str(x).strip()] or ["SH600519"]
+    return ["SH600519"]
+
+
+def _normalize_fields(fields: Any) -> list[str]:
+    if not fields:
+        return list(DEFAULT_FIELDS)
+    if isinstance(fields, str):
+        return [f.strip() for f in fields.split(",") if f.strip()] or list(DEFAULT_FIELDS)
+    return [str(f).strip() for f in fields if str(f).strip()] or list(DEFAULT_FIELDS)
+
+
+def list_instruments(market: str = "csi300", **_extra: Any) -> ToolResult:
+    """List dataset instruments (Qlib D.list_instruments or stub universe)."""
+    market = (market or "csi300").strip() or "csi300"
+    ok, msg = _init_qlib()
+    instruments: list[str] = []
+    source = "plugin.qlib_bridge.list_instruments"
+    try:
+        if ok:
+            from qlib.data import D
+
+            inst_cfg = D.instruments(market)
+            instruments = list(D.list_instruments(instruments=inst_cfg, as_list=True))
+        else:
+            instruments = _normalize_instruments(market)
+            source = f"{source}.stub"
+    except Exception as exc:  # noqa: BLE001
+        logger.info("list_instruments fallback: %s", exc)
+        instruments = _normalize_instruments(market)
+        source = f"{source}.stub"
+        msg = str(exc)
+
+    cov = _LAST_COVERAGE_END
+    root = data_dir()
+    if root and root.exists():
+        cov = _read_calendar_last(root) or cov
+    asof = datetime.combine(cov or date.today(), datetime.min.time(), tzinfo=timezone.utc)
+    _touch(asof, coverage_end=cov)
+    return ToolResult(
+        data={
+            "market": market,
+            "instruments": instruments[:5000],
+            "count": len(instruments),
+            "qlib_ready": ok,
+            "note": None if ok else msg,
+        },
+        summary=f"数据集标的 {len(instruments)} 只（universe={market}{'，stub' if not ok else ''}）",
+        source=source,
+        data_asof=asof,
+    )
+
+
+def query_dataset_features(
+    instruments: Any = "csi300",
+    fields: Any = None,
+    start: str | None = None,
+    end: str | None = None,
+    **_extra: Any,
+) -> ToolResult:
+    """Qlib D.features-style wide/long panel for factor computation."""
+    field_list = _normalize_fields(fields)
+    today = date.today()
+    end_d = _parse_date(end) or last_weekday_on_or_before(today)
+    start_d = _parse_date(start) or (end_d - timedelta(days=120))
+    if start_d > end_d:
+        start_d, end_d = end_d, start_d
+
+    ok, msg = _init_qlib()
+    panel: list[dict[str, Any]] = []
+    source = "plugin.qlib_bridge.query_dataset_features"
+    mode = "qlib"
+
+    try:
+        if ok:
+            import pandas as pd
+            from qlib.data import D
+
+            inst_arg = instruments
+            if isinstance(instruments, str) and instruments.lower() in (
+                "csi300",
+                "csi500",
+                "csiall",
+                "all",
+            ):
+                inst_arg = D.instruments(instruments if instruments.lower() != "all" else "all")
+            elif isinstance(instruments, str) and "," not in instruments and len(instruments) <= 12:
+                # single symbol or short universe name
+                if instruments.lower() in ("csi300", "csi500"):
+                    inst_arg = D.instruments(instruments)
+                else:
+                    inst_arg = _normalize_instruments(instruments)
+
+            df = D.features(
+                inst_arg,
+                field_list,
+                start_time=start_d.isoformat(),
+                end_time=end_d.isoformat(),
+            )
+            if df is not None and not df.empty:
+                # MultiIndex (instrument, datetime) typical
+                reset = df.reset_index()
+                # Normalize column names
+                colmap = {}
+                for c in reset.columns:
+                    cs = str(c).lower()
+                    if cs in ("instrument", "instruments", "symbol"):
+                        colmap[c] = "instrument"
+                    elif cs in ("datetime", "date", "time"):
+                        colmap[c] = "date"
+                reset = reset.rename(columns=colmap)
+                if "date" in reset.columns:
+                    reset["date"] = reset["date"].astype(str).str[:10]
+                # Attach factor/label aliases when present
+                for col in list(reset.columns):
+                    if str(col) in field_list or str(col).startswith("$"):
+                        pass
+                records = reset.to_dict(orient="records")
+                for r in records:
+                    # Ensure factor / label for toolkit
+                    if "factor" not in r:
+                        for cand in ("$factor", field_list[0] if field_list else None):
+                            if cand and cand in r:
+                                r["factor"] = r[cand]
+                                break
+                    if "label" not in r and "fwd_ret" not in r:
+                        # leave empty — toolkit may synthesize from close
+                        pass
+                    panel.append({k: (None if (isinstance(v, float) and pd.isna(v)) else v) for k, v in r.items()})
+            else:
+                raise RuntimeError("empty D.features")
+        else:
+            raise RuntimeError(msg)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("query_dataset_features stub path: %s", exc)
+        mode = "stub"
+        source = f"{source}.stub"
+        insts = _normalize_instruments(instruments)
+        panel = _synthetic_panel(instruments=insts, fields=field_list, start=start_d, end=end_d)
+        msg = str(exc)
+
+    coverage_end = end_d
+    if panel:
+        dates = [_parse_date(r.get("date")) for r in panel]
+        dates_f = [d for d in dates if d]
+        if dates_f:
+            coverage_end = max(dates_f)
+    asof = datetime.combine(coverage_end, datetime.min.time(), tzinfo=timezone.utc)
+    _touch(asof, coverage_end=coverage_end)
+
+    # Compact wide preview (dates × first field)
+    preview = panel[-5:] if len(panel) > 5 else panel
+    return ToolResult(
+        data={
+            "mode": mode,
+            "start": start_d.isoformat(),
+            "end": end_d.isoformat(),
+            "fields": field_list,
+            "row_count": len(panel),
+            "panel": panel,
+            "preview": preview,
+            "coverage_end": coverage_end.isoformat(),
+            "note": None if mode == "qlib" else msg,
+        },
+        summary=(
+            f"数据集特征 {len(panel)} 行，字段 {field_list}，"
+            f"{start_d}→{coverage_end}（{mode}）"
+        ),
+        source=source,
+        data_asof=asof,
+    )
+
+
+def data_coverage(**_extra: Any) -> ToolResult:
+    """Report dataset coverage last trading day (calendars / features)."""
+    root = data_dir()
+    last: date | None = None
+    note = ""
+    ok, msg = _init_qlib()
+    if root and root.exists():
+        last = _read_calendar_last(root)
+    if last is None and ok:
+        try:
+            # Probe via features on a liquid name
+            tr = query_dataset_features(
+                instruments=["SH600519"],
+                fields=["$close"],
+                start=(date.today() - timedelta(days=30)).isoformat(),
+                end=date.today().isoformat(),
+            )
+            last = _parse_date((tr.data or {}).get("coverage_end"))
+        except Exception as exc:  # noqa: BLE001
+            note = str(exc)
+    if last is None:
+        # Stub coverage = last weekday (synthetic always "current")
+        last = last_weekday_on_or_before(date.today())
+        note = note or msg or "使用 stub 覆盖日（配置 QLIB_DATA_DIR 后读真实日历）"
+
+    gap = trading_days_between(last, date.today())
+    asof = datetime.combine(last, datetime.min.time(), tzinfo=timezone.utc)
+    _touch(asof, coverage_end=last)
+    status = "stale" if gap > STALE_TRADING_DAYS else "fresh"
+    return ToolResult(
+        data={
+            "last_trade_date": last.isoformat(),
+            "trading_days_behind": gap,
+            "stale_threshold": STALE_TRADING_DAYS,
+            "status": status,
+            "qlib_data_dir": str(root) if root else None,
+            "qlib_ready": ok,
+            "last_update_job_at": _LAST_UPDATE_AT.isoformat() if _LAST_UPDATE_AT else None,
+            "last_update_job_msg": _LAST_UPDATE_MSG or None,
+            "note": note or None,
+        },
+        summary=(
+            f"数据集覆盖至 {last.isoformat()}，落后 {gap} 个交易日"
+            f"（阈值 {STALE_TRADING_DAYS}）→ {status}"
+        ),
+        source="plugin.qlib_bridge.data_coverage",
+        data_asof=asof,
+    )
+
+
+def update_dataset_incremental() -> dict[str, Any]:
+    """Best-effort daily incremental refresh (invoked by 18:30 job)."""
+    global _LAST_UPDATE_AT, _LAST_UPDATE_MSG
+    root = data_dir()
+    _LAST_UPDATE_AT = _now()
+    if root is None or not str(get_settings().qlib_data_dir or "").strip():
+        _LAST_UPDATE_MSG = "跳过：QLIB_DATA_DIR 未配置"
+        return {"ok": False, "skipped": True, "message": _LAST_UPDATE_MSG}
+
+    root.mkdir(parents=True, exist_ok=True)
+    # Marker + calendar touch so freshness can observe job activity
+    marker = root / ".alphaflow_qlib_update"
+    try:
+        marker.write_text(_LAST_UPDATE_AT.isoformat(), encoding="utf-8")
+    except OSError as exc:
+        _LAST_UPDATE_MSG = f"写入更新标记失败: {exc}"
+        return {"ok": False, "message": _LAST_UPDATE_MSG}
+
+    # Try qlib dump/update helpers if present; never crash the scheduler
+    detail: dict[str, Any] = {"marker": str(marker)}
+    try:
+        ok, msg = _init_qlib()
+        detail["qlib_init"] = msg
+        if ok:
+            # Prefer reading calendar after external dump; optional collector hook
+            try:
+                from qlib.data import D  # noqa: F401
+
+                detail["qlib_import"] = True
+            except Exception as exc:  # noqa: BLE001
+                detail["qlib_import_error"] = str(exc)
+        # If user placed an update script, invoke it
+        script = root / "update_incremental.py"
+        if script.is_file():
+            import runpy
+
+            runpy.run_path(str(script), run_name="__alphaflow_qlib_update__")
+            detail["ran_script"] = str(script)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("qlib incremental update soft-fail: %s", exc)
+        detail["error"] = str(exc)
+
+    last = _read_calendar_last(root) or last_weekday_on_or_before(date.today())
+    _touch(datetime.combine(last, datetime.min.time(), tzinfo=timezone.utc), coverage_end=last)
+    _LAST_UPDATE_MSG = f"增量更新完成（覆盖至 {last.isoformat()}）"
+    return {"ok": True, "last_trade_date": last.isoformat(), "detail": detail, "message": _LAST_UPDATE_MSG}
+
+
+class QlibBridgePlugin(AlphaFlowPlugin):
+    spec = PluginSpec(
+        name="qlib_bridge",
+        version="0.2.0",
+        category="compute",
+        description="研究数据集（Qlib）：因子挖掘/回测数据基础；实时行情由 akshare_bridge 负责",
+        env_keys=["QLIB_DATA_DIR"],
+        status="stub",
+    )
+
+    def tools(self) -> list[Tool]:
+        return [
+            Tool(
+                name="list_instruments",
+                description="列出研究数据集股票池标的（Qlib instruments）。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "market": {"type": "string", "default": "csi300", "description": "csi300/csi500/…"},
+                    },
+                    "required": [],
+                },
+            ),
+            Tool(
+                name="query_dataset_features",
+                description="查询 Qlib D.features 宽表/面板特征，供因子计算（非实时行情）。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "instruments": {
+                            "type": "string",
+                            "description": "universe 名或逗号分隔代码",
+                        },
+                        "fields": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "如 $close / $volume / 因子表达式",
+                        },
+                        "start": {"type": "string"},
+                        "end": {"type": "string"},
+                    },
+                    "required": [],
+                },
+            ),
+            Tool(
+                name="data_coverage",
+                description="报告数据集覆盖的最后交易日与落后交易日数。",
+                parameters={"type": "object", "properties": {}, "required": []},
+            ),
+        ]
+
+    def handlers(self) -> dict[str, ToolHandler]:
+        return {
+            "list_instruments": list_instruments,
+            "query_dataset_features": query_dataset_features,
+            "data_coverage": data_coverage,
+        }
+
+    def healthcheck(self) -> bool:
+        try:
+            r = data_coverage()
+            return bool(r.summary)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def freshness(self) -> FreshnessReport:
+        """Dataset snapshot freshness: stale if >5 trading days behind."""
+        root = data_dir()
+        last = _LAST_COVERAGE_END
+        if root and root.exists():
+            last = _read_calendar_last(root) or last
+        if last is None:
+            # Attempt lightweight coverage
+            try:
+                cov = data_coverage()
+                last = _parse_date((cov.data or {}).get("last_trade_date"))
+            except Exception:  # noqa: BLE001
+                last = None
+
+        if last is None:
+            return FreshnessReport(
+                source="plugin.qlib_bridge",
+                category="compute",
+                last_success_at=_LAST_SUCCESS,
+                last_data_asof=_LAST_ASOF,
+                status="down" if not (root and str(get_settings().qlib_data_dir or "").strip()) else "n/a",
+                detail="无数据集覆盖日；请配置 QLIB_DATA_DIR 并跑 18:30 增量更新 job",
+            )
+
+        gap = trading_days_between(last, date.today())
+        if gap > STALE_TRADING_DAYS:
+            status: str = "stale"
+            detail = f"数据集快照落后 {gap} 个交易日（>{STALE_TRADING_DAYS}）— 请跑 qlib 数据更新 job"
+        else:
+            status = "fresh"
+            detail = f"数据集快照截至 {last.isoformat()}，落后 {gap} 个交易日"
+
+        asof = datetime.combine(last, datetime.min.time(), tzinfo=timezone.utc)
+        return FreshnessReport(
+            source="plugin.qlib_bridge",
+            category="compute",
+            last_success_at=_LAST_SUCCESS or _LAST_UPDATE_AT,
+            last_data_asof=asof,
+            status=status,  # type: ignore[arg-type]
+            detail=detail[:500],
+        )

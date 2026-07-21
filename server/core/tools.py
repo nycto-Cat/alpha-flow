@@ -1,4 +1,9 @@
-"""M1 deterministic tools + ToolResult contract (summary/source/data_asof)."""
+"""Tools + ToolResult contract (summary/source/data_asof).
+
+Demo tools (query_quote / calc_simple_ma / probe_echo) register only when
+ALPHAFLOW_DEMO_TOOLS=true. Active plugins with the same tool name always win
+(registry same-name override — e.g. akshare_bridge.query_quote).
+"""
 
 from __future__ import annotations
 
@@ -102,7 +107,10 @@ def probe_echo(payload: str = "ping", **extra: Any) -> ToolResult:
 
 
 def query_financials(symbol: str = "600519", **_extra: Any) -> ToolResult:
-    """Deterministic demo financials snapshot."""
+    """Legacy demo financials — kept for direct imports; not registered in TOOL_HANDLERS.
+
+    Prefer run_tool('query_financials') so akshare_bridge (active) wins.
+    """
     symbol = (symbol or "").strip().upper() or "UNKNOWN"
     digest = int(hashlib.md5(f"fin:{symbol}".encode()).hexdigest()[:8], 16)
     pe = 8 + (digest % 400) / 10
@@ -126,15 +134,17 @@ def query_financials(symbol: str = "600519", **_extra: Any) -> ToolResult:
     )
 
 
-TOOL_HANDLERS: dict[str, ToolHandler] = {
+DEMO_TOOL_NAMES = frozenset({"query_quote", "calc_simple_ma", "probe_echo"})
+
+_DEMO_HANDLERS: dict[str, ToolHandler] = {
     "query_quote": query_quote,
     "calc_simple_ma": calc_simple_ma,
     "probe_echo": probe_echo,
-    "query_financials": query_financials,
 }
 
+_CORE_HANDLERS: dict[str, ToolHandler] = {}
 
-OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = [
+_DEMO_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
@@ -167,18 +177,6 @@ OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "query_financials",
-            "description": "查询演示财务指标（PE/PB/营收）。",
-            "parameters": {
-                "type": "object",
-                "properties": {"symbol": {"type": "string"}},
-                "required": ["symbol"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "probe_echo",
             "description": "回显探针（测试用）。",
             "parameters": {
@@ -190,14 +188,96 @@ OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
 ]
 
+_CORE_SCHEMAS: list[dict[str, Any]] = []
+
+# Mutable registries — sync_demo_tools() applies ALPHAFLOW_DEMO_TOOLS
+TOOL_HANDLERS: dict[str, ToolHandler] = dict(_CORE_HANDLERS)
+OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = list(_CORE_SCHEMAS)
+
+
+def demo_tools_enabled() -> bool:
+    try:
+        from server.config import get_settings
+
+        return bool(get_settings().demo_tools)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def sync_demo_tools() -> bool:
+    """Register or unregister demo tools per ALPHAFLOW_DEMO_TOOLS.
+
+    Returns whether demo tools are enabled after sync.
+    Plugin handlers/schemas always win on same tool names.
+    """
+    enabled = demo_tools_enabled()
+
+    builtin_handler_ids = {id(h) for h in _DEMO_HANDLERS.values()} | {
+        id(h) for h in _CORE_HANDLERS.values()
+    }
+    plugin_handlers = {
+        k: v for k, v in TOOL_HANDLERS.items() if id(v) not in builtin_handler_ids
+    }
+
+    TOOL_HANDLERS.clear()
+    TOOL_HANDLERS.update(_CORE_HANDLERS)
+    if enabled:
+        TOOL_HANDLERS.update(_DEMO_HANDLERS)
+    TOOL_HANDLERS.update(plugin_handlers)
+
+    builtin_names = set(DEMO_TOOL_NAMES) | {
+        (c.get("function") or {}).get("name", "") for c in _CORE_SCHEMAS
+    }
+    builtin_names.discard("")
+
+    # Preserve plugin schemas (including same-name overrides of demo/core)
+    plugin_schemas: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for s in OPENAI_TOOL_SCHEMAS:
+        n = (s.get("function") or {}).get("name")
+        if not n or n in seen:
+            continue
+        if n in plugin_handlers or n not in builtin_names:
+            plugin_schemas.append(s)
+            seen.add(n)
+
+    OPENAI_TOOL_SCHEMAS.clear()
+    OPENAI_TOOL_SCHEMAS.extend(_CORE_SCHEMAS)
+    if enabled:
+        OPENAI_TOOL_SCHEMAS.extend(_DEMO_SCHEMAS)
+    idx = {
+        s["function"]["name"]: i
+        for i, s in enumerate(OPENAI_TOOL_SCHEMAS)
+        if s.get("function", {}).get("name")
+    }
+    for s in plugin_schemas:
+        n = s["function"]["name"]
+        if n in idx:
+            OPENAI_TOOL_SCHEMAS[idx[n]] = s
+        else:
+            OPENAI_TOOL_SCHEMAS.append(s)
+            idx[n] = len(OPENAI_TOOL_SCHEMAS) - 1
+    return enabled
+
+
+# Initial sync from env (default false → demos off)
+try:
+    sync_demo_tools()
+except Exception:  # noqa: BLE001
+    pass
+
 
 def run_tool(name: str, arguments: dict[str, Any]) -> ToolResult:
+    sync_demo_tools()
     handler = TOOL_HANDLERS.get(name)
     if handler is None:
+        hint = ""
+        if name in DEMO_TOOL_NAMES and not demo_tools_enabled():
+            hint = "（演示工具未启用：设置 ALPHAFLOW_DEMO_TOOLS=true）"
         return ToolResult(
             data={"error": f"unknown tool: {name}"},
-            summary=f"未知工具 {name}",
-            source="alphaflow.demo",
+            summary=f"未知工具 {name}{hint}",
+            source="alphaflow.tools",
             data_asof=_asof(),
         )
     try:
@@ -206,14 +286,14 @@ def run_tool(name: str, arguments: dict[str, Any]) -> ToolResult:
         return ToolResult(
             data={"error": str(exc), "arguments": arguments},
             summary=f"工具 {name} 参数错误: {exc}",
-            source="alphaflow.demo",
+            source="alphaflow.tools",
             data_asof=_asof(),
         )
     except Exception as exc:  # noqa: BLE001
         return ToolResult(
             data={"error": str(exc)},
             summary=f"工具 {name} 执行失败: {exc}",
-            source="alphaflow.demo",
+            source="alphaflow.tools",
             data_asof=_asof(),
         )
 
@@ -234,7 +314,17 @@ def summarize_for_llm(result: ToolResult, *, max_chars: int = 1200) -> str:
             "summary": base,
         }
         if isinstance(result.data, dict):
-            for key in ("symbol", "last", "change_pct", "ma", "window", "bar_count", "payload"):
+            for key in (
+                "symbol",
+                "last",
+                "change_pct",
+                "ma",
+                "window",
+                "bar_count",
+                "payload",
+                "pe",
+                "pb",
+            ):
                 if key in result.data:
                     compact[key] = result.data[key]
         raw = json.dumps(compact, ensure_ascii=False)

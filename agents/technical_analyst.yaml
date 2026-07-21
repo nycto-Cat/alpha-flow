@@ -4,7 +4,7 @@ builtin: true
 description: K 线形态、技术指标与择时信号；必须标注信号时效。
 system_prompt_file: prompts/technical_analyst.md
 model: null
-allowed_tools: [query_quote, calc_simple_ma, calc_ma, calc_macd, calc_kdj, calc_bollinger]
+allowed_tools: [query_quote, query_kline, calc_ma, calc_macd, calc_kdj, calc_bollinger]
 memory_policy:
   read: [working, cards]
   write: [cards]

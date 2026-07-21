@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from server.core.tools import ToolResult, query_quote
+from server.core.tools import ToolResult, run_tool
 from server.plugins.base import AlphaFlowPlugin, FreshnessReport, PluginSpec, Tool, ToolHandler
 
 _LAST_SUCCESS: datetime | None = None
@@ -19,9 +19,16 @@ def _touch(asof: datetime) -> None:
 
 
 def _closes(symbol: str) -> tuple[list[float], ToolResult]:
-    quote = query_quote(symbol)
-    bars = quote.data.get("bars") or []
-    closes = [float(b["close"]) for b in bars]
+    """Prefer real kline via registry (akshare); fall back gracefully."""
+    kline = run_tool("query_kline", {"symbol": symbol})
+    bars = (kline.data or {}).get("bars") or []
+    if bars:
+        closes = [float(b["close"]) for b in bars if b.get("close") is not None]
+        return closes, kline
+    # Legacy demo quote path (bars embedded) if kline unavailable
+    quote = run_tool("query_quote", {"symbol": symbol})
+    bars = (quote.data or {}).get("bars") or []
+    closes = [float(b["close"]) for b in bars if isinstance(b, dict) and b.get("close") is not None]
     return closes, quote
 
 
@@ -256,11 +263,8 @@ class TechIndicatorsPlugin(AlphaFlowPlugin):
         }
 
     def healthcheck(self) -> bool:
-        try:
-            r = calc_ma("600519", 5)
-            return bool(r.summary) and r.source.startswith("plugin.tech_indicators")
-        except Exception:  # noqa: BLE001
-            return False
+        # Pure local math — do not hit market APIs during plugin health probe
+        return True
 
     def freshness(self) -> FreshnessReport:
         return FreshnessReport(

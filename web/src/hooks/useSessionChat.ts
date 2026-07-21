@@ -112,77 +112,81 @@ export function useSessionChat() {
   const sessionIdRef = useRef<string | null>(null);
   const streamMsgIdRef = useRef<string | null>(null);
   const reconnectTimer = useRef<number | null>(null);
-  const typewriter = useTypewriter(3);
+  const intentionalCloseRef = useRef(false);
+  const { displayed, enqueue, reset, flush } = useTypewriter(3);
 
   useEffect(() => {
     sessionIdRef.current = sessionId;
   }, [sessionId]);
 
-  // Mirror typewriter into the streaming assistant bubble
+  // Mirror typewriter into the streaming assistant bubble (displayed only — not WS deps)
   useEffect(() => {
     const id = streamMsgIdRef.current;
     if (!id) return;
     setMessages((prev) =>
-      prev.map((m) => (m.id === id ? { ...m, content: typewriter.displayed } : m)),
+      prev.map((m) => (m.id === id ? { ...m, content: displayed } : m)),
     );
-  }, [typewriter.displayed]);
+  }, [displayed]);
 
   const refreshSessions = useCallback(async (q?: string) => {
     const res = await listSessions(q);
     setSessions(res.items);
   }, []);
 
-  const loadSession = useCallback(async (id: string) => {
-    const detail = await getSession(id);
-    setSessionId(id);
-    setMessages(hydrateResearchMeta(detail.messages.map(toUi)));
-    setTrace({ steps: [], tools: [], cards: [] });
-    typewriter.reset();
-    streamMsgIdRef.current = null;
-    // Rebuild light trace from stored events
-    const steps: TraceState["steps"] = [];
-    const tools: TraceState["tools"] = [];
-    const cards: TraceState["cards"] = [];
-    for (const m of detail.messages) {
-      if (m.event_type === "plan") {
-        const raw = (m.payload?.steps as TraceState["steps"]) || [];
-        steps.push(...raw.map((s) => ({ ...s, done: true })));
-      }
-      if (m.event_type === "tool_call") {
-        tools.push({
-          name: String(m.payload?.name || ""),
-          role: String(m.payload?.role || ""),
-          status: "done",
-          arguments: m.payload?.arguments,
-        });
-      }
-      if (m.event_type === "tool_result") {
-        const name = String(m.payload?.name || "");
-        const last = [...tools].reverse().find((t) => t.name === name && t.status !== "done");
-        if (last) {
-          last.status = "done";
-          last.summary = String(m.payload?.summary || m.content || "");
-        } else {
+  const loadSession = useCallback(
+    async (id: string) => {
+      const detail = await getSession(id);
+      setSessionId(id);
+      setMessages(hydrateResearchMeta(detail.messages.map(toUi)));
+      setTrace({ steps: [], tools: [], cards: [] });
+      reset();
+      streamMsgIdRef.current = null;
+      // Rebuild light trace from stored events
+      const steps: TraceState["steps"] = [];
+      const tools: TraceState["tools"] = [];
+      const cards: TraceState["cards"] = [];
+      for (const m of detail.messages) {
+        if (m.event_type === "plan") {
+          const raw = (m.payload?.steps as TraceState["steps"]) || [];
+          steps.push(...raw.map((s) => ({ ...s, done: true })));
+        }
+        if (m.event_type === "tool_call") {
           tools.push({
-            name,
+            name: String(m.payload?.name || ""),
+            role: String(m.payload?.role || ""),
             status: "done",
-            summary: String(m.payload?.summary || m.content || ""),
+            arguments: m.payload?.arguments,
           });
         }
-      }
-      if (m.event_type === "card_new") {
-        const card = (m.payload?.card || {}) as { id?: string; title?: string; symbol?: string };
-        if (card.id) {
-          cards.push({
-            id: String(card.id),
-            title: String(card.title || "分析卡片"),
-            symbol: card.symbol,
-          });
+        if (m.event_type === "tool_result") {
+          const name = String(m.payload?.name || "");
+          const last = [...tools].reverse().find((t) => t.name === name && t.status !== "done");
+          if (last) {
+            last.status = "done";
+            last.summary = String(m.payload?.summary || m.content || "");
+          } else {
+            tools.push({
+              name,
+              status: "done",
+              summary: String(m.payload?.summary || m.content || ""),
+            });
+          }
+        }
+        if (m.event_type === "card_new") {
+          const card = (m.payload?.card || {}) as { id?: string; title?: string; symbol?: string };
+          if (card.id) {
+            cards.push({
+              id: String(card.id),
+              title: String(card.title || "分析卡片"),
+              symbol: card.symbol,
+            });
+          }
         }
       }
-    }
-    setTrace({ steps, tools, cards });
-  }, [typewriter]);
+      setTrace({ steps, tools, cards });
+    },
+    [reset],
+  );
 
   const handleEvent = useCallback(
     (ev: StreamEvent) => {
@@ -196,14 +200,14 @@ export function useSessionChat() {
           setStreaming(true);
           setError(null);
           setTrace({ steps: [], tools: [], cards: [] });
-          typewriter.reset();
+          reset();
           streamMsgIdRef.current = null;
           break;
         case "role_start": {
-          typewriter.flush();
+          flush();
           const rid = `stream-${Date.now()}-${payload.role || "role"}`;
           streamMsgIdRef.current = rid;
-          typewriter.reset();
+          reset();
           setMessages((prev) => [
             ...prev.map((m) => (m.streaming ? { ...m, streaming: false } : m)),
             {
@@ -217,7 +221,7 @@ export function useSessionChat() {
           break;
         }
         case "role_end":
-          typewriter.flush();
+          flush();
           setMessages((prev) =>
             prev.map((m) =>
               m.id === streamMsgIdRef.current ? { ...m, streaming: false } : m,
@@ -232,7 +236,7 @@ export function useSessionChat() {
         case "token": {
           const phase = String(payload.phase || "answer");
           if (phase === "answer" || phase === "stage_conclusion" || phase === "plan" || phase === "risk") {
-            typewriter.enqueue(String(payload.text || ""));
+            enqueue(String(payload.text || ""));
           }
           break;
         }
@@ -249,7 +253,7 @@ export function useSessionChat() {
               },
             ],
             steps: t.steps.map((s) =>
-              (!s.done && (s.tool === payload.name || s.role === payload.role))
+              !s.done && (s.tool === payload.name || s.role === payload.role)
                 ? { ...s, done: true }
                 : s,
             ),
@@ -324,11 +328,11 @@ export function useSessionChat() {
         case "error":
           setError(String(payload.message || "error"));
           setStreaming(false);
-          typewriter.flush();
+          flush();
           break;
         case "done":
           setStreaming(false);
-          typewriter.flush();
+          flush();
           streamMsgIdRef.current = null;
           setMessages((prev) =>
             applyResearchMeta(prev, {
@@ -346,11 +350,15 @@ export function useSessionChat() {
           break;
       }
     },
-    [refreshSessions, typewriter],
+    [enqueue, flush, refreshSessions, reset],
   );
+
+  const handleEventRef = useRef(handleEvent);
+  handleEventRef.current = handleEvent;
 
   const connect = useCallback(() => {
     if (wsRef.current && wsRef.current.readyState <= 1) return;
+    intentionalCloseRef.current = false;
     const ws = new WebSocket(wsUrl());
     wsRef.current = ws;
     ws.onopen = () => {
@@ -363,6 +371,7 @@ export function useSessionChat() {
     };
     ws.onclose = () => {
       setConnected(false);
+      if (intentionalCloseRef.current) return;
       if (reconnectTimer.current != null) window.clearTimeout(reconnectTimer.current);
       reconnectTimer.current = window.setTimeout(() => connect(), 1200);
     };
@@ -376,28 +385,36 @@ export function useSessionChat() {
         };
         if (data.type === "snapshot" && data.session) {
           setSessionId(data.session.id);
-          setMessages(data.session.messages.map(toUi));
+          setMessages(hydrateResearchMeta(data.session.messages.map(toUi)));
           if (data.active_run?.events?.length) {
-            for (const ev of data.active_run.events) handleEvent(ev);
+            for (const ev of data.active_run.events) handleEventRef.current(ev);
           }
           return;
         }
         if (data.type === "pong") return;
-        handleEvent(data);
+        handleEventRef.current(data);
       } catch {
         /* ignore malformed */
       }
     };
-  }, [handleEvent]);
+  }, []);
 
   useEffect(() => {
     void refreshSessions();
     connect();
     return () => {
-      if (reconnectTimer.current != null) window.clearTimeout(reconnectTimer.current);
-      wsRef.current?.close();
+      intentionalCloseRef.current = true;
+      if (reconnectTimer.current != null) {
+        window.clearTimeout(reconnectTimer.current);
+        reconnectTimer.current = null;
+      }
+      const ws = wsRef.current;
+      wsRef.current = null;
+      ws?.close();
     };
-  }, [connect, refreshSessions]);
+    // Mount once: connect/refreshSessions are stable; avoid render-driven reconnect loops.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentional empty deps
+  }, []);
 
   const sendChat = useCallback(
     async (
@@ -445,8 +462,8 @@ export function useSessionChat() {
   const abort = useCallback(() => {
     wsRef.current?.send(JSON.stringify({ type: "abort" }));
     setStreaming(false);
-    typewriter.flush();
-  }, [typewriter]);
+    flush();
+  }, [flush]);
 
   const regenerate = useCallback(async () => {
     const lastUser = [...messages].reverse().find((m) => m.role === "user");
@@ -469,14 +486,14 @@ export function useSessionChat() {
         try {
           const snap = await getSnapshot(id);
           if (snap.active_run?.events) {
-            for (const ev of snap.active_run.events) handleEvent(ev);
+            for (const ev of snap.active_run.events) handleEventRef.current(ev);
           }
         } catch {
           /* ignore */
         }
       }
     },
-    [handleEvent, loadSession],
+    [loadSession],
   );
 
   const newChat = useCallback(async () => {
@@ -484,9 +501,9 @@ export function useSessionChat() {
     setSessionId(created.id);
     setMessages([]);
     setTrace({ steps: [], tools: [], cards: [] });
-    typewriter.reset();
+    reset();
     await refreshSessions();
-  }, [refreshSessions, typewriter]);
+  }, [refreshSessions, reset]);
 
   return {
     sessions,

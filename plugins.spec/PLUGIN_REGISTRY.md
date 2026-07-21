@@ -7,14 +7,14 @@
 
 | 插件 | 分类 | 状态 | 关键工具 | 所需 .env |
 |---|---|---|---|---|
-| qlib_bridge | data | stub | list_instruments, query_kline | QLIB_DATA_DIR |
+| qlib_bridge | compute/dataset | stub | list_instruments, query_dataset_features, data_coverage | QLIB_DATA_DIR |
 | tushare_bridge | data | planned | query_indicators | TUSHARE_TOKEN |
-| akshare_bridge | data | planned | query_macro, query_index | — |
+| akshare_bridge | data | **active** | query_quote, query_kline, query_news, query_financials, query_macro, query_index | — |
 | announcement_crawler | data | planned | query_announcements | — |
 | rss_news | news | planned | fetch_rss | — |
 | market_sentiment | news | planned | query_sentiment | — |
 | tech_indicators | compute | **active** | calc_ma, calc_macd, calc_kdj, calc_bollinger | — |
-| factor_toolkit | compute | stub | calc_ic, calc_icir, calc_layer_returns | QLIB_DATA_DIR |
+| factor_toolkit | compute | stub | calc_ic, calc_icir, calc_layer_returns（数据经 qlib_bridge） | QLIB_DATA_DIR |
 | valuation | compute | planned | calc_pe_pb | — |
 | backtest_engine | compute | stub | run_backtest_stub | QLIB_DATA_DIR |
 | paper_trading | execution | planned（默认禁用） | — | — |

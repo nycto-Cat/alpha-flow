@@ -60,11 +60,44 @@ def _guess_symbol(task: str) -> str:
 
 def _default_plan(task: str) -> list[OrchStep]:
     symbol = _guess_symbol(task)
+    # Macro questions → data_analyst.query_macro
+    macro_hints = ("pmi", "cpi", "ppi", "社融", "m2", "失业率", "宏观", "进出口", "出口", "进口")
+    if any(h in task.lower() for h in macro_hints) or any(h in task for h in macro_hints):
+        name = "all"
+        if "pmi" in task.lower() and "cpi" in task.lower():
+            name = "PMI,CPI"
+        elif "pmi" in task.lower():
+            name = "PMI"
+        elif "cpi" in task.lower():
+            name = "CPI"
+        return [
+            OrchStep(1, "拉取宏观指标", "data_analyst", "query_macro", {"name": name}),
+        ]
+    # Quote / price questions → realtime akshare quote
+    quote_hints = ("最新价", "行情", "现价", "涨跌", "报价", "股价", "quote", "price")
+    if any(h in task for h in quote_hints) or any(h in task.lower() for h in ("quote", "price")):
+        return [
+            OrchStep(1, "拉取实时行情", "data_analyst", "query_quote", {"symbol": symbol}),
+        ]
+    news_hints = ("新闻", "资讯", "消息")
+    if any(h in task for h in news_hints):
+        return [
+            OrchStep(1, "拉取个股新闻", "data_analyst", "query_news", {"symbol": symbol, "limit": 20}),
+        ]
+    from server.core.tools import demo_tools_enabled
+
+    if demo_tools_enabled():
+        return [
+            OrchStep(1, "拉取行情与均线", "data_analyst", "query_quote", {"symbol": symbol}),
+            OrchStep(2, "MACD 技术指标", "technical_analyst", "calc_macd", {"symbol": symbol}),
+            OrchStep(3, "财务快照", "fundamental_researcher", "query_financials", {"symbol": symbol}),
+            OrchStep(4, "舆情摘要", "sentiment_monitor", "probe_echo", {"payload": f"{symbol} sentiment demo"}),
+        ]
+    # Production path: realtime quote + tech + financials
     return [
-        OrchStep(1, "拉取行情与均线", "data_analyst", "query_quote", {"symbol": symbol}),
+        OrchStep(1, "拉取实时行情", "data_analyst", "query_quote", {"symbol": symbol}),
         OrchStep(2, "MACD 技术指标", "technical_analyst", "calc_macd", {"symbol": symbol}),
         OrchStep(3, "财务快照", "fundamental_researcher", "query_financials", {"symbol": symbol}),
-        OrchStep(4, "舆情摘要", "sentiment_monitor", "probe_echo", {"payload": f"{symbol} sentiment demo"}),
     ]
 
 
@@ -136,6 +169,15 @@ async def run_orchestrator(
     sm = get_role("strategy_manager")
     tool_results: list[ToolResult] = []
     expert_summaries: list[dict[str, str]] = []
+
+    if demo is not None and not settings.demo_tools:
+        yield se.error_event(
+            sid,
+            "验收 demo 钩子仅在 ALPHAFLOW_DEMO_TOOLS=true 时可用",
+            code="demo_disabled",
+        )
+        yield se.done_event(sid, status="error")
+        return
 
     yield se.session_start(sid, task=task, role=sm.id)
     yield se.role_start(sid, sm.id, role_name=sm.name)

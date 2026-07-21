@@ -88,6 +88,15 @@ def ensure_collection(settings: Settings) -> None:
         )
 
 
+def recreate_collection(settings: Settings) -> None:
+    """Drop current collection and recreate empty schema (dev clean)."""
+    client = get_milvus_client(settings)
+    name = settings.milvus_collection
+    if client.has_collection(collection_name=name):
+        client.drop_collection(collection_name=name)
+    ensure_collection(settings)
+
+
 def init_milvus(settings: Settings) -> None:
     ensure_collection(settings)
 

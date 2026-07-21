@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from pathlib import Path
+
+# Demo tools + fabricate/missing_evidence hooks
+os.environ["ALPHAFLOW_DEMO_TOOLS"] = "true"
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))

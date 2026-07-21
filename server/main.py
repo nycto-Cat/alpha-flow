@@ -31,6 +31,9 @@ async def lifespan(_app: FastAPI):
         await init_all_storage(settings)
         load_roles(force=True)
         get_plugins(force=True)
+        from server.core.tools import sync_demo_tools
+
+        sync_demo_tools()
         await start_scheduler(settings)
     except ConfigError as exc:
         raise RuntimeError(str(exc)) from exc

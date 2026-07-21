@@ -4,7 +4,7 @@ builtin: true
 description: 拉取行情/财报数据、计算指标，只输出结构化数据事实，不下投资结论。
 system_prompt_file: prompts/data_analyst.md
 model: null
-allowed_tools: [query_quote, calc_simple_ma, query_financials]
+allowed_tools: [query_quote, query_kline, query_news, query_financials, query_macro, query_index]
 memory_policy:
   read: [working, knowledge]
   write: []

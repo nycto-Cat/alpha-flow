@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 /**
  * Typewriter buffer: smooth out uneven token arrival (plan §2.5).
+ *
+ * `enqueue` / `reset` / `flush` are stable (useCallback + memoized controls).
+ * `displayed` updates independently and must not be wired into WS effect deps.
  */
 export function useTypewriter(charsPerFrame = 2) {
   const [displayed, setDisplayed] = useState("");
@@ -74,5 +77,10 @@ export function useTypewriter(charsPerFrame = 2) {
     [],
   );
 
-  return { displayed, enqueue, reset, flush };
+  const controls = useMemo(
+    () => ({ enqueue, reset, flush }),
+    [enqueue, reset, flush],
+  );
+
+  return { displayed, ...controls };
 }

@@ -9,7 +9,7 @@ from typing import Any
 from sqlalchemy import select
 
 from server.config import get_settings
-from server.core.tools import ToolResult, query_quote
+from server.core.tools import ToolResult, run_tool
 from server.knowledge.connectors import announcement as ann_conn
 from server.knowledge.connectors import rss as rss_conn
 from server.memory import cards as cards_mem
@@ -27,7 +27,7 @@ async def job_premarket_brief(job_id: str, **_kw: Any) -> dict[str, Any]:
     lines = ["【开盘前简报】隔夜要点与自选关注（研究辅助，非投资建议）："]
     tools: list[ToolResult] = []
     for sym in symbols[:8]:
-        tr = query_quote(sym)
+        tr = run_tool("query_quote", {"symbol": sym})
         tools.append(tr)
         lines.append(f"- {tr.summary}")
     body = "\n".join(lines)
@@ -46,7 +46,7 @@ async def job_close_review(job_id: str, **_kw: Any) -> dict[str, Any]:
     tools: list[ToolResult] = []
     parts = ["【收盘复盘】自选标的日终摘要："]
     for sym in symbols[:6]:
-        tr = query_quote(sym)
+        tr = run_tool("query_quote", {"symbol": sym})
         tools.append(tr)
         parts.append(f"- {tr.summary}")
         await cards_mem.save_card(
@@ -74,7 +74,7 @@ async def job_intraday_alert(job_id: str, **_kw: Any) -> dict[str, Any]:
     tools: list[ToolResult] = []
     hits: list[str] = []
     for sym in symbols[:10]:
-        tr = query_quote(sym)
+        tr = run_tool("query_quote", {"symbol": sym})
         tools.append(tr)
         chg = float((tr.data or {}).get("change_pct") or 0)
         if abs(chg) >= 0.5:  # demo threshold on pseudo quotes
@@ -215,12 +215,33 @@ async def job_factor_eval(job_id: str, **_kw: Any) -> dict[str, Any]:
     n = int(result.get("evaluations_written") or 0)
     body = (
         f"【因子评估】已写入 {n} 条 factor_evaluation（IC/ICIR/分层/多空夏普/换手）。"
+        f"链路：qlib_bridge.query_dataset_features → factor_toolkit。"
         f"记录 ID：{', '.join(result.get('evaluation_ids') or [])}。"
     )
     pub = await publish_proactive(
         job_id=job_id,
         title="因子评估巡检",
         body=body,
+        role_id="quant_researcher",
+    )
+    return {**pub, **result}
+
+
+async def job_qlib_data_update(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """Daily 18:30 research-dataset incremental update (not realtime quotes)."""
+    from server.plugins.qlib_bridge import update_dataset_incremental
+    from server.plugins.registry import get_plugins
+
+    get_plugins(force=False)
+    result = update_dataset_incremental()
+    msg = result.get("message") or ("ok" if result.get("ok") else "failed")
+    if result.get("skipped"):
+        await append_run_log(job_id, status="skipped", message=msg, detail=result)
+        return {"ok": True, "skipped": True, **result}
+    pub = await publish_proactive(
+        job_id=job_id,
+        title="Qlib 数据增量更新",
+        body=f"【Qlib 数据集增量更新】{msg}",
         role_id="quant_researcher",
     )
     return {**pub, **result}
@@ -264,6 +285,48 @@ async def job_custom(job_id: str, *, prompt: str = "", role_id: str = "strategy_
     )
 
 
+async def job_macro_ingest(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """Daily 17:30 — fetch macro via akshare and auto-ingest to knowledge."""
+    from server.knowledge.ingest import ingest_document
+    from server.memory.graph import merge_node
+    from server.plugins.akshare_bridge import query_macro
+
+    result = query_macro("all")
+    body = (
+        f"{result.summary}\n\n"
+        f"来源：{result.source}；数据时点：{result.data_asof.isoformat()}。"
+        "（完整 24 个月序列见工具 data，入库正文仅保留压缩摘要。）"
+    )
+    ingested = await ingest_document(
+        title=f"中国宏观数据快照 {result.data_asof.date().isoformat()}",
+        body=body,
+        source=result.source or "akshare.macro",
+        source_type="tool",
+        data_asof=result.data_asof,
+        symbols=["宏观"],
+        meta={"tool": "query_macro", "plugin": "akshare_bridge"},
+    )
+    try:
+        merge_node("Concept", "宏观", {"source": "akshare_bridge", "kind": "macro"})
+        if ingested.get("id"):
+            merge_node(
+                "Event",
+                f"宏观快照_{result.data_asof.date().isoformat()}",
+                {"source": result.source, "knowledge_id": ingested.get("id")},
+            )
+    except Exception:  # noqa: BLE001
+        logger.exception("macro concept graph merge failed")
+
+    pub = await publish_proactive(
+        job_id=job_id,
+        title="宏观数据入库",
+        body=f"【宏观抓取】已入库。{result.summary}",
+        role_id="data_analyst",
+        tool_results=[result],
+    )
+    return {**pub, "ingest": ingested, "summary": result.summary}
+
+
 HANDLERS: dict[str, Any] = {
     "premarket_brief": job_premarket_brief,
     "close_review": job_close_review,
@@ -272,7 +335,9 @@ HANDLERS: dict[str, Any] = {
     "news_ingest": job_news_ingest,
     "freshness_scan": job_freshness_scan,
     "factor_eval": job_factor_eval,
+    "qlib_data_update": job_qlib_data_update,
     "weekly_evolution": job_weekly_evolution,
+    "macro_ingest": job_macro_ingest,
     "custom": job_custom,
 }
 
@@ -331,7 +396,23 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "cron": "0 17 * * mon-fri",
         "role_id": "quant_researcher",
         "handler": "factor_eval",
-        "prompt": "重算 IC/ICIR/分层",
+        "prompt": "重算 IC/ICIR/分层（经 qlib_bridge 数据集）",
+    },
+    {
+        "id": "builtin_qlib_data_update",
+        "name": "Qlib 数据增量更新",
+        "cron": "30 18 * * mon-fri",
+        "role_id": "quant_researcher",
+        "handler": "qlib_data_update",
+        "prompt": "研究数据集日终增量更新（非实时行情）",
+    },
+    {
+        "id": "builtin_macro_ingest",
+        "name": "宏观数据抓取入库",
+        "cron": "30 17 * * *",
+        "role_id": "data_analyst",
+        "handler": "macro_ingest",
+        "prompt": "抓取中国宏观指标并自动入库",
     },
     {
         "id": "builtin_weekly_evolution",
