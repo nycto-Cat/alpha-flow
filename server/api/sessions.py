@@ -12,6 +12,8 @@ from pydantic import BaseModel, Field
 from server.core.agent_loop import run_agent_loop
 from server.core.orchestrator import DemoMode, run_orchestrator
 from server.core.stream import EventType, error_event, new_session_id
+from server.memory import cards as cards_mem
+from server.memory import episodic as episodic_mem
 from server.services.active_runs import active_runs
 from server.services.sessions import (
     add_message,
@@ -139,17 +141,31 @@ async def _handle_stream_event(session_id: str, event: dict[str, Any], token_buf
     ):
         await _flush_assistant()
 
-    if etype in (EventType.DONE.value, EventType.ROLE_END.value, EventType.SESSION_START.value):
-        return
-
     if etype == EventType.CARD_NEW.value:
+        card = payload.get("card") or {}
         await add_message(
             session_id,
             role="event",
-            content=str((payload.get("card") or {}).get("title") or "分析卡片"),
+            content=str(card.get("title") or "分析卡片"),
             event_type=etype,
             payload=payload,
         )
+        try:
+            await cards_mem.save_card(card, session_id=session_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("failed to persist analysis card")
+        return
+
+    if etype == EventType.DONE.value:
+        status = str(payload.get("status") or "ok")
+        if status in ("ok", "veto_exhausted", "aborted"):
+            try:
+                await episodic_mem.summarize_session(session_id)
+            except Exception:  # noqa: BLE001
+                logger.exception("failed to summarize session %s", session_id)
+        return
+
+    if etype in (EventType.ROLE_END.value, EventType.SESSION_START.value):
         return
 
     mapped = event_to_persistable(event)

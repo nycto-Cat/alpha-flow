@@ -92,6 +92,58 @@ def init_milvus(settings: Settings) -> None:
     ensure_collection(settings)
 
 
+def upsert_vectors(
+    rows: list[dict[str, Any]],
+    *,
+    settings: Settings | None = None,
+) -> None:
+    """Upsert knowledge vectors. Each row needs id, embedding, text, source, data_asof, symbols, meta_json."""
+    if not rows:
+        return
+    if settings is None:
+        from server.config import get_settings
+
+        settings = get_settings()
+    client = get_milvus_client(settings)
+    client.upsert(collection_name=settings.milvus_collection, data=rows)
+
+
+def search_vectors(
+    embedding: list[float],
+    *,
+    top_k: int = 8,
+    settings: Settings | None = None,
+) -> list[dict[str, Any]]:
+    if settings is None:
+        from server.config import get_settings
+
+        settings = get_settings()
+    client = get_milvus_client(settings)
+    results = client.search(
+        collection_name=settings.milvus_collection,
+        data=[embedding],
+        limit=top_k,
+        output_fields=["text", "source", "data_asof", "symbols", "meta_json", "id"],
+    )
+    hits: list[dict[str, Any]] = []
+    if not results:
+        return hits
+    for hit in results[0]:
+        entity = hit.get("entity") or hit
+        hits.append(
+            {
+                "id": entity.get("id") or hit.get("id"),
+                "score": float(hit.get("distance") if hit.get("distance") is not None else hit.get("score") or 0),
+                "text": entity.get("text") or "",
+                "source": entity.get("source") or "",
+                "data_asof": entity.get("data_asof") or "",
+                "symbols": entity.get("symbols") or "",
+                "meta_json": entity.get("meta_json") or "{}",
+            }
+        )
+    return hits
+
+
 def reset_milvus_client() -> None:
     global _client
     _client = None

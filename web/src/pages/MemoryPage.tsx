@@ -1,0 +1,547 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import ReactECharts from "echarts-for-react";
+import { Badge, Banner, Button, Card, CardHeader } from "../components/ui";
+import { Table, TBody, TD, TH, THead, TR } from "../components/ui/Table";
+
+type TabId = "cards" | "graph" | "knowledge" | "episodic" | "growth";
+
+const TABS: { id: TabId; label: string }[] = [
+  { id: "cards", label: "分析卡片" },
+  { id: "graph", label: "知识图谱" },
+  { id: "knowledge", label: "知识库入库" },
+  { id: "episodic", label: "情景记忆" },
+  { id: "growth", label: "成长面板" },
+];
+
+const LABEL_COLOR: Record<string, string> = {
+  Company: "#c9a86a",
+  Industry: "#3e7a5e",
+  Person: "#5e7a8a",
+  Event: "#c98a2d",
+  Concept: "#8a8378",
+};
+
+export function MemoryPage() {
+  const [tab, setTab] = useState<TabId>("cards");
+  const [error, setError] = useState<string | null>(null);
+
+  return (
+    <div className="mx-auto flex h-full max-w-7xl flex-col gap-4 px-1">
+      <header className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-page font-semibold text-ink">记忆与知识库</h1>
+          <p className="mt-1 text-[13px] text-muted">
+            工作/情景/卡片入 PostgreSQL+Milvus，图谱入 Neo4j；入库全自动，引用强制带 source 与时间戳。
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-1 rounded-[8px] border border-line bg-panel p-1">
+          {TABS.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTab(t.id)}
+              className={[
+                "rounded-[6px] px-3 py-1.5 text-[12px] transition-colors duration-150",
+                tab === t.id
+                  ? "bg-elevated text-accent"
+                  : "text-muted hover:text-ink",
+              ].join(" ")}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </header>
+
+      {error ? (
+        <Banner tone="up">
+          <span>{error}</span>
+        </Banner>
+      ) : null}
+
+      <div className="min-h-0 flex-1 overflow-auto">
+        {tab === "cards" ? <CardsTab onError={setError} /> : null}
+        {tab === "graph" ? <GraphTab onError={setError} /> : null}
+        {tab === "knowledge" ? <KnowledgeTab onError={setError} /> : null}
+        {tab === "episodic" ? <EpisodicTab onError={setError} /> : null}
+        {tab === "growth" ? <GrowthTab onError={setError} /> : null}
+      </div>
+    </div>
+  );
+}
+
+function CardsTab({ onError }: { onError: (e: string | null) => void }) {
+  const [items, setItems] = useState<any[]>([]);
+  const load = useCallback(async () => {
+    const res = await fetch("/api/memory/cards");
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    setItems(data.items || []);
+  }, []);
+  useEffect(() => {
+    void load().catch((e: Error) => onError(e.message));
+  }, [load, onError]);
+
+  return (
+    <Card>
+      <CardHeader title="分析卡片" subtitle="证据行强制含 [来源, 截至时间]" />
+      <Table>
+        <THead>
+          <TR>
+            <TH>标的</TH>
+            <TH>观点</TH>
+            <TH>置信度</TH>
+            <TH>产出角色</TH>
+            <TH>时效</TH>
+            <TH>回检</TH>
+            <TH>证据摘录</TH>
+          </TR>
+        </THead>
+        <TBody>
+          {items.length === 0 ? (
+            <TR>
+              <TD className="text-muted" colSpan={7}>
+                尚无卡片。完成一轮对话后将自动入库。
+              </TD>
+            </TR>
+          ) : null}
+          {items.map((c) => (
+            <TR key={c.id}>
+              <TD mono>{c.symbol || "—"}</TD>
+              <TD>{c.view}</TD>
+              <TD mono>{Number(c.confidence || 0).toFixed(2)}</TD>
+              <TD>{c.created_by}</TD>
+              <TD className="text-muted text-[12px]">
+                {c.expires_at ? String(c.expires_at).slice(0, 16) : "—"}
+              </TD>
+              <TD>
+                {c.hit === true ? (
+                  <Badge tone="fresh">命中</Badge>
+                ) : c.hit === false ? (
+                  <Badge tone="stale">未命中</Badge>
+                ) : (
+                  <span className="text-muted">待回检</span>
+                )}
+              </TD>
+              <TD className="max-w-[320px] truncate text-[12px] text-muted">
+                {(c.evidence || [])[0] || "—"}
+              </TD>
+            </TR>
+          ))}
+        </TBody>
+      </Table>
+    </Card>
+  );
+}
+
+function GraphTab({ onError }: { onError: (e: string | null) => void }) {
+  const [q, setQ] = useState("");
+  const [rel, setRel] = useState("");
+  const [pathA, setPathA] = useState("");
+  const [pathB, setPathB] = useState("");
+  const [graph, setGraph] = useState<{ nodes: any[]; edges: any[]; stats?: any }>({
+    nodes: [],
+    edges: [],
+  });
+  const [highlight, setHighlight] = useState<Set<string>>(new Set());
+
+  const load = useCallback(async () => {
+    const params = new URLSearchParams();
+    if (q.trim()) params.set("q", q.trim());
+    if (rel.trim()) params.set("rel", rel.trim());
+    const res = await fetch(`/api/memory/graph?${params}`);
+    if (!res.ok) throw new Error(await res.text());
+    setGraph(await res.json());
+    setHighlight(new Set());
+  }, [q, rel]);
+
+  useEffect(() => {
+    void load().catch((e: Error) => onError(e.message));
+  }, [load, onError]);
+
+  const option = useMemo(() => {
+    const cats = ["Company", "Industry", "Person", "Event", "Concept"];
+    return {
+      backgroundColor: "transparent",
+      tooltip: {},
+      legend: {
+        data: cats,
+        textStyle: { color: "#8a8378" },
+        bottom: 0,
+      },
+      series: [
+        {
+          type: "graph",
+          layout: "force",
+          roam: true,
+          draggable: true,
+          categories: cats.map((c) => ({ name: c, itemStyle: { color: LABEL_COLOR[c] } })),
+          force: { repulsion: 180, edgeLength: [60, 140] },
+          label: { show: true, color: "#ede8df", fontSize: 11 },
+          edgeLabel: {
+            show: true,
+            formatter: (p: any) => p.data.relType || p.data.name || "",
+            color: "#8a8378",
+            fontSize: 10,
+          },
+          lineStyle: { color: "#2e2a23", curveness: 0.12 },
+          data: (graph.nodes || []).map((n) => ({
+            id: n.id,
+            name: n.name,
+            category: Math.max(0, cats.indexOf(n.label)),
+            symbolSize: highlight.has(n.id) ? 28 : 18,
+            itemStyle: highlight.has(n.id)
+              ? { borderColor: "#c9a86a", borderWidth: 2 }
+              : undefined,
+          })),
+          links: (graph.edges || []).map((e) => ({
+            source: e.source,
+            target: e.target,
+            relType: e.type,
+            name: e.type,
+            lineStyle: highlight.has(e.id)
+              ? { color: "#c9a86a", width: 2 }
+              : { width: 1 },
+          })),
+        },
+      ],
+    };
+  }, [graph, highlight]);
+
+  const onChartClick = async (params: any) => {
+    if (params.dataType !== "node" || !params.data?.id) return;
+    const res = await fetch(`/api/memory/graph/expand/${encodeURIComponent(params.data.id)}`);
+    if (!res.ok) return;
+    const extra = await res.json();
+    setGraph((prev) => {
+      const nmap = new Map(prev.nodes.map((n) => [n.id, n]));
+      for (const n of extra.nodes || []) nmap.set(n.id, n);
+      const emap = new Map(prev.edges.map((e) => [e.id, e]));
+      for (const e of extra.edges || []) emap.set(e.id, e);
+      return { ...prev, nodes: [...nmap.values()], edges: [...emap.values()] };
+    });
+  };
+
+  const runPath = async () => {
+    if (!pathA || !pathB) return;
+    const res = await fetch(
+      `/api/memory/graph/path?a=${encodeURIComponent(pathA)}&b=${encodeURIComponent(pathB)}`,
+    );
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    setGraph((prev) => ({
+      ...prev,
+      nodes: mergeUnique(prev.nodes, data.nodes || []),
+      edges: mergeUnique(prev.edges, data.edges || []),
+    }));
+    setHighlight(new Set([...(data.nodes || []).map((n: any) => n.id), ...(data.edges || []).map((e: any) => e.id)]));
+  };
+
+  return (
+    <div className="grid gap-4 lg:grid-cols-[260px_1fr]">
+      <aside className="space-y-3 rounded-[8px] border border-line bg-panel p-3">
+        <label className="block text-[12px] text-muted">
+          搜索实体
+          <input
+            className="mt-1 w-full rounded-[6px] border border-line bg-base px-2 py-1.5 text-ink"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="公司_600519"
+          />
+        </label>
+        <label className="block text-[12px] text-muted">
+          关系过滤（逗号分隔）
+          <input
+            className="mt-1 w-full rounded-[6px] border border-line bg-base px-2 py-1.5 text-ink"
+            value={rel}
+            onChange={(e) => setRel(e.target.value)}
+            placeholder="BELONGS_TO,MENTIONED_IN"
+          />
+        </label>
+        <Button onClick={() => void load().catch((e: Error) => onError(e.message))}>刷新图谱</Button>
+        <div className="border-t border-line pt-3">
+          <p className="text-[12px] text-muted">两实体路径高亮</p>
+          <input
+            className="mt-1 w-full rounded-[6px] border border-line bg-base px-2 py-1.5 text-ink"
+            value={pathA}
+            onChange={(e) => setPathA(e.target.value)}
+            placeholder="实体 A"
+          />
+          <input
+            className="mt-1 w-full rounded-[6px] border border-line bg-base px-2 py-1.5 text-ink"
+            value={pathB}
+            onChange={(e) => setPathB(e.target.value)}
+            placeholder="实体 B"
+          />
+          <Button
+            className="mt-2"
+            variant="secondary"
+            onClick={() => void runPath().catch((e: Error) => onError(e.message))}
+          >
+            高亮路径
+          </Button>
+        </div>
+        <p className="text-[12px] text-muted">
+          节点 {(graph.stats || {}).nodes ?? graph.nodes.length} · 关系{" "}
+          {(graph.stats || {}).relationships ?? graph.edges.length}
+        </p>
+        <p className="text-[11px] text-muted">点击节点展开 1 度关系；边上文字为关系类型。</p>
+      </aside>
+      <div className="min-h-[520px] rounded-[8px] border border-line bg-panel">
+        <ReactECharts
+          option={option}
+          style={{ height: 520, width: "100%" }}
+          onEvents={{ click: onChartClick }}
+        />
+      </div>
+    </div>
+  );
+}
+
+function mergeUnique(a: any[], b: any[]) {
+  const m = new Map(a.map((x) => [x.id, x]));
+  for (const x of b) m.set(x.id, x);
+  return [...m.values()];
+}
+
+function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
+  const [stats, setStats] = useState<any>(null);
+  const [items, setItems] = useState<any[]>([]);
+  const [dragOver, setDragOver] = useState(false);
+
+  const refresh = useCallback(async () => {
+    const [s, k] = await Promise.all([
+      fetch("/api/memory/knowledge/stats").then((r) => r.json()),
+      fetch("/api/memory/knowledge").then((r) => r.json()),
+    ]);
+    setStats(s);
+    setItems(k.items || []);
+  }, []);
+
+  useEffect(() => {
+    void refresh().catch((e: Error) => onError(e.message));
+  }, [refresh, onError]);
+
+  const upload = async (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("symbols", "600519");
+    const res = await fetch("/api/memory/knowledge/upload", { method: "POST", body: fd });
+    if (!res.ok) throw new Error(await res.text());
+    await refresh();
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="grid gap-3 sm:grid-cols-3">
+        {(stats?.by_source || []).map((s: any) => (
+          <div key={s.source_type} className="rounded-[8px] border border-line bg-panel px-3 py-3">
+            <p className="text-[11px] uppercase tracking-wide text-muted">{s.source_type}</p>
+            <p className="mt-1 font-num text-[22px] text-ink">{s.count}</p>
+            <p className="text-[11px] text-muted">
+              最近 {s.last_ingested_at ? String(s.last_ingested_at).slice(0, 19) : "—"}
+            </p>
+          </div>
+        ))}
+        <div className="rounded-[8px] border border-line bg-panel px-3 py-3">
+          <p className="text-[11px] uppercase tracking-wide text-muted">失败 / 待重试</p>
+          <p className="mt-1 font-num text-[22px] text-up">{stats?.failed_jobs ?? 0}</p>
+          <p className="text-[11px] text-muted">pending {stats?.pending_jobs ?? 0}</p>
+        </div>
+      </div>
+
+      <div
+        className={[
+          "rounded-[8px] border border-dashed px-4 py-8 text-center transition-colors duration-150",
+          dragOver ? "border-accent bg-elevated" : "border-line bg-panel",
+        ].join(" ")}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragOver(true);
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragOver(false);
+          const f = e.dataTransfer.files?.[0];
+          if (f) void upload(f).catch((err: Error) => onError(err.message));
+        }}
+      >
+        <p className="text-ink">拖拽研报（pdf / md / txt）到此处自动入库</p>
+        <label className="mt-3 inline-block cursor-pointer text-[13px] text-accent">
+          或选择文件
+          <input
+            type="file"
+            className="hidden"
+            accept=".pdf,.md,.txt,.csv"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void upload(f).catch((err: Error) => onError(err.message));
+            }}
+          />
+        </label>
+        <div className="mt-3 flex justify-center gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() =>
+              void fetch("/api/memory/knowledge/announcements", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ symbols: ["600519"] }),
+              })
+                .then(() => refresh())
+                .catch((e: Error) => onError(e.message))
+            }
+          >
+            抓取演示公告
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() =>
+              void fetch("/api/memory/knowledge/rss", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ url: "https://example.com/rss", limit: 1 }),
+              })
+                .then(() => refresh())
+                .catch((e: Error) => onError(e.message))
+            }
+          >
+            演示 RSS 入库
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() =>
+              void fetch("/api/memory/knowledge/retry", { method: "POST" })
+                .then(() => refresh())
+                .catch((e: Error) => onError(e.message))
+            }
+          >
+            重试失败队列
+          </Button>
+        </div>
+      </div>
+
+      <Card>
+        <CardHeader title="最近入库" />
+        <Table>
+          <THead>
+            <TR>
+              <TH>标题</TH>
+              <TH>来源类型</TH>
+              <TH>source</TH>
+              <TH>data_asof</TH>
+              <TH>标的</TH>
+            </TR>
+          </THead>
+          <TBody>
+            {items.map((it) => (
+              <TR key={it.id}>
+                <TD>{it.title}</TD>
+                <TD>
+                  <Badge>{it.source_type}</Badge>
+                </TD>
+                <TD className="max-w-[200px] truncate text-[12px] text-muted">{it.source}</TD>
+                <TD mono className="text-[12px]">
+                  {String(it.data_asof || "").slice(0, 19)}
+                </TD>
+                <TD mono>{(it.symbols || []).join(",") || "—"}</TD>
+              </TR>
+            ))}
+          </TBody>
+        </Table>
+      </Card>
+
+      {(stats?.dead_letters || []).length ? (
+        <Card>
+          <CardHeader title="失败 / 死信" subtitle="指数退避重试后仍失败的任务" />
+          <ul className="space-y-2 px-3 pb-3 text-[12px] text-muted">
+            {stats.dead_letters.map((j: any) => (
+              <li key={j.id}>
+                [{j.status}] {j.source_type} · attempts={j.attempts} · {j.last_error}
+              </li>
+            ))}
+          </ul>
+        </Card>
+      ) : null}
+    </div>
+  );
+}
+
+function EpisodicTab({ onError }: { onError: (e: string | null) => void }) {
+  const [items, setItems] = useState<any[]>([]);
+  const load = useCallback(async () => {
+    const res = await fetch("/api/memory/episodic");
+    if (!res.ok) throw new Error(await res.text());
+    setItems((await res.json()).items || []);
+  }, []);
+  useEffect(() => {
+    void load().catch((e: Error) => onError(e.message));
+  }, [load, onError]);
+
+  return (
+    <div className="space-y-3">
+      {items.length === 0 ? (
+        <p className="py-12 text-center text-[13px] text-muted">尚无情景记忆。会话结束后自动总结入库。</p>
+      ) : null}
+      {items.map((e) => (
+        <article key={e.id} className="rounded-[8px] border border-line bg-panel px-4 py-3">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-[14px] text-ink">{e.title}</h3>
+              <p className="mt-1 text-[12px] text-muted">{String(e.created_at || "").slice(0, 19)}</p>
+            </div>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() =>
+                void fetch(`/api/memory/episodic/${e.id}`, { method: "DELETE" })
+                  .then(load)
+                  .catch((err: Error) => onError(err.message))
+              }
+            >
+              删除
+            </Button>
+          </div>
+          <p className="mt-2 whitespace-pre-wrap text-[13px] text-ink">{e.summary}</p>
+          <p className="mt-2 text-[12px] text-muted">
+            标的 {(e.symbols || []).join(", ") || "—"}
+          </p>
+        </article>
+      ))}
+    </div>
+  );
+}
+
+function GrowthTab({ onError }: { onError: (e: string | null) => void }) {
+  const [items, setItems] = useState<any[]>([]);
+  useEffect(() => {
+    void fetch("/api/memory/growth")
+      .then((r) => r.json())
+      .then((d) => setItems(d.items || []))
+      .catch((e: Error) => onError(e.message));
+  }, [onError]);
+
+  return (
+    <div className="grid gap-3 md:grid-cols-2">
+      {items.length === 0 ? (
+        <p className="col-span-full py-12 text-center text-[13px] text-muted">
+          暂无成长数据。产出分析卡片后按角色累计命中率。
+        </p>
+      ) : null}
+      {items.map((g) => (
+        <article key={g.role_id} className="rounded-[8px] border border-line bg-panel px-4 py-4">
+          <h3 className="text-[14px] text-accent">{g.role_id}</h3>
+          <p className="mt-2 font-num text-[28px] text-ink">{(g.hit_rate * 100).toFixed(0)}%</p>
+          <p className="text-[12px] text-muted">
+            卡片 {g.cards_total} · 命中 {g.cards_hit}
+          </p>
+          <p className="mt-3 text-[13px] text-ink">{g.report}</p>
+        </article>
+      ))}
+    </div>
+  );
+}

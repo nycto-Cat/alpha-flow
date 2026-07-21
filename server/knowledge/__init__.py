@@ -1,1 +1,1 @@
-# Knowledge ingest pipeline (M4)
+"""Knowledge package exports."""

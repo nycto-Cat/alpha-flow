@@ -1,0 +1,187 @@
+"""Memory / knowledge REST API (M4)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from pydantic import BaseModel, Field
+
+from server.knowledge.connectors import announcement as ann_conn
+from server.knowledge.connectors import rss as rss_conn
+from server.knowledge.connectors import upload as upload_conn
+from server.knowledge.ingest import ingest_stats, list_knowledge, retry_due_jobs
+from server.memory import cards, episodic, graph as kg, retriever, working
+
+router = APIRouter(prefix="/api", tags=["memory"])
+
+
+class WatchlistBody(BaseModel):
+    symbol: str
+    name: str | None = None
+    notes: str | None = None
+
+
+class PositionBody(BaseModel):
+    symbol: str
+    quantity: float = 0
+    cost: float = 0
+    notes: str | None = None
+
+
+class RetrieveBody(BaseModel):
+    query: str = Field(min_length=1)
+    top_k: int = 8
+
+
+class RssBody(BaseModel):
+    url: str = Field(min_length=1)
+    limit: int = 5
+
+
+class AnnounceBody(BaseModel):
+    symbols: list[str] = Field(default_factory=list)
+
+
+@router.get("/memory/working")
+async def api_working() -> dict[str, Any]:
+    return await working.snapshot()
+
+
+@router.post("/memory/watchlist")
+async def api_watchlist_upsert(body: WatchlistBody) -> dict[str, Any]:
+    return await working.upsert_watchlist(body.symbol, name=body.name, notes=body.notes)
+
+
+@router.delete("/memory/watchlist/{symbol}")
+async def api_watchlist_delete(symbol: str) -> dict[str, Any]:
+    ok = await working.delete_watchlist(symbol)
+    if not ok:
+        raise HTTPException(404, "not found")
+    return {"ok": True}
+
+
+@router.post("/memory/positions")
+async def api_position_upsert(body: PositionBody) -> dict[str, Any]:
+    return await working.upsert_position(
+        body.symbol, quantity=body.quantity, cost=body.cost, notes=body.notes
+    )
+
+
+@router.get("/memory/cards")
+async def api_cards(
+    symbol: str | None = None,
+    limit: int = Query(50, ge=1, le=200),
+) -> dict[str, Any]:
+    items = await cards.list_cards(symbol=symbol, limit=limit)
+    return {"items": items, "count": len(items)}
+
+
+@router.get("/memory/cards/{card_id}")
+async def api_card(card_id: str) -> dict[str, Any]:
+    item = await cards.get_card(card_id)
+    if not item:
+        raise HTTPException(404, "card not found")
+    return item
+
+
+@router.get("/memory/episodic")
+async def api_episodic(limit: int = Query(50, ge=1, le=200)) -> dict[str, Any]:
+    items = await episodic.list_episodic(limit=limit)
+    return {"items": items, "count": len(items)}
+
+
+@router.delete("/memory/episodic/{eid}")
+async def api_episodic_delete(eid: str) -> dict[str, Any]:
+    ok = await episodic.delete_episodic(eid)
+    if not ok:
+        raise HTTPException(404, "not found")
+    return {"ok": True}
+
+
+@router.get("/memory/growth")
+async def api_growth() -> dict[str, Any]:
+    items = await cards.list_growth()
+    return {"items": items}
+
+
+@router.get("/memory/knowledge")
+async def api_knowledge(
+    source_type: str | None = None,
+    q: str | None = None,
+    limit: int = Query(50, ge=1, le=200),
+) -> dict[str, Any]:
+    items = await list_knowledge(source_type=source_type, q=q, limit=limit)
+    return {"items": items, "count": len(items)}
+
+
+@router.get("/memory/knowledge/stats")
+async def api_knowledge_stats() -> dict[str, Any]:
+    return await ingest_stats()
+
+
+@router.post("/memory/knowledge/retry")
+async def api_knowledge_retry() -> dict[str, Any]:
+    n = await retry_due_jobs()
+    return {"retried": n}
+
+
+@router.post("/memory/knowledge/rss")
+async def api_ingest_rss(body: RssBody) -> dict[str, Any]:
+    results = await rss_conn.ingest_rss(body.url, limit=body.limit)
+    return {"items": results, "count": len(results)}
+
+
+@router.post("/memory/knowledge/announcements")
+async def api_ingest_announcements(body: AnnounceBody) -> dict[str, Any]:
+    results = await ann_conn.ingest_announcements(body.symbols or None)
+    return {"items": results, "count": len(results)}
+
+
+@router.post("/memory/knowledge/upload")
+async def api_upload_report(
+    file: UploadFile = File(...),
+    symbols: str = Form(""),
+) -> dict[str, Any]:
+    data = await file.read()
+    syms = [s.strip() for s in symbols.split(",") if s.strip()]
+    result = await upload_conn.ingest_upload(file.filename or "upload.txt", data, symbols=syms)
+    return result
+
+
+@router.post("/memory/retrieve")
+async def api_retrieve(body: RetrieveBody) -> dict[str, Any]:
+    hits = await retriever.retrieve(body.query, top_k=body.top_k)
+    return {"items": hits, "count": len(hits)}
+
+
+@router.get("/memory/graph")
+async def api_graph(
+    q: str | None = None,
+    rel: str | None = Query(default=None, description="comma-separated rel types"),
+    limit: int = 60,
+) -> dict[str, Any]:
+    rels = [r.strip() for r in (rel or "").split(",") if r.strip()] or None
+    if q:
+        return kg.neighborhood(q, rel_filter=rels, limit=limit)
+    return kg.overview(limit=limit, rel_filter=rels)
+
+
+@router.get("/memory/graph/search")
+async def api_graph_search(q: str = Query(min_length=1)) -> dict[str, Any]:
+    return {"items": kg.search_entities(q)}
+
+
+@router.get("/memory/graph/expand/{node_id}")
+async def api_graph_expand(node_id: str) -> dict[str, Any]:
+    return kg.expand_node(node_id)
+
+
+@router.get("/memory/graph/path")
+async def api_graph_path(a: str = Query(...), b: str = Query(...)) -> dict[str, Any]:
+    return kg.shortest_path(a, b)
+
+
+@router.get("/memory/graph/stats")
+async def api_graph_stats() -> dict[str, Any]:
+    return kg.stats()

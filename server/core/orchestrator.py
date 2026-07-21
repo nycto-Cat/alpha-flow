@@ -18,6 +18,7 @@ from server.core.model_provider import ModelProvider, ModelProviderError
 from server.core.roles import RoleDef, get_role, load_roles
 from server.core.stream import StreamEvent
 from server.core.tools import ToolResult, run_tool, summarize_for_llm
+from server.memory.retriever import format_context_for_llm
 
 DemoMode = Literal["fabricate_numbers", "missing_evidence"] | None
 
@@ -138,6 +139,12 @@ async def run_orchestrator(
     yield se.role_start(sid, sm.id, role_name=sm.name)
 
     try:
+        memory_ctx = ""
+        try:
+            memory_ctx = await format_context_for_llm(task, top_k=6)
+        except Exception:  # noqa: BLE001
+            memory_ctx = ""
+
         # ---- Plan ----
         yield se.token_event(sid, sm.id, "正在拆解执行计划…\n", phase="plan")
         if abort_event.is_set():
@@ -145,11 +152,15 @@ async def run_orchestrator(
                 yield ev
             return
 
+        plan_user = task
+        if memory_ctx:
+            plan_user = f"{task}\n\n{memory_ctx}"
+
         try:
             plan_data = await provider.complete_json(
                 [
                     {"role": "system", "content": sm.system_prompt + "\n" + PLAN_JSON_HINT},
-                    {"role": "user", "content": task},
+                    {"role": "user", "content": plan_user},
                 ],
                 temperature=0.0,
                 max_tokens=2048,
@@ -185,6 +196,21 @@ async def run_orchestrator(
                     )
                     result = run_tool(step.tool, step.arguments)
                     tool_results.append(result)
+                    if result.persist:
+                        try:
+                            from server.knowledge.ingest import ingest_document
+
+                            await ingest_document(
+                                title=f"tool:{step.tool}",
+                                body=result.summary,
+                                source=result.source,
+                                source_type="tool",
+                                data_asof=result.data_asof,
+                                symbols=[str(step.arguments.get("symbol") or "")],
+                                meta={"tool": step.tool, "arguments": step.arguments},
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
                     yield se.tool_result_event(
                         sid,
                         role=role.id,
@@ -483,6 +509,16 @@ def _deterministic_draft(task: str, tool_results: list[ToolResult]) -> str:
 def _build_card(task: str, tool_results: list[ToolResult], draft: str) -> dict[str, Any]:
     symbol = _guess_symbol(task)
     evidence = [
+        {
+            "source": tr.source,
+            "data_asof": tr.data_asof.isoformat(),
+            "summary": tr.summary,
+            "text": tr.summary,
+        }
+        for tr in tool_results[:5]
+    ]
+    # Also keep string form with mandatory [source, asof] for UI badges
+    evidence_lines = [
         f"[{tr.source}, {tr.data_asof.isoformat()}] {tr.summary}" for tr in tool_results[:5]
     ]
     return {
@@ -490,7 +526,7 @@ def _build_card(task: str, tool_results: list[ToolResult], draft: str) -> dict[s
         "symbol": symbol,
         "title": f"{symbol} 研究卡片",
         "view": "关注",
-        "evidence": evidence,
+        "evidence": evidence_lines or evidence,
         "confidence": 0.6,
         "created_by": "strategy_manager",
         "created_at": datetime.now(timezone.utc).isoformat(),

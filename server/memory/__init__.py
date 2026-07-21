@@ -1,1 +1,1 @@
-# Memory layer (M4)
+"""Memory package exports."""
