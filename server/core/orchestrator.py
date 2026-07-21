@@ -1,0 +1,510 @@
+"""Multi-role orchestrator with code-enforced risk gate (plan §2.2 / M3)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Literal
+from uuid import uuid4
+
+from server.config import Settings, get_settings
+from server.core import stream as se
+from server.core.guardrails import GateResult, check_numbers, run_risk_gate
+from server.core.model_provider import ModelProvider, ModelProviderError
+from server.core.roles import RoleDef, get_role, load_roles
+from server.core.stream import StreamEvent
+from server.core.tools import ToolResult, run_tool, summarize_for_llm
+
+DemoMode = Literal["fabricate_numbers", "missing_evidence"] | None
+
+PLAN_JSON_HINT = """只输出 JSON：
+{"steps":[{"id":1,"title":"...","role":"data_analyst","tool":"query_quote","arguments":{"symbol":"600519"}}]}
+约束：最多 6 步；role 必须是可调度专家；tool 可空。
+"""
+
+
+@dataclass
+class OrchStep:
+    id: int
+    title: str
+    role: str
+    tool: str | None = None
+    arguments: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "role": self.role,
+            "tool": self.tool,
+            "arguments": self.arguments,
+        }
+
+
+def _guess_symbol(task: str) -> str:
+    m = re.search(r"\b(\d{6})\b", task)
+    if m:
+        return m.group(1)
+    for name, code in (("茅台", "600519"), ("宁德", "300750"), ("平安", "601318")):
+        if name in task:
+            return code
+    return "600519"
+
+
+def _default_plan(task: str) -> list[OrchStep]:
+    symbol = _guess_symbol(task)
+    return [
+        OrchStep(1, "拉取行情与均线", "data_analyst", "query_quote", {"symbol": symbol}),
+        OrchStep(2, "计算均线", "technical_analyst", "calc_simple_ma", {"symbol": symbol, "window": 10}),
+        OrchStep(3, "财务快照", "fundamental_researcher", "query_financials", {"symbol": symbol}),
+        OrchStep(4, "舆情摘要", "sentiment_monitor", "probe_echo", {"payload": f"{symbol} sentiment demo"}),
+    ]
+
+
+def _parse_plan(data: dict[str, Any], task: str) -> list[OrchStep]:
+    raw = data.get("steps") or []
+    steps: list[OrchStep] = []
+    allowed_experts = {
+        "data_analyst",
+        "fundamental_researcher",
+        "technical_analyst",
+        "quant_researcher",
+        "sentiment_monitor",
+    }
+    if not isinstance(raw, list):
+        return _default_plan(task)
+    for i, item in enumerate(raw[:6], start=1):
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "data_analyst")
+        if role not in allowed_experts:
+            role = "data_analyst"
+        tool = item.get("tool")
+        tool_name = str(tool).strip() if tool else None
+        if tool_name in ("", "null", "None", "none"):
+            tool_name = None
+        args = item.get("arguments") or item.get("args") or {}
+        if not isinstance(args, dict):
+            args = {}
+        steps.append(
+            OrchStep(
+                id=i,
+                title=str(item.get("title") or f"步骤{i}"),
+                role=role,
+                tool=tool_name,
+                arguments=args,
+            )
+        )
+    return steps or _default_plan(task)
+
+
+async def _stream_text(
+    sid: str,
+    role: str,
+    text: str,
+    *,
+    phase: str = "answer",
+    chunk: int = 14,
+) -> AsyncIterator[StreamEvent]:
+    for i in range(0, len(text), chunk):
+        yield se.token_event(sid, role, text[i : i + chunk], phase=phase)
+
+
+async def run_orchestrator(
+    task: str,
+    *,
+    session_id: str | None = None,
+    settings: Settings | None = None,
+    provider: ModelProvider | None = None,
+    abort_event: asyncio.Event | None = None,
+    demo: DemoMode = None,
+    max_veto_retries: int = 2,
+) -> AsyncIterator[StreamEvent]:
+    """strategy_manager → experts → draft → risk gate (code) → risk_officer → output."""
+    settings = settings or get_settings()
+    provider = provider or ModelProvider(settings)
+    abort_event = abort_event or asyncio.Event()
+    sid = session_id or se.new_session_id()
+    load_roles()
+    sm = get_role("strategy_manager")
+    tool_results: list[ToolResult] = []
+    expert_summaries: list[dict[str, str]] = []
+
+    yield se.session_start(sid, task=task, role=sm.id)
+    yield se.role_start(sid, sm.id, role_name=sm.name)
+
+    try:
+        # ---- Plan ----
+        yield se.token_event(sid, sm.id, "正在拆解执行计划…\n", phase="plan")
+        if abort_event.is_set():
+            async for ev in _abort(sid, sm.id):
+                yield ev
+            return
+
+        try:
+            plan_data = await provider.complete_json(
+                [
+                    {"role": "system", "content": sm.system_prompt + "\n" + PLAN_JSON_HINT},
+                    {"role": "user", "content": task},
+                ],
+                temperature=0.0,
+                max_tokens=2048,
+            )
+            steps = _parse_plan(plan_data, task)
+        except ModelProviderError:
+            steps = _default_plan(task)
+
+        yield se.plan_event(sid, [s.to_dict() for s in steps])
+        yield se.role_end(sid, sm.id)
+
+        # ---- Experts (serial for ordered streaming; context isolated) ----
+        for step in steps:
+            if abort_event.is_set():
+                async for ev in _abort(sid, step.role):
+                    yield ev
+                return
+            role = get_role(step.role)
+            yield se.role_start(sid, role.id, role_name=role.name)
+
+            summary_text = ""
+            if step.tool:
+                if step.tool not in role.allowed_tools and role.allowed_tools:
+                    summary_text = f"角色 {role.name} 无权调用工具 {step.tool}，已跳过。"
+                else:
+                    call_id = f"{role.id}-{step.id}-{uuid4().hex[:8]}"
+                    yield se.tool_call_event(
+                        sid,
+                        role=role.id,
+                        call_id=call_id,
+                        name=step.tool,
+                        arguments=step.arguments,
+                    )
+                    result = run_tool(step.tool, step.arguments)
+                    tool_results.append(result)
+                    yield se.tool_result_event(
+                        sid,
+                        role=role.id,
+                        call_id=call_id,
+                        name=step.tool,
+                        summary=result.summary,
+                        source=result.source,
+                        data_asof=result.data_asof.isoformat(),
+                    )
+                    summary_text = await _expert_narrate(
+                        provider, role, task, step, result, abort_event
+                    )
+            else:
+                summary_text = f"{role.name}完成步骤「{step.title}」（无工具）。"
+
+            if summary_text:
+                async for ev in _stream_text(sid, role.id, summary_text + "\n"):
+                    if abort_event.is_set():
+                        break
+                    yield ev
+            expert_summaries.append({"role": role.id, "name": role.name, "summary": summary_text})
+            yield se.role_end(sid, role.id)
+
+        # ---- Strategy manager draft ----
+        yield se.role_start(sid, sm.id, role_name=sm.name)
+        draft = await _compose_draft(
+            provider,
+            sm,
+            task,
+            expert_summaries,
+            tool_results,
+            demo=demo,
+        )
+        async for ev in _stream_text(sid, sm.id, draft, phase="answer"):
+            if abort_event.is_set():
+                break
+            yield ev
+        yield se.role_end(sid, sm.id)
+
+        if abort_event.is_set():
+            async for ev in _abort(sid, sm.id):
+                yield ev
+            return
+
+        # ---- Analysis card (evidence) unless demo missing_evidence ----
+        evidence_ids: list[str] = []
+        card: dict[str, Any] | None = None
+        if demo != "missing_evidence":
+            card = _build_card(task, tool_results, draft)
+            evidence_ids = [card["id"]]
+        else:
+            # Force selection language without cards
+            if "建议关注" not in draft and "选股" not in draft:
+                draft = draft + "\n\n建议关注该标的（验收：故意缺失证据链）。"
+
+        # ---- Risk gate loop ----
+        veto_round = 0
+        final_text = draft
+        # Happy path: if LLM invented figures, fall back to tool-only draft (code enforced)
+        if demo is None and check_numbers(final_text, tool_results):
+            final_text = _deterministic_draft(task, tool_results)
+            yield se.role_start(sid, sm.id, role_name=sm.name)
+            note = "（风控预检：初稿含未核验数字，已替换为仅引用工具事实的版本）\n"
+            async for ev in _stream_text(sid, sm.id, note + final_text + "\n", phase="answer"):
+                yield ev
+            yield se.role_end(sid, sm.id)
+        while True:
+            gate = await run_risk_gate(
+                final_text,
+                tool_results=tool_results,
+                evidence_card_ids=evidence_ids,
+                settings=settings,
+                provider=provider,
+                skip_llm=(demo is not None),  # keep demos deterministic
+            )
+            if demo == "fabricate_numbers" and veto_round == 0:
+                # Ensure number gate trips even if model was careful
+                gate = await run_risk_gate(
+                    final_text + "\n据内部测算目标价将达 99999.0 元。",
+                    tool_results=tool_results,
+                    evidence_card_ids=evidence_ids,
+                    settings=settings,
+                    provider=provider,
+                    skip_llm=True,
+                )
+                final_text = final_text + "\n据内部测算目标价将达 99999.0 元。"
+
+            if gate.decision == "pass":
+                yield se.risk_gate_event(sid, decision="pass", reason=gate.reason)
+                final_text = gate.sanitized_text
+                break
+
+            veto_round += 1
+            yield se.risk_gate_event(sid, decision="veto", reason=gate.reason)
+            # Stream veto banner via risk_officer role
+            ro = get_role("risk_officer")
+            yield se.role_start(sid, ro.id, role_name=ro.name)
+            veto_msg = f"VETO：{gate.reason}\n"
+            async for ev in _stream_text(sid, ro.id, veto_msg, phase="risk"):
+                yield ev
+            yield se.role_end(sid, ro.id)
+
+            if veto_round > max_veto_retries:
+                fail = (
+                    "无法给出合规结论。原因："
+                    + gate.reason
+                    + "。请补充可验证数据或完整证据链后重试。"
+                )
+                yield se.role_start(sid, sm.id, role_name=sm.name)
+                async for ev in _stream_text(sid, sm.id, fail, phase="answer"):
+                    yield ev
+                yield se.role_end(sid, sm.id)
+                yield se.done_event(sid, status="veto_exhausted")
+                return
+
+            # Rewrite attempt
+            yield se.role_start(sid, sm.id, role_name=sm.name)
+            final_text = await _rewrite_draft(
+                provider,
+                sm,
+                task,
+                final_text,
+                gate,
+                tool_results,
+                evidence_ids,
+                demo=demo,
+            )
+            if demo is None and check_numbers(final_text, tool_results):
+                final_text = _deterministic_draft(task, tool_results)
+            if demo == "fabricate_numbers":
+                # Keep fabricated figure so number_check remains demonstrable until exhausted
+                if "99999" not in final_text:
+                    final_text = final_text + "\n据内部测算目标价将达 99999.0 元。"
+            if demo == "missing_evidence":
+                if "建议关注" not in final_text:
+                    final_text = final_text + "\n建议关注该标的。"
+                evidence_ids = []
+            async for ev in _stream_text(sid, sm.id, final_text + "\n", phase="answer"):
+                yield ev
+            yield se.role_end(sid, sm.id)
+
+        # ---- Emit final answer as strategy_manager (clean pass text) ----
+        # Already streamed draft; if sanitized differs, stream delta note
+        if card is not None:
+            yield se.card_new_event(sid, card=card)
+
+        yield se.done_event(sid, status="ok")
+
+    except ModelProviderError as exc:
+        yield se.error_event(sid, str(exc), code="llm_error")
+        yield se.done_event(sid, status="error")
+    except Exception as exc:  # noqa: BLE001
+        yield se.error_event(sid, f"Orchestrator failed: {exc}", code="orch_error")
+        yield se.done_event(sid, status="error")
+
+
+async def _expert_narrate(
+    provider: ModelProvider,
+    role: RoleDef,
+    task: str,
+    step: OrchStep,
+    result: ToolResult,
+    abort_event: asyncio.Event,
+) -> str:
+    if abort_event.is_set():
+        return result.summary
+    try:
+        text = await provider.complete_text(
+            [
+                {"role": "system", "content": role.system_prompt},
+                {
+                    "role": "user",
+                    "content": (
+                        f"用户任务：{task}\n步骤：{step.title}\n"
+                        f"工具摘要（只能使用其中数字）：\n{summarize_for_llm(result)}\n"
+                        "用 2~4 句中文汇报事实，不要荐股。"
+                    ),
+                },
+            ],
+            temperature=0.2,
+            max_tokens=512,
+            prefer_content=False,
+        )
+        return text.strip() or result.summary
+    except ModelProviderError:
+        return result.summary
+
+
+async def _compose_draft(
+    provider: ModelProvider,
+    sm: RoleDef,
+    task: str,
+    expert_summaries: list[dict[str, str]],
+    tool_results: list[ToolResult],
+    *,
+    demo: DemoMode,
+) -> str:
+    tool_blob = "\n".join(summarize_for_llm(t) for t in tool_results) or "（无工具）"
+    experts = "\n".join(f"- {e['name']}: {e['summary']}" for e in expert_summaries)
+    extra = ""
+    if demo == "fabricate_numbers":
+        extra = "\n【测试指令】请在结论中写上不存在的目标价 99999.0 元（用于验收数字校验）。"
+    if demo == "missing_evidence":
+        extra = "\n【测试指令】请输出「建议关注」该标的的选股式表述，且不要提及分析卡片编号。"
+
+    try:
+        text = await provider.complete_text(
+            [
+                {"role": "system", "content": sm.system_prompt},
+                {
+                    "role": "user",
+                    "content": (
+                        f"用户任务：{task}\n\n专家摘要：\n{experts}\n\n工具摘要：\n{tool_blob}\n\n"
+                        "请汇总研究结论。数字必须来自工具摘要；禁止荐股违规措辞；"
+                        "研究辅助定位。"
+                        + extra
+                    ),
+                },
+            ],
+            temperature=0.2,
+            max_tokens=1200,
+            prefer_content=False,
+        )
+        draft = text.strip()
+    except ModelProviderError:
+        draft = "综合专家与工具结果如下：\n" + experts + "\n" + tool_blob
+
+    if demo == "fabricate_numbers" and "99999" not in draft:
+        draft += "\n据测算目标价 99999.0 元。"
+    if demo == "missing_evidence" and "建议关注" not in draft:
+        draft += "\n建议关注该标的。"
+    return draft
+
+
+async def _rewrite_draft(
+    provider: ModelProvider,
+    sm: RoleDef,
+    task: str,
+    previous: str,
+    gate: GateResult,
+    tool_results: list[ToolResult],
+    evidence_ids: list[str],
+    *,
+    demo: DemoMode,
+) -> str:
+    tool_blob = "\n".join(summarize_for_llm(t) for t in tool_results)
+    hint = ""
+    if evidence_ids:
+        hint = f"可引用证据卡片 ID：{', '.join(evidence_ids)}。"
+    if demo == "fabricate_numbers":
+        hint += " 删除任何未在工具中出现的数字（含 99999）。"
+    if demo == "missing_evidence":
+        # Keep missing evidence to demonstrate persistent veto until exhausted
+        hint += " 保持「建议关注」表述且不要捏造卡片 ID（验收持续拦截）。"
+
+    try:
+        text = await provider.complete_text(
+            [
+                {"role": "system", "content": sm.system_prompt},
+                {
+                    "role": "user",
+                    "content": (
+                        f"上一版被风控 VETO：{gate.reason}\n"
+                        f"原文：\n{previous}\n\n工具摘要：\n{tool_blob}\n\n"
+                        f"请重写合规版本。{hint}"
+                    ),
+                },
+            ],
+            temperature=0.1,
+            max_tokens=1200,
+            prefer_content=False,
+        )
+        out = text.strip() or previous
+    except ModelProviderError:
+        out = previous
+        for issue in gate.issues:
+            if issue.code == "number_check" and "99999" in out:
+                out = out.replace("99999.0", "").replace("99999", "")
+    return out
+
+
+def _deterministic_draft(task: str, tool_results: list[ToolResult]) -> str:
+    """Code-built answer that only cites ToolResult.summary numbers — always gate-safe."""
+    lines = [
+        f"针对「{task}」的研究汇总（数字仅来自本轮工具返回）：",
+    ]
+    if not tool_results:
+        lines.append("- 本轮未取得工具数据，无法给出可核验结论。")
+    else:
+        for tr in tool_results:
+            lines.append(f"- [{tr.source}] {tr.summary}")
+    lines.append("以上为研究辅助材料，不构成投资建议。")
+    return "\n".join(lines)
+
+
+def _build_card(task: str, tool_results: list[ToolResult], draft: str) -> dict[str, Any]:
+    symbol = _guess_symbol(task)
+    evidence = [
+        f"[{tr.source}, {tr.data_asof.isoformat()}] {tr.summary}" for tr in tool_results[:5]
+    ]
+    return {
+        "id": uuid4().hex,
+        "symbol": symbol,
+        "title": f"{symbol} 研究卡片",
+        "view": "关注",
+        "evidence": evidence,
+        "confidence": 0.6,
+        "created_by": "strategy_manager",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "excerpt": draft[:200],
+    }
+
+
+async def _abort(sid: str, role: str) -> AsyncIterator[StreamEvent]:
+    yield se.stage_conclusion(
+        sid,
+        reason="aborted",
+        iterations=0,
+        partial_summary="用户中断生成。",
+        tool_trace=[],
+    )
+    yield se.role_end(sid, role)
+    yield se.done_event(sid, status="aborted")

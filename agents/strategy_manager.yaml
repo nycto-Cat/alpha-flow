@@ -1,0 +1,19 @@
+id: strategy_manager
+name: 策略经理
+builtin: true
+description: 接收用户任务、拆解执行计划、调度专家角色并汇总结论；唯一可与用户直接对话的内置角色。
+system_prompt_file: prompts/strategy_manager.md
+model: null
+allowed_tools: [query_quote, calc_simple_ma, query_financials, probe_echo]
+memory_policy:
+  read: [working, cards, graph, knowledge]
+  write: [cards]
+can_delegate_to:
+  - data_analyst
+  - fundamental_researcher
+  - technical_analyst
+  - quant_researcher
+  - sentiment_monitor
+max_iterations: 12
+output_schema: AnalysisCard
+color: accent

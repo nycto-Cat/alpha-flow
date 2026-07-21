@@ -1,0 +1,14 @@
+id: sentiment_monitor
+name: 舆情监控员
+builtin: true
+description: 新闻/公告/异动监控与摘要；只报事实与情绪打分，不给买卖建议。
+system_prompt_file: prompts/sentiment_monitor.md
+model: null
+allowed_tools: [probe_echo, query_quote]
+memory_policy:
+  read: [working, knowledge]
+  write: []
+can_delegate_to: []
+max_iterations: 6
+output_schema: AnalysisCard
+color: info

@@ -101,10 +101,36 @@ def probe_echo(payload: str = "ping", **extra: Any) -> ToolResult:
     )
 
 
+def query_financials(symbol: str = "600519", **_extra: Any) -> ToolResult:
+    """Deterministic demo financials snapshot."""
+    symbol = (symbol or "").strip().upper() or "UNKNOWN"
+    digest = int(hashlib.md5(f"fin:{symbol}".encode()).hexdigest()[:8], 16)
+    pe = 8 + (digest % 400) / 10
+    pb = 1 + (digest % 50) / 10
+    revenue = 100 + (digest % 900)
+    data = {
+        "symbol": symbol,
+        "pe": round(pe, 2),
+        "pb": round(pb, 2),
+        "revenue": revenue,
+        "currency": "CNY_yi",
+    }
+    return ToolResult(
+        data=data,
+        summary=(
+            f"{symbol} 演示财务：PE {data['pe']}，PB {data['pb']}，"
+            f"营收约 {data['revenue']} 亿元（本地确定性工具）。"
+        ),
+        source="alphaflow.demo.query_financials",
+        data_asof=_asof(),
+    )
+
+
 TOOL_HANDLERS: dict[str, ToolHandler] = {
     "query_quote": query_quote,
     "calc_simple_ma": calc_simple_ma,
     "probe_echo": probe_echo,
+    "query_financials": query_financials,
 }
 
 
@@ -134,6 +160,18 @@ OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "symbol": {"type": "string"},
                     "window": {"type": "integer", "default": 5},
                 },
+                "required": ["symbol"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_financials",
+            "description": "查询演示财务指标（PE/PB/营收）。",
+            "parameters": {
+                "type": "object",
+                "properties": {"symbol": {"type": "string"}},
                 "required": ["symbol"],
             },
         },

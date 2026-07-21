@@ -1,0 +1,14 @@
+id: technical_analyst
+name: 技术分析师
+builtin: true
+description: K 线形态、技术指标与择时信号；必须标注信号时效。
+system_prompt_file: prompts/technical_analyst.md
+model: null
+allowed_tools: [query_quote, calc_simple_ma]
+memory_policy:
+  read: [working, cards]
+  write: [cards]
+can_delegate_to: []
+max_iterations: 8
+output_schema: AnalysisCard
+color: down

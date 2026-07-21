@@ -22,9 +22,22 @@ export type UiMessage = {
 };
 
 export type TraceState = {
-  steps: Array<{ id: number; title: string; tool?: string | null; done?: boolean }>;
-  tools: Array<{ name: string; status: string; summary?: string; arguments?: unknown }>;
+  steps: Array<{
+    id: number;
+    title: string;
+    role?: string | null;
+    tool?: string | null;
+    done?: boolean;
+  }>;
+  tools: Array<{
+    name: string;
+    role?: string;
+    status: string;
+    summary?: string;
+    arguments?: unknown;
+  }>;
   risk?: { decision: string; reason?: string };
+  cards: Array<{ id: string; title: string; symbol?: string }>;
 };
 
 function toUi(msg: ChatMessage): UiMessage {
@@ -42,7 +55,7 @@ export function useSessionChat() {
   const [sessions, setSessions] = useState<SessionBrief[]>([]);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<UiMessage[]>([]);
-  const [trace, setTrace] = useState<TraceState>({ steps: [], tools: [] });
+  const [trace, setTrace] = useState<TraceState>({ steps: [], tools: [], cards: [] });
   const [streaming, setStreaming] = useState(false);
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -75,12 +88,13 @@ export function useSessionChat() {
     const detail = await getSession(id);
     setSessionId(id);
     setMessages(detail.messages.map(toUi));
-    setTrace({ steps: [], tools: [] });
+    setTrace({ steps: [], tools: [], cards: [] });
     typewriter.reset();
     streamMsgIdRef.current = null;
     // Rebuild light trace from stored events
     const steps: TraceState["steps"] = [];
     const tools: TraceState["tools"] = [];
+    const cards: TraceState["cards"] = [];
     for (const m of detail.messages) {
       if (m.event_type === "plan") {
         const raw = (m.payload?.steps as TraceState["steps"]) || [];
@@ -89,6 +103,7 @@ export function useSessionChat() {
       if (m.event_type === "tool_call") {
         tools.push({
           name: String(m.payload?.name || ""),
+          role: String(m.payload?.role || ""),
           status: "done",
           arguments: m.payload?.arguments,
         });
@@ -107,8 +122,18 @@ export function useSessionChat() {
           });
         }
       }
+      if (m.event_type === "card_new") {
+        const card = (m.payload?.card || {}) as { id?: string; title?: string; symbol?: string };
+        if (card.id) {
+          cards.push({
+            id: String(card.id),
+            title: String(card.title || "分析卡片"),
+            symbol: card.symbol,
+          });
+        }
+      }
     }
-    setTrace({ steps, tools });
+    setTrace({ steps, tools, cards });
   }, [typewriter]);
 
   const handleEvent = useCallback(
@@ -122,19 +147,34 @@ export function useSessionChat() {
           if (ev.session_id) setSessionId(ev.session_id);
           setStreaming(true);
           setError(null);
-          setTrace({ steps: [], tools: [] });
+          setTrace({ steps: [], tools: [], cards: [] });
           typewriter.reset();
-          streamMsgIdRef.current = `stream-${Date.now()}`;
+          streamMsgIdRef.current = null;
+          break;
+        case "role_start": {
+          typewriter.flush();
+          const rid = `stream-${Date.now()}-${payload.role || "role"}`;
+          streamMsgIdRef.current = rid;
+          typewriter.reset();
           setMessages((prev) => [
-            ...prev,
+            ...prev.map((m) => (m.streaming ? { ...m, streaming: false } : m)),
             {
-              id: streamMsgIdRef.current!,
+              id: rid,
               role: "assistant",
               content: "",
               agent_role: String(payload.role || "agent"),
               streaming: true,
             },
           ]);
+          break;
+        }
+        case "role_end":
+          typewriter.flush();
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === streamMsgIdRef.current ? { ...m, streaming: false } : m,
+            ),
+          );
           break;
         case "plan": {
           const steps = (payload.steps as TraceState["steps"]) || [];
@@ -143,7 +183,7 @@ export function useSessionChat() {
         }
         case "token": {
           const phase = String(payload.phase || "answer");
-          if (phase === "answer" || phase === "stage_conclusion") {
+          if (phase === "answer" || phase === "stage_conclusion" || phase === "plan" || phase === "risk") {
             typewriter.enqueue(String(payload.text || ""));
           }
           break;
@@ -155,16 +195,15 @@ export function useSessionChat() {
               ...t.tools,
               {
                 name: String(payload.name || ""),
+                role: String(payload.role || ""),
                 status: "running",
                 arguments: payload.arguments,
               },
             ],
-            steps: t.steps.map((s, i) =>
-              s.tool === payload.name && !s.done
+            steps: t.steps.map((s) =>
+              (!s.done && (s.tool === payload.name || s.role === payload.role))
                 ? { ...s, done: true }
-                : i === t.steps.findIndex((x) => !x.done)
-                  ? { ...s, done: true }
-                  : s,
+                : s,
             ),
           }));
           break;
@@ -192,7 +231,35 @@ export function useSessionChat() {
               reason: String(payload.reason || ""),
             },
           }));
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `risk-${Date.now()}`,
+              role: "system",
+              content: `风控门禁：${payload.decision}${payload.reason ? ` — ${payload.reason}` : ""}`,
+              agent_role: "risk_officer",
+              event_type: "risk_gate",
+              payload,
+            },
+          ]);
           break;
+        case "card_new": {
+          const card = (payload.card || {}) as { id?: string; title?: string; symbol?: string };
+          if (card.id) {
+            setTrace((t) => ({
+              ...t,
+              cards: [
+                ...t.cards,
+                {
+                  id: String(card.id),
+                  title: String(card.title || "分析卡片"),
+                  symbol: card.symbol,
+                },
+              ],
+            }));
+          }
+          break;
+        }
         case "error":
           setError(String(payload.message || "error"));
           setStreaming(false);
@@ -262,7 +329,10 @@ export function useSessionChat() {
   }, [connect, refreshSessions]);
 
   const sendChat = useCallback(
-    async (text: string, opts?: { regenerate?: boolean }) => {
+    async (
+      text: string,
+      opts?: { regenerate?: boolean; demo?: "fabricate_numbers" | "missing_evidence" | null },
+    ) => {
       const trimmed = text.trim();
       if (!trimmed || streaming) return;
       let sid = sessionId;
@@ -285,7 +355,6 @@ export function useSessionChat() {
       setStreaming(true);
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
         connect();
-        // wait briefly for open
         await new Promise((r) => setTimeout(r, 400));
       }
       wsRef.current?.send(
@@ -294,6 +363,8 @@ export function useSessionChat() {
           message: trimmed,
           session_id: sid,
           regenerate: Boolean(opts?.regenerate),
+          orchestrate: true,
+          demo: opts?.demo ?? null,
         }),
       );
     },
@@ -341,7 +412,7 @@ export function useSessionChat() {
     const created = await createSession();
     setSessionId(created.id);
     setMessages([]);
-    setTrace({ steps: [], tools: [] });
+    setTrace({ steps: [], tools: [], cards: [] });
     typewriter.reset();
     await refreshSessions();
   }, [refreshSessions, typewriter]);

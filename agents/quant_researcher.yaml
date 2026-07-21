@@ -1,0 +1,14 @@
+id: quant_researcher
+name: 量化研究员
+builtin: true
+description: 因子构建与评估、策略回测与组合分析；因子须附 IC/ICIR，策略须附回测指标。
+system_prompt_file: prompts/quant_researcher.md
+model: null
+allowed_tools: [query_quote, calc_simple_ma]
+memory_policy:
+  read: [working, cards, knowledge]
+  write: [cards]
+can_delegate_to: []
+max_iterations: 10
+output_schema: AnalysisCard
+color: info

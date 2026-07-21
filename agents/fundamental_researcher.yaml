@@ -1,0 +1,14 @@
+id: fundamental_researcher
+name: 基本面研究员
+builtin: true
+description: 财报解读、行业分析与研报综合；结论必须引用来源。
+system_prompt_file: prompts/fundamental_researcher.md
+model: null
+allowed_tools: [query_financials, query_quote]
+memory_policy:
+  read: [working, cards, graph, knowledge]
+  write: [cards]
+can_delegate_to: []
+max_iterations: 8
+output_schema: AnalysisCard
+color: warn

@@ -3,6 +3,7 @@ import { AppShell } from "./layouts/AppShell";
 import { ChatPage } from "./pages/chat/ChatPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { PlaceholderPage } from "./pages/PlaceholderPage";
+import { RolesPage } from "./pages/RolesPage";
 
 export default function App() {
   return (
@@ -11,7 +12,7 @@ export default function App() {
         <Route element={<AppShell />}>
           <Route index element={<DashboardPage />} />
           <Route path="chat" element={<ChatPage />} />
-          <Route path="roles" element={<PlaceholderPage title="角色" />} />
+          <Route path="roles" element={<RolesPage />} />
           <Route path="memory" element={<PlaceholderPage title="记忆与知识库" />} />
           <Route path="research" element={<PlaceholderPage title="研究验证" />} />
           <Route path="plugins" element={<PlaceholderPage title="插件" />} />

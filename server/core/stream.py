@@ -186,5 +186,17 @@ def done_event(session_id: str, *, status: str = "ok") -> StreamEvent:
     )
 
 
+def card_new_event(
+    session_id: str,
+    *,
+    card: dict[str, Any],
+) -> StreamEvent:
+    return StreamEvent(
+        type=EventType.CARD_NEW,
+        session_id=session_id,
+        payload={"card": card},
+    )
+
+
 def new_session_id() -> str:
     return uuid4().hex

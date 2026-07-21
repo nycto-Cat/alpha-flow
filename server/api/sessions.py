@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconn
 from pydantic import BaseModel, Field
 
 from server.core.agent_loop import run_agent_loop
+from server.core.orchestrator import DemoMode, run_orchestrator
 from server.core.stream import EventType, error_event, new_session_id
 from server.services.active_runs import active_runs
 from server.services.sessions import (
@@ -33,6 +34,9 @@ class ChatRequest(BaseModel):
     session_id: str | None = None
     force_loop: bool = False
     regenerate: bool = False
+    # M3: multi-role orchestrator is default; set False to use M1 single-agent loop
+    orchestrate: bool = True
+    demo: DemoMode = None
 
 
 class SessionCreateRequest(BaseModel):
@@ -138,6 +142,16 @@ async def _handle_stream_event(session_id: str, event: dict[str, Any], token_buf
     if etype in (EventType.DONE.value, EventType.ROLE_END.value, EventType.SESSION_START.value):
         return
 
+    if etype == EventType.CARD_NEW.value:
+        await add_message(
+            session_id,
+            role="event",
+            content=str((payload.get("card") or {}).get("title") or "分析卡片"),
+            event_type=etype,
+            payload=payload,
+        )
+        return
+
     mapped = event_to_persistable(event)
     if mapped is None:
         return
@@ -173,16 +187,27 @@ async def session_ws(websocket: WebSocket) -> None:
         current_sid = sid
         force_loop = bool(payload.get("force_loop"))
         regenerate = bool(payload.get("regenerate"))
+        orchestrate = payload.get("orchestrate", True)
+        demo = payload.get("demo")
         token_buf: list[str] = []
         try:
             await _persist_run(sid, message, regenerate=regenerate)
             await active_runs.start(sid)
-            async for event in run_agent_loop(
-                message,
-                session_id=sid,
-                abort_event=abort_event,
-                force_loop=force_loop,
-            ):
+            if force_loop or orchestrate is False:
+                stream = run_agent_loop(
+                    message,
+                    session_id=sid,
+                    abort_event=abort_event,
+                    force_loop=force_loop,
+                )
+            else:
+                stream = run_orchestrator(
+                    message,
+                    session_id=sid,
+                    abort_event=abort_event,
+                    demo=demo,
+                )
+            async for event in stream:
                 wire = event.to_ws()
                 await _handle_stream_event(sid, wire, token_buf)
                 await websocket.send_json(wire)
@@ -275,11 +300,19 @@ async def run_session_http(body: ChatRequest) -> dict[str, Any]:
     await active_runs.start(sid)
     events: list[dict[str, Any]] = []
     token_buf: list[str] = []
-    async for event in run_agent_loop(
-        body.message,
-        session_id=sid,
-        force_loop=body.force_loop,
-    ):
+    if body.force_loop or not body.orchestrate:
+        stream = run_agent_loop(
+            body.message,
+            session_id=sid,
+            force_loop=body.force_loop,
+        )
+    else:
+        stream = run_orchestrator(
+            body.message,
+            session_id=sid,
+            demo=body.demo,
+        )
+    async for event in stream:
         wire = event.to_ws()
         await _handle_stream_event(sid, wire, token_buf)
         events.append(wire)

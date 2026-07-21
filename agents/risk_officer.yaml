@@ -1,0 +1,14 @@
+id: risk_officer
+name: 风控官
+builtin: true
+description: 审核所有对外输出；数字校验、风险揭示、证据链与时效；拥有一票否决权。
+system_prompt_file: prompts/risk_officer.md
+model: null
+allowed_tools: []
+memory_policy:
+  read: [working, cards]
+  write: []
+can_delegate_to: []
+max_iterations: 4
+output_schema: AnalysisCard
+color: up
