@@ -1,0 +1,265 @@
+import { useCallback, useEffect, useState } from "react";
+import { Badge, Banner, Button, Drawer } from "../components/ui";
+import { Table, TBody, TD, TH, THead, TR } from "../components/ui/Table";
+
+type JobItem = {
+  id: string;
+  name: string;
+  cron: string;
+  role_id: string;
+  prompt: string;
+  enabled: boolean;
+  builtin: boolean;
+  last_status: string | null;
+  last_run_at: string | null;
+  next_run_at: string | null;
+  last_error: string | null;
+};
+
+const CRON_PRESETS = [
+  { label: "每分钟（测试）", value: "*/1 * * * *" },
+  { label: "每小时", value: "0 * * * *" },
+  { label: "开盘前 08:30", value: "30 8 * * mon-fri" },
+  { label: "收盘后 15:30", value: "30 15 * * mon-fri" },
+  { label: "每日 18:00", value: "0 18 * * *" },
+];
+
+export function JobsPage() {
+  const [items, setItems] = useState<JobItem[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [logs, setLogs] = useState<any[]>([]);
+  const [logJob, setLogJob] = useState<string | null>(null);
+  const [drawer, setDrawer] = useState(false);
+  const [form, setForm] = useState({
+    name: "",
+    cron: "*/1 * * * *",
+    role_id: "strategy_manager",
+    prompt: "每分钟测试推送：研究辅助心跳。",
+  });
+
+  const load = useCallback(async () => {
+    const res = await fetch("/api/jobs");
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    setItems(data.items || []);
+  }, []);
+
+  useEffect(() => {
+    void load().catch((e: Error) => setError(e.message));
+  }, [load]);
+
+  const toggle = async (job: JobItem) => {
+    const res = await fetch(`/api/jobs/${job.id}/enable`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: !job.enabled }),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    await load();
+  };
+
+  const runNow = async (id: string) => {
+    const res = await fetch(`/api/jobs/${id}/run`, { method: "POST" });
+    if (!res.ok) throw new Error(await res.text());
+    await load();
+  };
+
+  const openLogs = async (id: string) => {
+    setLogJob(id);
+    const res = await fetch(`/api/jobs/${id}/logs`);
+    if (!res.ok) throw new Error(await res.text());
+    setLogs((await res.json()).items || []);
+  };
+
+  const create = async () => {
+    const res = await fetch("/api/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(form),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    setDrawer(false);
+    await load();
+  };
+
+  return (
+    <div className="mx-auto max-w-6xl space-y-4">
+      <div className="flex items-end justify-between gap-3">
+        <div>
+          <h1 className="text-page font-semibold text-ink">任务</h1>
+          <p className="mt-1 text-[13px] text-muted">
+            APScheduler + PostgreSQL jobstore；产出经风控门禁后主动推送。
+          </p>
+        </div>
+        <Button onClick={() => setDrawer(true)}>新建任务</Button>
+      </div>
+
+      {error ? (
+        <Banner tone="up">
+          <span>{error}</span>
+        </Banner>
+      ) : null}
+
+      <div className="rounded-[8px] border border-line bg-panel">
+        <Table>
+          <THead>
+            <TR>
+              <TH>任务</TH>
+              <TH>Cron</TH>
+              <TH>下次执行</TH>
+              <TH>上次状态</TH>
+              <TH>启用</TH>
+              <TH>操作</TH>
+            </TR>
+          </THead>
+          <TBody>
+            {items.map((j) => (
+              <TR key={j.id}>
+                <TD>
+                  <div className="flex items-center gap-2">
+                    <span>{j.name}</span>
+                    {j.builtin ? <Badge>内置</Badge> : null}
+                  </div>
+                  <p className="text-[11px] text-muted">{j.role_id}</p>
+                </TD>
+                <TD mono className="text-[12px]">
+                  {j.cron}
+                </TD>
+                <TD className="text-[12px] text-muted">
+                  {j.next_run_at ? String(j.next_run_at).slice(0, 19) : "—"}
+                </TD>
+                <TD>
+                  <Badge
+                    tone={
+                      j.last_status === "pushed" || j.last_status === "ok"
+                        ? "fresh"
+                        : j.last_status === "blocked"
+                          ? "up"
+                          : "muted"
+                    }
+                  >
+                    {j.last_status || "—"}
+                  </Badge>
+                </TD>
+                <TD>
+                  <button
+                    type="button"
+                    onClick={() => void toggle(j).catch((e: Error) => setError(e.message))}
+                    className={[
+                      "rounded-full px-2 py-0.5 text-[11px] border transition-colors duration-150",
+                      j.enabled
+                        ? "border-fresh/40 text-fresh"
+                        : "border-line text-muted",
+                    ].join(" ")}
+                  >
+                    {j.enabled ? "ON" : "OFF"}
+                  </button>
+                </TD>
+                <TD>
+                  <div className="flex gap-2">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void runNow(j.id).catch((e: Error) => setError(e.message))}
+                    >
+                      立即执行
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => void openLogs(j.id).catch((e: Error) => setError(e.message))}
+                    >
+                      日志
+                    </Button>
+                  </div>
+                </TD>
+              </TR>
+            ))}
+          </TBody>
+        </Table>
+      </div>
+
+      <Drawer open={drawer} onClose={() => setDrawer(false)} title="新建任务">
+        <div className="space-y-3 p-1">
+          <label className="block text-[12px] text-muted">
+            名称
+            <input
+              className="mt-1 w-full rounded-[6px] border border-line bg-base px-2 py-1.5 text-ink"
+              value={form.name}
+              onChange={(e) => setForm({ ...form, name: e.target.value })}
+            />
+          </label>
+          <label className="block text-[12px] text-muted">
+            Cron 表达式
+            <input
+              className="mt-1 w-full rounded-[6px] border border-line bg-base px-2 py-1.5 font-mono text-ink"
+              value={form.cron}
+              onChange={(e) => setForm({ ...form, cron: e.target.value })}
+            />
+          </label>
+          <div className="flex flex-wrap gap-1">
+            {CRON_PRESETS.map((p) => (
+              <button
+                key={p.value}
+                type="button"
+                className="rounded-[4px] border border-line px-2 py-0.5 text-[11px] text-muted hover:text-ink"
+                onClick={() => setForm({ ...form, cron: p.value })}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+          <label className="block text-[12px] text-muted">
+            绑定角色
+            <select
+              className="mt-1 w-full rounded-[6px] border border-line bg-base px-2 py-1.5 text-ink"
+              value={form.role_id}
+              onChange={(e) => setForm({ ...form, role_id: e.target.value })}
+            >
+              {[
+                "strategy_manager",
+                "data_analyst",
+                "risk_officer",
+                "sentiment_monitor",
+                "quant_researcher",
+              ].map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block text-[12px] text-muted">
+            提示词
+            <textarea
+              className="mt-1 min-h-[100px] w-full rounded-[6px] border border-line bg-base px-2 py-1.5 text-ink"
+              value={form.prompt}
+              onChange={(e) => setForm({ ...form, prompt: e.target.value })}
+            />
+          </label>
+          <Button
+            onClick={() => void create().catch((e: Error) => setError(e.message))}
+            disabled={!form.name.trim()}
+          >
+            创建并调度
+          </Button>
+        </div>
+      </Drawer>
+
+      <Drawer open={!!logJob} onClose={() => setLogJob(null)} title={`执行日志 · ${logJob || ""}`}>
+        <ul className="space-y-2 text-[12px]">
+          {logs.length === 0 ? <li className="text-muted">暂无日志</li> : null}
+          {logs.map((l) => (
+            <li key={l.id} className="rounded-[6px] border border-line bg-base px-3 py-2">
+              <div className="flex justify-between gap-2">
+                <Badge tone={l.status === "blocked" ? "up" : "fresh"}>{l.status}</Badge>
+                <span className="text-muted">{String(l.created_at || "").slice(0, 19)}</span>
+              </div>
+              <p className="mt-1 text-ink">{l.message}</p>
+            </li>
+          ))}
+        </ul>
+      </Drawer>
+    </div>
+  );
+}

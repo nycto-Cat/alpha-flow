@@ -56,7 +56,7 @@ export function AppShell() {
               <FreshDot label="公告" tone="muted" />
               <FreshDot label="基本面" tone="muted" />
             </div>
-            <span className="font-num text-[12px] text-muted">M2</span>
+            <span className="font-num text-[12px] text-muted">M5</span>
           </header>
         ) : null}
         <main

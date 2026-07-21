@@ -1,0 +1,325 @@
+"""Eight builtin job handlers (plan §5.1)."""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import select
+
+from server.config import get_settings
+from server.core.tools import ToolResult, query_quote
+from server.knowledge.connectors import announcement as ann_conn
+from server.knowledge.connectors import rss as rss_conn
+from server.memory import cards as cards_mem
+from server.memory import working
+from server.scheduler.publish import append_run_log, publish_proactive
+from server.storage.db import get_session_factory
+from server.storage.models import AnalysisCard, DataSourceStatus, RoleGrowth
+
+logger = logging.getLogger("alphaflow.scheduler")
+
+
+async def job_premarket_brief(job_id: str, **_kw: Any) -> dict[str, Any]:
+    wl = await working.list_watchlist()
+    symbols = [w["symbol"] for w in wl] or ["600519"]
+    lines = ["【开盘前简报】隔夜要点与自选关注（研究辅助，非投资建议）："]
+    tools: list[ToolResult] = []
+    for sym in symbols[:8]:
+        tr = query_quote(sym)
+        tools.append(tr)
+        lines.append(f"- {tr.summary}")
+    body = "\n".join(lines)
+    return await publish_proactive(
+        job_id=job_id,
+        title="开盘前简报",
+        body=body,
+        role_id="strategy_manager",
+        tool_results=tools,
+    )
+
+
+async def job_close_review(job_id: str, **_kw: Any) -> dict[str, Any]:
+    wl = await working.list_watchlist()
+    symbols = [w["symbol"] for w in wl] or ["600519"]
+    tools: list[ToolResult] = []
+    parts = ["【收盘复盘】自选标的日终摘要："]
+    for sym in symbols[:6]:
+        tr = query_quote(sym)
+        tools.append(tr)
+        parts.append(f"- {tr.summary}")
+        await cards_mem.save_card(
+            {
+                "symbol": sym,
+                "title": f"{sym} 收盘复盘卡片",
+                "view": "关注",
+                "evidence": [f"[{tr.source}, {tr.data_asof.isoformat()}] {tr.summary}"],
+                "confidence": 0.55,
+                "created_by": "strategy_manager",
+            }
+        )
+    return await publish_proactive(
+        job_id=job_id,
+        title="收盘复盘",
+        body="\n".join(parts),
+        role_id="strategy_manager",
+        tool_results=tools,
+    )
+
+
+async def job_intraday_alert(job_id: str, **_kw: Any) -> dict[str, Any]:
+    wl = await working.list_watchlist()
+    symbols = [w["symbol"] for w in wl] or ["600519"]
+    tools: list[ToolResult] = []
+    hits: list[str] = []
+    for sym in symbols[:10]:
+        tr = query_quote(sym)
+        tools.append(tr)
+        chg = float((tr.data or {}).get("change_pct") or 0)
+        if abs(chg) >= 0.5:  # demo threshold on pseudo quotes
+            hits.append(f"{sym} 波动 {chg}% — {tr.summary}")
+    if not hits:
+        await append_run_log(job_id, status="skipped", message="无异动命中")
+        return {"ok": True, "skipped": True}
+    body = "【盯盘告警】舆情/波动命中：\n" + "\n".join(f"- {h}" for h in hits)
+    return await publish_proactive(
+        job_id=job_id,
+        title="盯盘告警",
+        body=body,
+        role_id="sentiment_monitor",
+        tool_results=tools,
+    )
+
+
+async def job_card_review(job_id: str, **_kw: Any) -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    factory = get_session_factory()
+    reviewed = 0
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(AnalysisCard).where(AnalysisCard.expires_at <= now).limit(50)
+            )
+        ).scalars().all()
+        for card in rows:
+            # Demo hit rate: odd symbol digits → hit
+            sym = card.symbol or ""
+            hit = bool(sym and int(sym[-1]) % 2 == 1) if sym.isdigit() else False
+            card.review_result = {
+                "hit": hit,
+                "reviewed_at": now.isoformat(),
+                "note": "到期回检（演示：基于标的尾号奇偶）",
+            }
+            growth = await db.get(RoleGrowth, card.created_by)
+            if growth is None:
+                growth = RoleGrowth(
+                    role_id=card.created_by,
+                    cards_total=1,
+                    cards_hit=1 if hit else 0,
+                    hit_rate=1.0 if hit else 0.0,
+                )
+                db.add(growth)
+            else:
+                if hit:
+                    growth.cards_hit = int(growth.cards_hit or 0) + 1
+                growth.hit_rate = (
+                    float(growth.cards_hit or 0) / float(growth.cards_total or 1)
+                )
+            reviewed += 1
+        await db.commit()
+    body = f"【卡片回检】本日处理到期卡片 {reviewed} 张，命中率已写入角色成长。"
+    return await publish_proactive(
+        job_id=job_id,
+        title="卡片回检完成",
+        body=body,
+        role_id="risk_officer",
+    )
+
+
+async def job_news_ingest(job_id: str, **_kw: Any) -> dict[str, Any]:
+    rss = await rss_conn.ingest_rss("https://example.invalid/finance.rss", limit=2)
+    anns = await ann_conn.ingest_announcements()
+    body = (
+        f"【新闻抓取入库】RSS {len(rss)} 条，公告 {len(anns)} 条已进入自动入库流水线。"
+    )
+    return await publish_proactive(
+        job_id=job_id,
+        title="新闻抓取入库",
+        body=body,
+        role_id="data_analyst",
+    )
+
+
+async def job_freshness_scan(job_id: str, **_kw: Any) -> dict[str, Any]:
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    sources = [
+        ("alphaflow.demo.query_quote", "quote", settings.freshness_quote_min),
+        ("rss:demo", "news", settings.freshness_news_min),
+        ("announcement:demo", "announcement", settings.freshness_news_min),
+        ("alphaflow.demo.query_financials", "fundamental", settings.freshness_quote_min),
+    ]
+    factory = get_session_factory()
+    stale = 0
+    async with factory() as db:
+        for source, category, thr in sources:
+            # Demo: mark fresh with now; real plugins later via freshness()
+            status = "fresh"
+            row = await db.get(DataSourceStatus, source)
+            if row is None:
+                row = DataSourceStatus(
+                    source=source,
+                    category=category,
+                    last_success_at=now,
+                    last_data_asof=now,
+                    threshold_min=thr,
+                    status=status,
+                )
+                db.add(row)
+            else:
+                row.last_success_at = now
+                row.last_data_asof = now
+                row.threshold_min = thr
+                row.status = status
+                row.updated_at = now
+        await db.commit()
+    body = f"【数据新鲜度巡检】已更新 {len(sources)} 个数据源状态；过期源 {stale} 个。"
+    return await publish_proactive(
+        job_id=job_id,
+        title="数据新鲜度巡检",
+        body=body,
+        role_id="data_analyst",
+    )
+
+
+async def job_factor_eval(job_id: str, **_kw: Any) -> dict[str, Any]:
+    # M5: placeholder until M6 factor tables; still emit gated proactive note
+    body = (
+        "【因子评估】本期因子库数据未完全接入时，记录一次评估巡检心跳。"
+        "IC/ICIR/分层将在研究验证里程碑写入 factor_evaluation。"
+    )
+    return await publish_proactive(
+        job_id=job_id,
+        title="因子评估巡检",
+        body=body,
+        role_id="quant_researcher",
+    )
+
+
+async def job_weekly_evolution(job_id: str, **_kw: Any) -> dict[str, Any]:
+    growth = await cards_mem.list_growth()
+    lines = ["【周度进化报告】角色命中率汇总："]
+    if not growth:
+        lines.append("- 暂无卡片回检数据。")
+    for g in growth:
+        lines.append(
+            f"- {g['role_id']}: 卡片 {g['cards_total']}，命中率 {g['hit_rate']:.0%}"
+        )
+        report = (
+            f"周报：{g['role_id']} 共产出 {g['cards_total']} 张卡片，"
+            f"命中率 {g['hit_rate']:.0%}。"
+        )
+        factory = get_session_factory()
+        async with factory() as db:
+            row = await db.get(RoleGrowth, g["role_id"])
+            if row is not None:
+                row.report = report
+                await db.commit()
+    return await publish_proactive(
+        job_id=job_id,
+        title="周度进化报告",
+        body="\n".join(lines),
+        role_id="strategy_manager",
+    )
+
+
+async def job_custom(job_id: str, *, prompt: str = "", role_id: str = "strategy_manager", **_kw: Any) -> dict[str, Any]:
+    text = (prompt or "定时任务心跳").strip()
+    title = text.split("\n", 1)[0][:80] or "自定义任务"
+    return await publish_proactive(
+        job_id=job_id,
+        title=title,
+        body=text,
+        role_id=role_id or "strategy_manager",
+    )
+
+
+HANDLERS: dict[str, Any] = {
+    "premarket_brief": job_premarket_brief,
+    "close_review": job_close_review,
+    "intraday_alert": job_intraday_alert,
+    "card_review": job_card_review,
+    "news_ingest": job_news_ingest,
+    "freshness_scan": job_freshness_scan,
+    "factor_eval": job_factor_eval,
+    "weekly_evolution": job_weekly_evolution,
+    "custom": job_custom,
+}
+
+BUILTIN_SPECS: list[dict[str, Any]] = [
+    {
+        "id": "builtin_premarket_brief",
+        "name": "开盘前简报",
+        "cron": "30 8 * * mon-fri",
+        "role_id": "strategy_manager",
+        "handler": "premarket_brief",
+        "prompt": "汇总隔夜要闻与自选股异动",
+    },
+    {
+        "id": "builtin_close_review",
+        "name": "收盘复盘",
+        "cron": "30 15 * * mon-fri",
+        "role_id": "strategy_manager",
+        "handler": "close_review",
+        "prompt": "对自选股逐一复盘并生成卡片",
+    },
+    {
+        "id": "builtin_intraday_alert",
+        "name": "盯盘告警",
+        "cron": "*/15 9-14 * * mon-fri",
+        "role_id": "sentiment_monitor",
+        "handler": "intraday_alert",
+        "prompt": "交易时段异动告警",
+    },
+    {
+        "id": "builtin_card_review",
+        "name": "卡片回检",
+        "cron": "0 18 * * *",
+        "role_id": "risk_officer",
+        "handler": "card_review",
+        "prompt": "到期卡片回检更新命中率",
+    },
+    {
+        "id": "builtin_news_ingest",
+        "name": "新闻抓取入库",
+        "cron": "0 * * * *",
+        "role_id": "data_analyst",
+        "handler": "news_ingest",
+        "prompt": "RSS/公告自动入库",
+    },
+    {
+        "id": "builtin_freshness_scan",
+        "name": "数据新鲜度巡检",
+        "cron": "*/30 * * * *",
+        "role_id": "data_analyst",
+        "handler": "freshness_scan",
+        "prompt": "更新各数据源新鲜度状态",
+    },
+    {
+        "id": "builtin_factor_eval",
+        "name": "因子评估",
+        "cron": "0 17 * * mon-fri",
+        "role_id": "quant_researcher",
+        "handler": "factor_eval",
+        "prompt": "重算 IC/ICIR/分层",
+    },
+    {
+        "id": "builtin_weekly_evolution",
+        "name": "周度进化报告",
+        "cron": "0 20 * * fri",
+        "role_id": "strategy_manager",
+        "handler": "weekly_evolution",
+        "prompt": "汇总角色命中率生成进化报告",
+    },
+]

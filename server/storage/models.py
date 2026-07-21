@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    Boolean,
     DateTime,
     Float,
     ForeignKey,
@@ -215,6 +216,79 @@ class RoleGrowth(Base):
     )
 
 
+class ScheduledJob(Base):
+    """App-level job registry (metadata). APScheduler SQLAlchemyJobStore holds triggers."""
+
+    __tablename__ = "scheduled_jobs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(256), nullable=False)
+    cron: Mapped[str] = mapped_column(String(128), nullable=False)
+    role_id: Mapped[str] = mapped_column(String(64), nullable=False, default="strategy_manager")
+    prompt: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    handler: Mapped[str] = mapped_column(String(128), nullable=False, default="custom")
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    builtin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    last_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class JobRunLog(Base):
+    __tablename__ = "job_run_logs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    job_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    detail: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class ProactiveMessage(Base):
+    __tablename__ = "proactive_messages"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    job_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    title: Mapped[str] = mapped_column(String(256), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    role_id: Mapped[str] = mapped_column(String(64), nullable=False, default="strategy_manager")
+    read: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    blocked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    block_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
+    )
+
+
+class DataSourceStatus(Base):
+    __tablename__ = "data_source_status"
+
+    source: Mapped[str] = mapped_column(String(128), primary_key=True)
+    category: Mapped[str] = mapped_column(String(64), nullable=False, default="quote")
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_data_asof: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    threshold_min: Mapped[int] = mapped_column(Integer, nullable=False, default=15)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="fresh")
+    detail: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
 Index("ix_knowledge_items_ingested_at", KnowledgeItem.ingested_at.desc())
 Index("ix_analysis_cards_created_at", AnalysisCard.created_at.desc())
 Index("ix_episodic_created_at", EpisodicMemory.created_at.desc())
+Index("ix_proactive_messages_created_at", ProactiveMessage.created_at.desc())
+Index("ix_job_run_logs_created_at", JobRunLog.created_at.desc())
+
