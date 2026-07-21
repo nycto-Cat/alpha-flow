@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     host: str = Field(default="127.0.0.1", alias="ALPHAFLOW_HOST")
     port: int = Field(default=9100, alias="ALPHAFLOW_PORT")
     web_port: int = Field(default=9101, alias="ALPHAFLOW_WEB_PORT")
+    start_timeout_s: int = Field(default=45, alias="ALPHAFLOW_START_TIMEOUT_S")
 
     # External storage (required for start)
     database_url: str = Field(default="", alias="ALPHAFLOW_DATABASE_URL")

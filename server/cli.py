@@ -105,6 +105,23 @@ def _port_in_use(host: str, port: int) -> bool:
         return sock.connect_ex((host, port)) == 0
 
 
+def _wait_port_or_dead(pid: int, host: str, port: int, timeout_s: float) -> bool:
+    """Poll until port accepts connections, process dies, or timeout.
+
+    Returns True if the port becomes reachable; False if the process exits
+    early or ``timeout_s`` elapses without a successful connect.
+    """
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        if _port_in_use(host, port):
+            return True
+        if not _pid_alive(pid):
+            return False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
+
+
 def _uptime_str(started_at: float | None) -> str:
     if not started_at:
         return "-"
@@ -296,22 +313,22 @@ def cmd_start(args: argparse.Namespace) -> int:
     _write_meta(META_WEB, port=settings.web_port, started_at=time.time())
     print(f"  web started pid={web_pid} http://{settings.host}:{settings.web_port}")
 
-    # Wait briefly and verify both came up
-    time.sleep(1.5)
-    api_ok = _pid_alive(api_pid) and _port_in_use(settings.host, settings.port)
-    web_ok = _pid_alive(web_pid)
-    # preview may take a moment to bind
-    for _ in range(20):
-        if _port_in_use(settings.host, settings.web_port):
-            web_ok = True
-            break
-        if not _pid_alive(web_pid):
-            web_ok = False
-            break
-        time.sleep(0.25)
+    # Wait for ports (API lifespan can take many seconds: Alembic / Milvus / Neo4j / scheduler)
+    api_timeout = float(settings.start_timeout_s)
+    web_timeout = min(30.0, api_timeout)
+    print(
+        f"Waiting for ports (api≤{api_timeout:.0f}s, web≤{web_timeout:.0f}s)...",
+        flush=True,
+    )
+    api_ok = _wait_port_or_dead(api_pid, settings.host, settings.port, timeout_s=api_timeout)
+    web_ok = _wait_port_or_dead(web_pid, settings.host, settings.web_port, timeout_s=web_timeout)
 
     if not api_ok or not web_ok:
         print("One or more services failed to start; see data/logs/. Rolling back...", file=sys.stderr)
+        if not api_ok:
+            print(f"  api not ready (pid={api_pid} port={settings.port})", file=sys.stderr)
+        if not web_ok:
+            print(f"  web not ready (pid={web_pid} port={settings.web_port})", file=sys.stderr)
         cmd_stop(argparse.Namespace())
         return 1
 
