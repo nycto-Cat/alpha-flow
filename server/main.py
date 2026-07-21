@@ -1,0 +1,62 @@
+"""FastAPI application entry."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from server.config import ConfigError, get_settings, reload_settings
+from server.storage.health import check_all_dependencies, init_all_storage, verify_dependencies_or_raise
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    settings = reload_settings()
+    try:
+        await verify_dependencies_or_raise(settings)
+        await init_all_storage(settings)
+    except ConfigError as exc:
+        # Allow process to start only after deps are OK in normal CLI start;
+        # if somehow launched without check, surface clearly.
+        raise RuntimeError(str(exc)) from exc
+    yield
+
+
+app = FastAPI(
+    title="AlphaFlow",
+    version="0.1.0",
+    description="金融研究型多角色 Agent 平台 API",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/api/health")
+async def health() -> dict[str, Any]:
+    settings = get_settings()
+    statuses = await check_all_dependencies(settings)
+    all_ok = all(s.ok for s in statuses)
+    body = {
+        "status": "ok" if all_ok else "degraded",
+        "config": settings.summary(),
+        "dependencies": [s.to_dict() for s in statuses],
+    }
+    if not all_ok:
+        return JSONResponse(status_code=503, content=body)
+    return body
+
+
+@app.get("/")
+async def root() -> dict[str, str]:
+    return {"service": "alphaflow-api", "docs": "/docs", "health": "/api/health"}

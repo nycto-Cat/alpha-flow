@@ -1,0 +1,157 @@
+"""Load and validate AlphaFlow settings from .env (pydantic-settings)."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+ENV_FILE = ROOT_DIR / ".env"
+
+
+class ConfigError(Exception):
+    """Raised when a required .env item is missing or invalid."""
+
+    def __init__(self, message: str, *, env_key: str | None = None) -> None:
+        self.env_key = env_key
+        super().__init__(message)
+
+
+class Settings(BaseSettings):
+    """All runtime configuration. Values come only from environment / .env."""
+
+    model_config = SettingsConfigDict(
+        env_file=str(ENV_FILE),
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    # Model (OpenAI-compatible)
+    llm_base_url: str = Field(default="http://127.0.0.1:8000/v1", alias="ALPHAFLOW_LLM_BASE_URL")
+    llm_api_key: str = Field(default="EMPTY", alias="ALPHAFLOW_LLM_API_KEY")
+    llm_model: str = Field(default="Qwen/Qwen3-27B", alias="ALPHAFLOW_LLM_MODEL")
+    embed_model: str = Field(default="bge-m3", alias="ALPHAFLOW_EMBED_MODEL")
+    embed_base_url: str = Field(default="", alias="ALPHAFLOW_EMBED_BASE_URL")
+    embed_api_key: str = Field(default="", alias="ALPHAFLOW_EMBED_API_KEY")
+    max_iterations: int = Field(default=30, alias="ALPHAFLOW_MAX_ITERATIONS")
+
+    # Services
+    host: str = Field(default="127.0.0.1", alias="ALPHAFLOW_HOST")
+    port: int = Field(default=9100, alias="ALPHAFLOW_PORT")
+    web_port: int = Field(default=9101, alias="ALPHAFLOW_WEB_PORT")
+
+    # External storage (required for start)
+    database_url: str = Field(default="", alias="ALPHAFLOW_DATABASE_URL")
+    milvus_uri: str = Field(default="", alias="ALPHAFLOW_MILVUS_URI")
+    milvus_token: str = Field(default="", alias="ALPHAFLOW_MILVUS_TOKEN")
+    milvus_collection: str = Field(default="alphaflow_knowledge", alias="ALPHAFLOW_MILVUS_COLLECTION")
+    milvus_dim: int = Field(default=1024, alias="ALPHAFLOW_MILVUS_DIM")
+    neo4j_uri: str = Field(default="", alias="ALPHAFLOW_NEO4J_URI")
+    neo4j_user: str = Field(default="neo4j", alias="ALPHAFLOW_NEO4J_USER")
+    neo4j_password: str = Field(default="", alias="ALPHAFLOW_NEO4J_PASSWORD")
+
+    # Memory
+    memory_episodic: bool = Field(default=True, alias="ALPHAFLOW_MEMORY_EPISODIC")
+    memory_cards: bool = Field(default=True, alias="ALPHAFLOW_MEMORY_CARDS")
+    card_expire_days: int = Field(default=5, alias="ALPHAFLOW_CARD_EXPIRE_DAYS")
+    knowledge_auto_ingest: bool = Field(default=True, alias="ALPHAFLOW_KNOWLEDGE_AUTO_INGEST")
+
+    # Scheduler
+    scheduler_enabled: bool = Field(default=True, alias="ALPHAFLOW_SCHEDULER_ENABLED")
+    timezone: str = Field(default="Asia/Shanghai", alias="ALPHAFLOW_TIMEZONE")
+
+    # Freshness thresholds (minutes)
+    freshness_quote_min: int = Field(default=15, alias="ALPHAFLOW_FRESHNESS_QUOTE_MIN")
+    freshness_news_min: int = Field(default=120, alias="ALPHAFLOW_FRESHNESS_NEWS_MIN")
+
+    # Risk
+    risk_gate_enabled: bool = Field(default=True, alias="ALPHAFLOW_RISK_GATE_ENABLED")
+    number_check_enabled: bool = Field(default=True, alias="ALPHAFLOW_NUMBER_CHECK_ENABLED")
+
+    # Plugin placeholders
+    tushare_token: str = Field(default="", alias="TUSHARE_TOKEN")
+    qlib_data_dir: str = Field(default="", alias="QLIB_DATA_DIR")
+
+    @field_validator("database_url", "milvus_uri", "neo4j_uri", "neo4j_password", mode="before")
+    @classmethod
+    def _strip_str(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @model_validator(mode="after")
+    def _require_storage(self) -> Settings:
+        """Defer required-storage checks to validate_storage_config() for clearer CLI errors."""
+        return self
+
+    def validate_storage_config(self) -> None:
+        """Fail fast with messages that name the exact .env key."""
+        checks: list[tuple[str, str, str]] = [
+            (
+                "ALPHAFLOW_DATABASE_URL",
+                self.database_url,
+                "PostgreSQL connection URL (postgresql+asyncpg://user:pass@host:5432/dbname)",
+            ),
+            (
+                "ALPHAFLOW_MILVUS_URI",
+                self.milvus_uri,
+                "Milvus URI (http://host:19530)",
+            ),
+            (
+                "ALPHAFLOW_NEO4J_URI",
+                self.neo4j_uri,
+                "Neo4j bolt URI (bolt://host:7687)",
+            ),
+            (
+                "ALPHAFLOW_NEO4J_PASSWORD",
+                self.neo4j_password,
+                "Neo4j password",
+            ),
+        ]
+        missing = [key for key, value, _ in checks if not value]
+        if missing:
+            details = []
+            for key, value, hint in checks:
+                if not value:
+                    details.append(f"  - {key} is empty or not set ({hint})")
+            raise ConfigError(
+                "Missing required external-storage configuration in .env:\n"
+                + "\n".join(details)
+                + "\nCopy .env.example to .env and fill in the values. "
+                "AlphaFlow only connects to your existing services; it does not install them.",
+                env_key=missing[0],
+            )
+
+    def summary(self) -> dict[str, Any]:
+        """Safe config summary for /api/health (no secrets)."""
+        return {
+            "llm_base_url": self.llm_base_url,
+            "llm_model": self.llm_model,
+            "embed_model": self.embed_model,
+            "host": self.host,
+            "port": self.port,
+            "web_port": self.web_port,
+            "database_configured": bool(self.database_url),
+            "milvus_uri": self.milvus_uri or None,
+            "milvus_collection": self.milvus_collection,
+            "neo4j_uri": self.neo4j_uri or None,
+            "neo4j_user": self.neo4j_user,
+            "timezone": self.timezone,
+            "scheduler_enabled": self.scheduler_enabled,
+            "risk_gate_enabled": self.risk_gate_enabled,
+        }
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
+
+
+def reload_settings() -> Settings:
+    get_settings.cache_clear()
+    return get_settings()

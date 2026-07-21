@@ -1,0 +1,106 @@
+@import "tailwindcss";
+
+/*
+ * AlphaFlow design tokens — plan §8.1
+ * 金融终端气质：深色、低饱和、暖调。禁止亮蓝紫渐变。
+ */
+@theme {
+  /* Surfaces */
+  --color-base: #121110;
+  --color-panel: #1a1815;
+  --color-elevated: #232019;
+  --color-line: #2e2a23;
+
+  /* Text */
+  --color-ink: #ede8df;
+  --color-muted: #8a8378;
+
+  /* Accent (暗金) */
+  --color-accent: #c9a86a;
+  --color-accent-dim: #6b5b3e;
+
+  /* Market / status */
+  --color-up: #c2453a;
+  --color-down: #3e7a5e;
+  --color-warn: #c98a2d;
+  --color-info: #5e7a8a;
+  --color-fresh: #3e7a5e;
+  --color-stale: #c98a2d;
+  --color-down-source: #c2453a;
+
+  /* Typography */
+  --font-sans: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", "Segoe UI",
+    system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, Consolas,
+    monospace;
+
+  --text-page: 1.125rem; /* 18px page title */
+  --text-card-title: 0.8125rem; /* 13px */
+  --text-body: 0.875rem; /* 14px */
+
+  --radius-card: 8px;
+  --sidebar-width: 240px;
+  --sidebar-collapsed: 64px;
+  --topbar-height: 56px;
+}
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    font-family: var(--font-sans);
+    font-size: var(--text-body);
+    line-height: 1.5;
+    color: var(--color-ink);
+    background-color: var(--color-base);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  /* Subtle warm grain — atmosphere without purple glow */
+  body::before {
+    content: "";
+    pointer-events: none;
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    opacity: 0.035;
+    background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  }
+
+  #root {
+    position: relative;
+    z-index: 1;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  /* Numbers: always tabular / mono */
+  .font-num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
