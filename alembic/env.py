@@ -12,12 +12,14 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from server.config import get_settings
 from server.storage.db import Base
+from server.storage import models as _models  # noqa: F401 — register metadata
 
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 target_metadata = Base.metadata
+_ = _models  # keep import used
 
 
 def get_url() -> str:

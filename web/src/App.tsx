@@ -1,5 +1,6 @@
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { AppShell } from "./layouts/AppShell";
+import { ChatPage } from "./pages/chat/ChatPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { PlaceholderPage } from "./pages/PlaceholderPage";
 
@@ -9,7 +10,7 @@ export default function App() {
       <Routes>
         <Route element={<AppShell />}>
           <Route index element={<DashboardPage />} />
-          <Route path="chat" element={<PlaceholderPage title="会话" />} />
+          <Route path="chat" element={<ChatPage />} />
           <Route path="roles" element={<PlaceholderPage title="角色" />} />
           <Route path="memory" element={<PlaceholderPage title="记忆与知识库" />} />
           <Route path="research" element={<PlaceholderPage title="研究验证" />} />

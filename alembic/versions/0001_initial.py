@@ -20,7 +20,6 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    # Schema version marker — real domain tables land in M2+.
     op.create_table(
         "schema_meta",
         sa.Column("key", sa.String(64), primary_key=True),
