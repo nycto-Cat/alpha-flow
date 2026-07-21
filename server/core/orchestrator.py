@@ -84,6 +84,41 @@ def _default_plan(task: str) -> list[OrchStep]:
         return [
             OrchStep(1, "拉取个股新闻", "data_analyst", "query_news", {"symbol": symbol, "limit": 20}),
         ]
+    # Factor / strategy backtest → quant_researcher.run_factor_backtest
+    backtest_hints = ("回测", "backtest", "topk", "TopkDropout", "因子回测", "n_drop", "每天换")
+    if any(h in task for h in backtest_hints) or any(h in task.lower() for h in ("backtest", "topk")):
+        import re
+
+        expr = "Ref($close,5)/$close"
+        m = re.search(r"(Ref\(\$close\s*,\s*\d+\)/\$close(?:\s*-\s*1)?)", task)
+        if m:
+            expr = m.group(1).replace(" ", "")
+        topk, n_drop = 50, 5
+        mt = re.search(r"top\s*(\d+)", task, re.I)
+        if mt:
+            topk = int(mt.group(1))
+        md = re.search(r"(?:换|drop|n_drop)\s*(\d+)", task, re.I)
+        if md:
+            n_drop = int(md.group(1))
+        years = re.findall(r"(20\d{2})", task)
+        start = years[0] if years else "2023"
+        end = years[1] if len(years) > 1 else years[0] if years else "2024"
+        return [
+            OrchStep(
+                1,
+                "因子日频回测",
+                "quant_researcher",
+                "run_factor_backtest",
+                {
+                    "factor_expression": expr,
+                    "topk": topk,
+                    "n_drop": n_drop,
+                    "start": start,
+                    "end": end,
+                    "benchmark": "sh000300",
+                },
+            ),
+        ]
     from server.core.tools import demo_tools_enabled
 
     if demo_tools_enabled():
@@ -238,7 +273,7 @@ async def run_orchestrator(
                         name=step.tool,
                         arguments=step.arguments,
                     )
-                    result = run_tool(step.tool, step.arguments)
+                    result = await asyncio.to_thread(run_tool, step.tool, step.arguments)
                     tool_results.append(result)
                     if result.persist:
                         try:
@@ -302,6 +337,11 @@ async def run_orchestrator(
         # ---- Analysis card (evidence) unless demo missing_evidence ----
         evidence_ids: list[str] = []
         card: dict[str, Any] | None = None
+        backtest_id: str | None = None
+        for tr in tool_results:
+            if isinstance(tr.data, dict) and tr.data.get("backtest_id"):
+                backtest_id = str(tr.data["backtest_id"])
+                break
         if demo != "missing_evidence":
             card = _build_card(task, tool_results, draft)
             evidence_ids = [card["id"]]
@@ -327,6 +367,7 @@ async def run_orchestrator(
                 final_text,
                 tool_results=tool_results,
                 evidence_card_ids=evidence_ids,
+                backtest_id=backtest_id,
                 settings=settings,
                 provider=provider,
                 skip_llm=(demo is not None),  # keep demos deterministic
@@ -337,6 +378,7 @@ async def run_orchestrator(
                     final_text + "\n据内部测算目标价将达 99999.0 元。",
                     tool_results=tool_results,
                     evidence_card_ids=evidence_ids,
+                    backtest_id=backtest_id,
                     settings=settings,
                     provider=provider,
                     skip_llm=True,
@@ -434,7 +476,7 @@ async def run_orchestrator(
                     thesis=(final_text[:800] if final_text else str(card.get("excerpt") or "")),
                     evidence_card_ids=list(evidence_ids),
                     factor_ids=[],
-                    backtest_id=None,
+                    backtest_id=backtest_id,
                     risks=risks,
                     data_asof=asof,
                     created_by="strategy_manager",

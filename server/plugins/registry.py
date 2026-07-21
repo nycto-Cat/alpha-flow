@@ -9,12 +9,12 @@ from typing import Any
 from server.config import get_settings
 from server.plugins.base import AlphaFlowPlugin, FreshnessReport
 from server.plugins.akshare_bridge import AkshareBridgePlugin
+from server.plugins.backtest_engine import BacktestEnginePlugin
 from server.plugins.factor_toolkit import FactorToolkitPlugin
 from server.plugins.notifier_plugin import NotifierPlugin
 from server.plugins.qlib_bridge import QlibBridgePlugin
 from server.plugins.stubs import (
     AnnouncementCrawlerPlugin,
-    BacktestEnginePlugin,
     BrokerGatewayPlugin,
     MarketSentimentPlugin,
     PaperTradingPlugin,

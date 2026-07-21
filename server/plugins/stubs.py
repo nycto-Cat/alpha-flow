@@ -243,65 +243,6 @@ class ValuationPlugin(AlphaFlowPlugin):
         )
 
 
-class BacktestEnginePlugin(AlphaFlowPlugin):
-    spec = PluginSpec(
-        name="backtest_engine",
-        version="0.1.0",
-        category="compute",
-        description="策略回测（基于 Qlib；本期结果模型与导入）",
-        env_keys=["QLIB_DATA_DIR"],
-        status="stub",
-    )
-
-    def tools(self) -> list[Tool]:
-        return [
-            Tool(
-                name="run_backtest_stub",
-                description="回测引擎 stub（返回占位指标）。",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "name": {"type": "string"},
-                        "symbol": {"type": "string"},
-                    },
-                    "required": [],
-                },
-            ),
-        ]
-
-    def handlers(self) -> dict[str, ToolHandler]:
-        def run_backtest_stub(name: str = "demo", symbol: str = "600519", **_kw: Any) -> ToolResult:
-            now = _now()
-            data = {
-                "name": name,
-                "symbol": symbol,
-                "annual_return": 0.0,
-                "sharpe": 0.0,
-                "max_drawdown": 0.0,
-                "stub": True,
-            }
-            return ToolResult(
-                data=data,
-                summary=f"回测 stub「{name}」/{symbol}：引擎未接入，指标占位 0",
-                source="plugin.backtest_engine.run_backtest_stub",
-                data_asof=now,
-            )
-
-        return {"run_backtest_stub": run_backtest_stub}
-
-    def healthcheck(self) -> bool:
-        return True
-
-    def freshness(self) -> FreshnessReport:
-        return FreshnessReport(
-            source="plugin.backtest_engine",
-            category="compute",
-            last_success_at=_now(),
-            status="stale",
-            detail="stub：可导入外部结果；引擎待 qlib",
-        )
-
-
 class PaperTradingPlugin(AlphaFlowPlugin):
     spec = PluginSpec(
         name="paper_trading",

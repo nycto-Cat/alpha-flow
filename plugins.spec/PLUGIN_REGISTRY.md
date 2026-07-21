@@ -16,7 +16,7 @@
 | tech_indicators | compute | **active** | calc_ma, calc_macd, calc_kdj, calc_bollinger | — |
 | factor_toolkit | compute | stub | calc_ic, calc_icir, calc_layer_returns（数据经 qlib_bridge） | QLIB_DATA_DIR |
 | valuation | compute | planned | calc_pe_pb | — |
-| backtest_engine | compute | stub | run_backtest_stub | QLIB_DATA_DIR |
+| backtest_engine | compute | **active** | run_factor_backtest（Qlib TopkDropout） | QLIB_DATA_DIR |
 | paper_trading | execution | planned（默认禁用） | — | — |
 | broker_gateway | execution | planned（默认禁用） | — | BROKER_API_KEY, BROKER_API_SECRET |
 | notifier | notify | **active** | notifier_status | — |

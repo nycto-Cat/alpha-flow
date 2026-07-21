@@ -35,7 +35,7 @@ SELECTION_HINTS = [
     "目标价",
 ]
 
-STRATEGY_HINTS = ["策略回测", "回测年化", "组合建议", "仓位建议"]
+STRATEGY_HINTS = ["策略回测", "回测年化", "组合建议", "仓位建议", "回测", "topk", "TopkDropout", "因子回测"]
 
 FACTOR_HINTS = ["因子IC", "ICIR", "分层收益", "因子有效", "因子衰减", "多空夏普"]
 

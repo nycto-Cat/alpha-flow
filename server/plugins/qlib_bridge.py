@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,10 @@ _LAST_ASOF: datetime | None = None
 _LAST_COVERAGE_END: date | None = None
 _LAST_UPDATE_AT: datetime | None = None
 _LAST_UPDATE_MSG: str = ""
+
+_QLIB_LOCK = threading.RLock()
+_QLIB_INITED_URI: str | None = None
+_QLIB_INIT_ERROR: str | None = None
 
 STALE_TRADING_DAYS = 5
 DEFAULT_FIELDS = ["$close", "$open", "$high", "$low", "$volume", "$factor"]
@@ -85,21 +90,61 @@ def _parse_date(val: Any) -> date | None:
         return None
 
 
-def _init_qlib() -> tuple[bool, str]:
-    """Best-effort qlib.init. Returns (ok, message)."""
+def ensure_qlib_init(*, force: bool = False) -> tuple[bool, str]:
+    """Thread-safe qlib.init — only re-inits when URI changes or force=True."""
+    global _QLIB_INITED_URI, _QLIB_INIT_ERROR
     root = data_dir()
-    if root is None or not str(root):
+    if root is None or not str(get_settings().qlib_data_dir or os.environ.get("QLIB_DATA_DIR") or "").strip():
         return False, "QLIB_DATA_DIR 未配置"
     if not root.exists():
         return False, f"QLIB_DATA_DIR 不存在: {root}"
-    try:
-        import qlib
-        from qlib.constant import REG_CN
+    uri = str(root.resolve())
+    with _QLIB_LOCK:
+        if not force and _QLIB_INITED_URI == uri and _QLIB_INIT_ERROR is None:
+            return True, "ok"
+        try:
+            import qlib
+            from qlib.constant import REG_CN
 
-        qlib.init(provider_uri=str(root), region=REG_CN)
-        return True, "ok"
-    except Exception as exc:  # noqa: BLE001
-        return False, str(exc)
+            qlib.init(provider_uri=uri, region=REG_CN)
+            _QLIB_INITED_URI = uri
+            _QLIB_INIT_ERROR = None
+            return True, "ok"
+        except Exception as exc:  # noqa: BLE001
+            _QLIB_INIT_ERROR = str(exc)
+            _QLIB_INITED_URI = None
+            return False, str(exc)
+
+
+def _init_qlib() -> tuple[bool, str]:
+    """Compatibility alias — prefer ensure_qlib_init."""
+    return ensure_qlib_init()
+
+
+def calendar_coverage() -> tuple[date | None, date | None]:
+    """Return (first, last) trading dates from Qlib calendars/day.txt."""
+    root = data_dir()
+    if not root or not root.exists():
+        return None, None
+    for rel in ("calendars/day.txt", "calendars/days.txt"):
+        path = root / rel
+        if not path.is_file():
+            continue
+        try:
+            lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if not lines:
+                continue
+            return _parse_date(lines[0]), _parse_date(lines[-1])
+        except OSError:
+            continue
+    return None, None
+
+
+def range_covered_by_qlib(start: date, end: date) -> bool:
+    first, last = calendar_coverage()
+    if first is None or last is None:
+        return False
+    return first <= start and end <= last
 
 
 def _read_calendar_last(root: Path) -> date | None:
