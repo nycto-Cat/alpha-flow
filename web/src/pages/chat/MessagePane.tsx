@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { Link } from "react-router-dom";
 import { Badge, Banner, Button, Card, CitationBadges, DemoDataBanner, Drawer } from "../../components/ui";
 import type { TraceState, UiMessage } from "../../hooks/useSessionChat";
 
@@ -17,6 +18,25 @@ export const ROLE_META: Record<
 };
 
 const STRATEGY_HINTS = ["策略回测", "回测年化", "组合建议", "仓位建议"];
+
+/** Link #600519 / #SH600519 style tags to stock panorama. */
+function linkifySymbols(text: string): ReactNode {
+  const parts = text.split(/(#[A-Za-z]{0,2}\d{4,6})/g);
+  return parts.map((part, i) => {
+    const m = part.match(/^#([A-Za-z]{0,2})(\d{4,6})$/);
+    if (!m) return <span key={i}>{part}</span>;
+    const code = m[2].padStart(6, "0").slice(-6);
+    return (
+      <Link
+        key={i}
+        to={`/stock/${encodeURIComponent(code)}`}
+        className="font-num text-accent hover:underline"
+      >
+        {part}
+      </Link>
+    );
+  });
+}
 
 function meta(role?: string | null) {
   return ROLE_META[role || ""] || ROLE_META.agent;
@@ -97,7 +117,7 @@ export function MessagePane({
             return (
               <div key={m.id} className="flex justify-end">
                 <div className="max-w-[75%] rounded-[8px] border border-line bg-elevated px-3 py-2 text-[14px] text-ink">
-                  {m.content}
+                  {linkifySymbols(m.content)}
                 </div>
               </div>
             );
@@ -160,7 +180,7 @@ export function MessagePane({
                   ) : null}
                 </div>
                 <div className="whitespace-pre-wrap text-[14px] leading-relaxed text-ink">
-                  {m.content}
+                  {linkifySymbols(m.content)}
                   {m.streaming ? (
                     <span className="ml-0.5 inline-block h-3 w-1.5 animate-pulse bg-accent/80" />
                   ) : null}
@@ -328,7 +348,14 @@ export function TracePane({
             <ul className="space-y-1">
               {trace.cards.map((c) => (
                 <li key={c.id} className="text-[12px] text-ink">
-                  <Badge tone="accent">{c.symbol || "card"}</Badge> {c.title}
+                  {c.symbol ? (
+                    <Link to={`/stock/${encodeURIComponent(c.symbol)}`}>
+                      <Badge tone="accent">{c.symbol}</Badge>
+                    </Link>
+                  ) : (
+                    <Badge tone="accent">card</Badge>
+                  )}{" "}
+                  {c.title}
                 </li>
               ))}
             </ul>

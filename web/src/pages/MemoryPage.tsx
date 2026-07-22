@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import ReactECharts from "echarts-for-react";
 import { Badge, Banner, Button, Card, CardHeader } from "../components/ui";
 import { Table, TBody, TD, TH, THead, TR } from "../components/ui/Table";
@@ -107,7 +108,15 @@ function CardsTab({ onError }: { onError: (e: string | null) => void }) {
           ) : null}
           {items.map((c) => (
             <TR key={c.id}>
-              <TD mono>{c.symbol || "—"}</TD>
+              <TD mono>
+                {c.symbol ? (
+                  <Link className="text-accent hover:underline" to={`/stock/${encodeURIComponent(c.symbol)}`}>
+                    {c.symbol}
+                  </Link>
+                ) : (
+                  "—"
+                )}
+              </TD>
               <TD>{c.view}</TD>
               <TD mono>{Number(c.confidence || 0).toFixed(2)}</TD>
               <TD>{c.created_by}</TD>

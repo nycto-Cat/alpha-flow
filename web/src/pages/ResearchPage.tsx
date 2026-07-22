@@ -3,6 +3,7 @@
  * Tabs: selection cases · factors · backtests.
  */
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Link } from "react-router-dom";
 import ReactECharts from "echarts-for-react";
 import { Badge, Banner, Button, Card, Drawer, Table, TBody, TD, TH, THead, TR } from "../components/ui";
 import { accentAlpha, useThemeTokens } from "../styles/tokens";
@@ -196,7 +197,13 @@ function CasesTab({
               <ProgressRing ratio={c.completeness?.ratio ?? 0} />
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-[14px] text-accent">{c.symbol}</span>
+                  <Link
+                    to={`/stock/${encodeURIComponent(c.symbol)}`}
+                    className="font-mono text-[14px] text-accent hover:underline"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {c.symbol}
+                  </Link>
                   <Badge tone="accent">{c.stance}</Badge>
                   <Badge tone={c.backtest_id ? "fresh" : "muted"}>
                     {c.backtest_id ? "已回测" : "未回测"}
@@ -231,7 +238,10 @@ function CaseDrawerBody({ detail }: { detail: any }) {
       ok: layers.conclusion,
       body: layers.conclusion ? (
         <p className="text-[14px] text-ink">
-          <Badge tone="accent">{detail.stance}</Badge> {detail.symbol}
+          <Badge tone="accent">{detail.stance}</Badge>{" "}
+          <Link className="text-accent hover:underline" to={`/stock/${encodeURIComponent(detail.symbol)}`}>
+            {detail.symbol}
+          </Link>
         </p>
       ) : (
         <MissingHint label="结论立场" />
@@ -797,7 +807,13 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
                     <ul className="space-y-1 text-[13px] text-ink">
                       {selected.selection_cases.map((c: any) => (
                         <li key={c.id}>
-                          {c.symbol} · {c.stance}
+                          <Link
+                            className="text-accent hover:underline"
+                            to={`/stock/${encodeURIComponent(c.symbol)}`}
+                          >
+                            {c.symbol}
+                          </Link>{" "}
+                          · {c.stance}
                         </li>
                       ))}
                     </ul>

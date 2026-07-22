@@ -358,9 +358,7 @@ export function StocksPage() {
                 return (
                   <TR
                     key={row.symbol}
-                    onClick={() =>
-                      openChat(`分析一下 #${row.symbol} ${row.name}，给出研究要点。`)
-                    }
+                    onClick={() => navigate(`/stock/${encodeURIComponent(row.symbol)}`)}
                   >
                     <TD
                       onClick={(e) => {

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 
+from server.market import overview as overview_svc
 from server.market import snapshots as snap
 
 router = APIRouter(prefix="/api", tags=["stocks"])
@@ -62,3 +63,14 @@ async def api_industries() -> dict[str, Any]:
 @router.post("/stocks/refresh")
 async def api_refresh_stocks() -> dict[str, Any]:
     return await snap.refresh_snapshots(force=True)
+
+
+@router.get("/stocks/{symbol}/overview")
+async def api_stock_overview(symbol: str) -> dict[str, Any]:
+    """Aggregate quote / kline / indicators / financials / cards / cases / graph / news."""
+    if not symbol or symbol in ("industries", "refresh"):
+        raise HTTPException(404, "not found")
+    try:
+        return await overview_svc.build_overview(symbol)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"overview failed: {exc}") from exc

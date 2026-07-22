@@ -90,7 +90,7 @@ async def create_selection_case(
     async with factory() as db:
         row = SelectionCase(
             id=case_id or uuid4().hex,
-            symbol=symbol,
+            symbol=symbol.strip().upper(),
             stance=stance or "关注",
             thesis=thesis or "",
             evidence_card_ids=list(evidence_card_ids or []),
@@ -119,7 +119,7 @@ async def list_cases(
     async with factory() as db:
         q = select(SelectionCase).order_by(SelectionCase.created_at.desc())
         if symbol:
-            q = q.where(SelectionCase.symbol == symbol)
+            q = q.where(SelectionCase.symbol == symbol.strip().upper())
         q = q.offset(offset).limit(min(limit, 200))
         rows = (await db.execute(q)).scalars().all()
         return {"items": [case_to_dict(r) for r in rows], "count": len(rows)}

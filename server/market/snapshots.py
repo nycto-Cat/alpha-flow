@@ -325,6 +325,23 @@ def snapshot_to_dict(r: StockSnapshot) -> dict[str, Any]:
     }
 
 
+async def get_snapshot(symbol: str) -> dict[str, Any] | None:
+    """Single-symbol lookup from stock_snapshots (no refresh stampede)."""
+    code = "".join(c for c in (symbol or "") if c.isdigit())
+    if len(code) >= 6:
+        code = code[-6:].zfill(6)
+    else:
+        code = (symbol or "").strip().upper()
+    if not code:
+        return None
+    factory = get_session_factory()
+    async with factory() as db:
+        row = (
+            await db.execute(select(StockSnapshot).where(StockSnapshot.symbol == code))
+        ).scalar_one_or_none()
+        return snapshot_to_dict(row) if row else None
+
+
 async def list_industries() -> dict[str, Any]:
     await ensure_fresh()
     factory = get_session_factory()
