@@ -11,6 +11,7 @@
 - `query_kline(symbol, start, end, adjust="qfq")` — `ak.stock_zh_a_hist` 日线；`summary` 含区间起止/最新收盘/区间涨跌/近 5 日走势
 - `query_news(symbol, limit=20)` — `ak.stock_news_em`；返回标题+发布时间；自动入库知识库（`source=akshare.news.{代码}`）
 - `query_financials(symbol)` — 财务摘要降级链：**东财** → **同花顺** → **新浪(stale-sina)**；按 A 股披露日历校验报告期，滞后则 `report_stale` 并尝试下一源；PE/PB 由最新价÷EPS(TTM)/BPS 推算，缺省字段不输出 None/nan
+- `batch_query_quote(symbols)` — 多标的最新报价（内部循环 `query_quote`，上限 50）；注册于 `data_analyst.allowed_tools`
 - `query_macro(name)` — 最近 24 个月宏观序列（PMI/CPI/PPI/社融/M2/失业率/进出口）
 - `query_index(code)` — 指数最新收盘
 

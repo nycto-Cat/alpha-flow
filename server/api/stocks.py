@@ -67,15 +67,23 @@ async def api_industries(as_of: str | None = None) -> dict[str, Any]:
     return await snap.list_industries(as_of=as_of)
 
 
+@router.get("/stocks/refresh-status")
+async def api_refresh_status() -> dict[str, Any]:
+    return snap.get_refresh_status()
+
+
 @router.post("/stocks/refresh")
 async def api_refresh_stocks(archive: bool = Query(False)) -> dict[str, Any]:
-    return await snap.refresh_snapshots(force=True, archive_daily=archive)
+    """Non-blocking force refresh — poll GET /api/stocks/refresh-status until idle."""
+    kicked = snap.kick_refresh_background(force=True, archive_daily=archive)
+    status = snap.get_refresh_status()
+    return {**status, **kicked}
 
 
 @router.get("/stocks/{symbol}/overview")
 async def api_stock_overview(symbol: str) -> dict[str, Any]:
     """Aggregate quote / kline / indicators / financials / cards / cases / graph / news."""
-    if not symbol or symbol in ("industries", "refresh", "trade-dates"):
+    if not symbol or symbol in ("industries", "refresh", "trade-dates", "refresh-status"):
         raise HTTPException(404, "not found")
     try:
         return await overview_svc.build_overview(symbol)

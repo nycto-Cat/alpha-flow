@@ -15,12 +15,18 @@ from server.core.embedding import EmbeddingProvider
 from server.knowledge.chunker import chunk_text
 from server.memory import graph as kg
 from server.storage.db import get_session_factory
-from server.storage.milvus import upsert_vectors
+from server.storage.milvus import delete_vectors, upsert_vectors
 from server.storage.models import IngestJob, KnowledgeChunk, KnowledgeItem
 
 logger = logging.getLogger(__name__)
 
 SourceType = Literal["rss", "announcement", "report", "session", "card", "tool"]
+
+DEMO_RSS_PREFIX = "rss:demo:"
+
+
+def is_demo_knowledge_source(source: str | None) -> bool:
+    return str(source or "").startswith(DEMO_RSS_PREFIX)
 
 
 def content_hash(body: str, source: str) -> str:
@@ -243,15 +249,25 @@ async def retry_due_jobs(*, limit: int = 20) -> int:
 async def ingest_stats() -> dict[str, Any]:
     factory = get_session_factory()
     async with factory() as db:
-        by_source = (
+        by_source_raw = (
             await db.execute(
                 select(
                     KnowledgeItem.source_type,
                     func.count(KnowledgeItem.id),
                     func.max(KnowledgeItem.ingested_at),
-                ).group_by(KnowledgeItem.source_type)
+                )
+                .where(~KnowledgeItem.source.startswith(DEMO_RSS_PREFIX))
+                .group_by(KnowledgeItem.source_type)
             )
         ).all()
+        demo_rss = (
+            await db.execute(
+                select(
+                    func.count(KnowledgeItem.id),
+                    func.max(KnowledgeItem.ingested_at),
+                ).where(KnowledgeItem.source.startswith(DEMO_RSS_PREFIX))
+            )
+        ).one()
         failed = (
             await db.execute(
                 select(func.count()).select_from(IngestJob).where(
@@ -278,15 +294,22 @@ async def ingest_stats() -> dict[str, Any]:
             )
         ).scalars().all()
 
+    by_source = [
+        {
+            "source_type": row[0],
+            "count": int(row[1]),
+            "last_ingested_at": row[2].isoformat() if row[2] else None,
+        }
+        for row in by_source_raw
+    ]
+    demo_count = int(demo_rss[0] or 0)
     return {
-        "by_source": [
-            {
-                "source_type": row[0],
-                "count": int(row[1]),
-                "last_ingested_at": row[2].isoformat() if row[2] else None,
-            }
-            for row in by_source
-        ],
+        "by_source": by_source,
+        "demo_rss_count": demo_count,
+        "demo_rss": {
+            "count": demo_count,
+            "last_ingested_at": demo_rss[1].isoformat() if demo_rss[1] else None,
+        },
         "failed_jobs": int(failed or 0),
         "pending_jobs": int(pending or 0),
         "recent": [
@@ -298,6 +321,7 @@ async def ingest_stats() -> dict[str, Any]:
                 "symbols": r.symbols,
                 "data_asof": r.data_asof.isoformat() if r.data_asof else None,
                 "ingested_at": r.ingested_at.isoformat() if r.ingested_at else None,
+                "is_demo": is_demo_knowledge_source(r.source),
             }
             for r in recent
         ],
@@ -315,6 +339,41 @@ async def ingest_stats() -> dict[str, Any]:
     }
 
 
+def _item_to_dict(r: KnowledgeItem, *, include_body: bool = True) -> dict[str, Any]:
+    src = r.source or ""
+    out: dict[str, Any] = {
+        "id": r.id,
+        "title": r.title,
+        "source": src,
+        "source_type": r.source_type,
+        "symbols": list(r.symbols or []),
+        "data_asof": r.data_asof.isoformat() if r.data_asof else None,
+        "ingested_at": r.ingested_at.isoformat() if r.ingested_at else None,
+        "content_hash": r.content_hash,
+        "is_demo": is_demo_knowledge_source(src),
+        "source_url": _source_url(src),
+        "excerpt": (r.body or "")[:240],
+        "meta": dict(r.meta or {}),
+    }
+    if include_body:
+        out["body"] = r.body or ""
+    return out
+
+
+def _source_url(source: str) -> str | None:
+    """Extract clickable URL from source tag (rss:https://… / rss:demo:https://…)."""
+    s = (source or "").strip()
+    if s.startswith(DEMO_RSS_PREFIX):
+        rest = s[len(DEMO_RSS_PREFIX) :]
+        return rest if rest.startswith("http") else None
+    if s.startswith("rss:") and not s.startswith("rss:fail:"):
+        rest = s[4:]
+        return rest if rest.startswith("http") else None
+    if s.startswith("http://") or s.startswith("https://"):
+        return s
+    return None
+
+
 async def list_knowledge(
     *,
     source_type: str | None = None,
@@ -326,7 +385,8 @@ async def list_knowledge(
         if q:
             if source_type:
                 sql = """
-                    SELECT id, title, body, source, source_type, data_asof, symbols, ingested_at
+                    SELECT id, title, body, source, source_type, data_asof, symbols,
+                           ingested_at, content_hash, meta
                     FROM knowledge_items
                     WHERE source_type = :stype
                       AND (
@@ -340,7 +400,8 @@ async def list_knowledge(
                 params = {"stype": source_type, "q": q, "like": f"%{q}%", "lim": limit}
             else:
                 sql = """
-                    SELECT id, title, body, source, source_type, data_asof, symbols, ingested_at
+                    SELECT id, title, body, source, source_type, data_asof, symbols,
+                           ingested_at, content_hash, meta
                     FROM knowledge_items
                     WHERE search_tsv @@ plainto_tsquery('simple', :q)
                        OR title ILIKE :like
@@ -350,37 +411,88 @@ async def list_knowledge(
                 """
                 params = {"q": q, "like": f"%{q}%", "lim": limit}
             rows = (await db.execute(text(sql), params)).mappings().all()
-            return [
-                {
-                    "id": r["id"],
-                    "title": r["title"],
-                    "source": r["source"],
-                    "source_type": r["source_type"],
-                    "symbols": list(r["symbols"] or []),
-                    "data_asof": r["data_asof"].isoformat() if r["data_asof"] else None,
-                    "ingested_at": r["ingested_at"].isoformat() if r["ingested_at"] else None,
-                    "excerpt": (r["body"] or "")[:240],
-                }
-                for r in rows
-            ]
+            items: list[dict[str, Any]] = []
+            for r in rows:
+                src = r["source"] or ""
+                items.append(
+                    {
+                        "id": r["id"],
+                        "title": r["title"],
+                        "body": r["body"] or "",
+                        "source": src,
+                        "source_type": r["source_type"],
+                        "symbols": list(r["symbols"] or []),
+                        "data_asof": r["data_asof"].isoformat() if r["data_asof"] else None,
+                        "ingested_at": r["ingested_at"].isoformat() if r["ingested_at"] else None,
+                        "content_hash": r["content_hash"],
+                        "is_demo": is_demo_knowledge_source(src),
+                        "source_url": _source_url(src),
+                        "excerpt": (r["body"] or "")[:240],
+                        "meta": dict(r["meta"] or {}),
+                    }
+                )
+            return items
 
         stmt = select(KnowledgeItem).order_by(KnowledgeItem.ingested_at.desc()).limit(limit)
         if source_type:
             stmt = stmt.where(KnowledgeItem.source_type == source_type)
         rows = (await db.execute(stmt)).scalars().all()
-        return [
-            {
-                "id": r.id,
-                "title": r.title,
-                "source": r.source,
-                "source_type": r.source_type,
-                "symbols": r.symbols,
-                "data_asof": r.data_asof.isoformat() if r.data_asof else None,
-                "ingested_at": r.ingested_at.isoformat() if r.ingested_at else None,
-                "excerpt": (r.body or "")[:240],
-            }
-            for r in rows
-        ]
+        return [_item_to_dict(r) for r in rows]
+
+
+async def get_knowledge_item(item_id: str) -> dict[str, Any] | None:
+    factory = get_session_factory()
+    async with factory() as db:
+        row = await db.get(KnowledgeItem, item_id)
+        if row is None:
+            return None
+        return _item_to_dict(row)
+
+
+async def delete_demo_rss_items() -> dict[str, Any]:
+    """Delete all knowledge rows with source LIKE 'rss:demo:%' + Milvus + Neo4j edges."""
+    factory = get_session_factory()
+    milvus_ids: list[str] = []
+    sources: list[str] = []
+    item_ids: list[str] = []
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(KnowledgeItem).where(KnowledgeItem.source.startswith(DEMO_RSS_PREFIX))
+            )
+        ).scalars().all()
+        if not rows:
+            return {"deleted": 0, "milvus": 0, "graph": {"relationships": 0, "events": 0}}
+        item_ids = [r.id for r in rows]
+        sources = [r.source for r in rows]
+        chunks = (
+            await db.execute(
+                select(KnowledgeChunk).where(KnowledgeChunk.item_id.in_(item_ids))
+            )
+        ).scalars().all()
+        for ch in chunks:
+            if ch.milvus_id:
+                milvus_ids.append(ch.milvus_id)
+        for r in rows:
+            await db.delete(r)
+        await db.commit()
+
+    milvus_n = delete_vectors(milvus_ids)
+    graph_stats = kg.delete_mentioned_in_by_source_prefix(DEMO_RSS_PREFIX)
+    # Also try per-source cleanup for exact Event names
+    for src in sources:
+        try:
+            extra = kg.delete_mentioned_in_by_source_prefix(src)
+            graph_stats["relationships"] += int(extra.get("relationships") or 0)
+            graph_stats["events"] += int(extra.get("events") or 0)
+        except Exception:  # noqa: BLE001
+            continue
+    return {
+        "deleted": len(item_ids),
+        "ids": item_ids,
+        "milvus": milvus_n,
+        "graph": graph_stats,
+    }
 
 
 def _parse_dt(value: Any) -> datetime | None:

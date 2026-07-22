@@ -275,6 +275,39 @@ def search_entities(q: str, *, limit: int = 20) -> list[dict[str, Any]]:
         ]
 
 
+def delete_mentioned_in_by_source_prefix(prefix: str) -> dict[str, int]:
+    """Delete MENTIONED_IN edges (and orphan Event nodes) whose source starts with prefix."""
+    prefix = (prefix or "").strip()
+    if not prefix:
+        return {"relationships": 0, "events": 0}
+    driver = get_neo4j_driver()
+    with driver.session() as session:
+        rel = session.run(
+            """
+            MATCH ()-[r:MENTIONED_IN]->(e)
+            WHERE (r.source IS NOT NULL AND r.source STARTS WITH $prefix)
+               OR (e.source IS NOT NULL AND e.source STARTS WITH $prefix)
+            DELETE r
+            RETURN count(*) AS c
+            """,
+            prefix=prefix,
+        ).single()
+        ev = session.run(
+            """
+            MATCH (e:Event)
+            WHERE e.source IS NOT NULL AND e.source STARTS WITH $prefix
+              AND NOT (e)<-[:MENTIONED_IN]-()
+            DETACH DELETE e
+            RETURN count(*) AS c
+            """,
+            prefix=prefix,
+        ).single()
+    return {
+        "relationships": int(rel["c"] if rel else 0),
+        "events": int(ev["c"] if ev else 0),
+    }
+
+
 def extract_and_write_from_text(
     text: str,
     *,

@@ -22,4 +22,6 @@
 
 可用专家：data_analyst、fundamental_researcher、technical_analyst、quant_researcher、sentiment_monitor。
 数字必须来自工具返回，不得编造。
+规划时工具名必须从系统注入的「各角色可用工具目录」中原样复制，禁止创造、拼接、推测工具名。
+多标的行情对比须调度 data_analyst.batch_query_quote（一次传入 symbols 列表）。
 选股/筛选任务须调度 data_analyst.screen_stocks；对命中清单中每只标的建立 SelectionCase，证据链列出命中条件。

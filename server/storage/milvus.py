@@ -153,6 +153,28 @@ def search_vectors(
     return hits
 
 
+def delete_vectors(
+    ids: list[str],
+    *,
+    settings: Settings | None = None,
+) -> int:
+    """Delete vectors by primary key id. Returns number requested (best-effort)."""
+    if not ids:
+        return 0
+    if settings is None:
+        from server.config import get_settings
+
+        settings = get_settings()
+    if not settings.milvus_uri:
+        return 0
+    try:
+        client = get_milvus_client(settings)
+        client.delete(collection_name=settings.milvus_collection, ids=list(ids))
+        return len(ids)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def reset_milvus_client() -> None:
     global _client
     _client = None

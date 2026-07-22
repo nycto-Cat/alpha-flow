@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -9,7 +10,12 @@ from typing import Any
 
 import httpx
 
+from server.config import get_settings
 from server.knowledge.ingest import enqueue_ingest, process_ingest_job
+from server.storage.db import get_session_factory
+from server.storage.models import IngestJob
+
+logger = logging.getLogger(__name__)
 
 
 def _strip_html(text: str) -> str:
@@ -63,24 +69,78 @@ async def fetch_rss(url: str, *, limit: int = 10) -> list[dict[str, Any]]:
     return items
 
 
+async def _record_rss_failure(url: str, exc: BaseException) -> dict[str, Any]:
+    """Persist a failed ingest_job without creating knowledge / demo rows."""
+    jid = await enqueue_ingest(
+        "rss",
+        {
+            "title": f"RSS 抓取失败: {url}",
+            "body": "",
+            "source": f"rss:fail:{url}",
+            "data_asof": datetime.now(timezone.utc).isoformat(),
+            "symbols": [],
+            "meta": {"feed": url, "error": str(exc)[:500]},
+        },
+    )
+    factory = get_session_factory()
+    async with factory() as db:
+        job = await db.get(IngestJob, jid)
+        if job:
+            job.status = "failed"
+            job.attempts = max(int(job.attempts or 0), 1)
+            job.last_error = f"RSS fetch failed: {exc}"[:1000]
+            job.next_retry_at = None
+            await db.commit()
+    logger.warning("RSS fetch failed (no demo fallback): %s — %s", url, exc)
+    return {
+        "ok": False,
+        "error": str(exc),
+        "job_id": jid,
+        "source": f"rss:fail:{url}",
+        "demo": False,
+    }
+
+
 async def ingest_rss(url: str, *, limit: int = 10) -> list[dict[str, Any]]:
+    settings = get_settings()
     try:
         items = await fetch_rss(url, limit=limit)
-    except Exception:
-        # Demo fallback when feed unreachable
-        now = datetime.now(timezone.utc).isoformat()
-        items = [
-            {
-                "title": "演示 RSS：贵州茅台(600519) 白酒景气度观察",
-                "body": (
-                    "【演示资讯】贵州茅台 600519 白酒行业景气度与估值讨论。"
-                    "本条由平台在 RSS 不可达时注入，仍走完整入库流水线。"
-                ),
-                "source": f"rss:demo:{url}",
-                "data_asof": now,
-                "symbols": ["600519"],
-            }
-        ]
+    except Exception as exc:  # noqa: BLE001
+        if settings.demo_tools:
+            # Demo fallback only when ALPHAFLOW_DEMO_TOOLS=true
+            now = datetime.now(timezone.utc).isoformat()
+            items = [
+                {
+                    "title": "演示 RSS：贵州茅台(600519) 白酒景气度观察",
+                    "body": (
+                        "【演示资讯】贵州茅台 600519 白酒行业景气度与估值讨论。"
+                        "本条由平台在 RSS 不可达时注入，仍走完整入库流水线。"
+                    ),
+                    "source": f"rss:demo:{url}",
+                    "data_asof": now,
+                    "symbols": ["600519"],
+                }
+            ]
+        else:
+            fail = await _record_rss_failure(url, exc)
+            return [fail]
+
+    if not items:
+        if settings.demo_tools:
+            now = datetime.now(timezone.utc).isoformat()
+            items = [
+                {
+                    "title": "演示 RSS：空 feed 占位",
+                    "body": "【演示资讯】RSS 返回空条目时的占位内容。",
+                    "source": f"rss:demo:{url}",
+                    "data_asof": now,
+                    "symbols": [],
+                }
+            ]
+        else:
+            fail = await _record_rss_failure(url, RuntimeError("RSS feed empty"))
+            return [fail]
+
     results = []
     for it in items:
         jid = await enqueue_ingest(

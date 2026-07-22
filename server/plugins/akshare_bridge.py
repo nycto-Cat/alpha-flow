@@ -327,8 +327,16 @@ def _run_with_timeout(fn: Callable[[], Any], timeout_s: float, *, label: str) ->
 
 def _normalize_sina_spot(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
+    if "代码" not in out.columns:
+        return out
+    code_col = out["代码"]
+    # Duplicate rename targets can yield a DataFrame instead of Series
+    if isinstance(code_col, pd.DataFrame):
+        code_col = code_col.iloc[:, 0]
+        out = out.loc[:, ~out.columns.duplicated()].copy()
+        out["代码"] = code_col
     out["代码"] = (
-        out["代码"].astype(str).str.replace(r"^(sh|sz|bj)", "", regex=True).str.zfill(6)
+        code_col.astype(str).str.replace(r"^(sh|sz|bj)", "", regex=True).str.zfill(6)
     )
     return out
 
@@ -344,13 +352,155 @@ def _fetch_spot_em() -> pd.DataFrame:
 
 
 def _fetch_spot_sina() -> pd.DataFrame:
-    """Backup: akshare Sina full A board (slower, usually more reachable)."""
-    import akshare as ak
+    """Backup: Sina full A board with parallel page fetch (ThreadPoolExecutor 8)."""
+    import time as _time
 
-    df = ak.stock_zh_a_spot()
-    if df is None or getattr(df, "empty", True):
-        raise RuntimeError("empty board from stock_zh_a_spot")
-    return _normalize_sina_spot(df)
+    import pandas as pd
+    import requests
+    from akshare.stock.stock_zh_a_sina import (
+        _get_zh_a_page_count,
+        zh_sina_a_stock_payload,
+        zh_sina_a_stock_url,
+    )
+    from akshare.utils import demjson
+
+    t0 = _time.monotonic()
+    page_count = int(_get_zh_a_page_count())
+    workers = min(8, max(1, page_count))
+
+    def _one_page(page: int) -> list[dict]:
+        payload = dict(zh_sina_a_stock_payload)
+        payload.update({"page": str(page)})
+        r = requests.get(zh_sina_a_stock_url, params=payload, timeout=20)
+        r.raise_for_status()
+        data_json = demjson.decode(r.text)
+        if not isinstance(data_json, list):
+            return []
+        return data_json
+
+    rows: list[dict] = []
+    errors: list[str] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {pool.submit(_one_page, p): p for p in range(1, page_count + 1)}
+        for fut in concurrent.futures.as_completed(futs):
+            page = futs[fut]
+            try:
+                part = fut.result()
+                if part:
+                    rows.extend(part)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"page{page}:{type(exc).__name__}")
+
+    elapsed = _time.monotonic() - t0
+    sched = logging.getLogger("alphaflow.scheduler")
+    if not rows:
+        msg = f"empty board from stock_zh_a_spot (pages={page_count} errors={errors[:5]})"
+        sched.info(
+            "spot source %s failed elapsed=%.1fs pages=%d errors=%s",
+            SOURCE_SPOT_SINA,
+            elapsed,
+            page_count,
+            errors[:8],
+        )
+        raise RuntimeError(msg)
+
+    big_df = pd.DataFrame(rows)
+    # Align with akshare.stock_zh_a_spot column handling
+    try:
+        big_df = big_df.astype(
+            {
+                "trade": "float",
+                "pricechange": "float",
+                "changepercent": "float",
+                "buy": "float",
+                "sell": "float",
+                "settlement": "float",
+                "open": "float",
+                "high": "float",
+                "low": "float",
+                "volume": "float",
+                "amount": "float",
+                "per": "float",
+                "pb": "float",
+                "mktcap": "float",
+                "nmc": "float",
+                "turnoverratio": "float",
+            },
+            errors="ignore",
+        )
+    except (TypeError, ValueError, KeyError):
+        pass
+
+    # Raw sina JSON keys → Chinese columns used downstream (one source key per target)
+    rename_map = {
+        "symbol": "代码",
+        "name": "名称",
+        "trade": "最新价",
+        "pricechange": "涨跌额",
+        "changepercent": "涨跌幅",
+        "buy": "买入",
+        "sell": "卖出",
+        "settlement": "昨收",
+        "open": "今开",
+        "high": "最高",
+        "low": "最低",
+        "volume": "成交量",
+        "amount": "成交额",
+        "ticktime": "时间戳",
+    }
+    if "symbol" in big_df.columns or "trade" in big_df.columns:
+        big_df = big_df.rename(columns={k: v for k, v in rename_map.items() if k in big_df.columns})
+        big_df = big_df.loc[:, ~big_df.columns.duplicated()]
+
+    keep = [
+        "代码",
+        "名称",
+        "最新价",
+        "涨跌额",
+        "涨跌幅",
+        "买入",
+        "卖出",
+        "昨收",
+        "今开",
+        "最高",
+        "最低",
+        "成交量",
+        "成交额",
+        "时间戳",
+    ]
+    present = [c for c in keep if c in big_df.columns]
+    if len(present) < 3:
+        # Last resort: use upstream serial API (slower) if schema unexpected
+        sched.info(
+            "spot source %s parallel schema unexpected cols=%s elapsed=%.1fs — fallback serial",
+            SOURCE_SPOT_SINA,
+            list(big_df.columns)[:12],
+            elapsed,
+        )
+        import akshare as ak
+
+        df = ak.stock_zh_a_spot()
+        if df is None or getattr(df, "empty", True):
+            raise RuntimeError("empty board from stock_zh_a_spot")
+        sched.info(
+            "spot source %s success mode=serial rows=%d elapsed=%.1fs",
+            SOURCE_SPOT_SINA,
+            len(df),
+            _time.monotonic() - t0,
+        )
+        return _normalize_sina_spot(df)
+
+    big_df = big_df[present]
+    sched.info(
+        "spot source %s success mode=parallel rows=%d pages=%d workers=%d elapsed=%.1fs errors=%d",
+        SOURCE_SPOT_SINA,
+        len(big_df),
+        page_count,
+        workers,
+        elapsed,
+        len(errors),
+    )
+    return _normalize_sina_spot(big_df)
 
 
 def _record_source_error(source: str, exc: BaseException) -> None:
@@ -422,6 +572,7 @@ def _pull_spot_board_failover() -> tuple[pd.DataFrame, str]:
             SOURCE_SPOT_SINA,
         )
     else:
+        t_em = time.monotonic()
         try:
             df = _run_with_timeout(
                 _fetch_spot_em,
@@ -430,13 +581,27 @@ def _pull_spot_board_failover() -> tuple[pd.DataFrame, str]:
             )
             _note_primary_success(recovered_from_degraded=was_degraded)
             _SPOT_SOURCE = SOURCE_SPOT_EM
+            elapsed_em = time.monotonic() - t_em
             logger.info("spot board via %s rows=%d", SOURCE_SPOT_EM, len(df))
+            logging.getLogger("alphaflow.scheduler").info(
+                "spot source %s success rows=%d elapsed=%.1fs",
+                SOURCE_SPOT_EM,
+                len(df),
+                elapsed_em,
+            )
             return df, SOURCE_SPOT_EM
         except Exception as exc:  # noqa: BLE001
             _record_source_error(SOURCE_SPOT_EM, exc)
             errors[SOURCE_SPOT_EM] = _source_last_error[SOURCE_SPOT_EM]
             _note_primary_failure()
+            logging.getLogger("alphaflow.scheduler").info(
+                "spot source %s failed elapsed=%.1fs error=%s",
+                SOURCE_SPOT_EM,
+                time.monotonic() - t_em,
+                _source_last_error.get(SOURCE_SPOT_EM, str(exc))[:200],
+            )
 
+    t_sina = time.monotonic()
     try:
         df = _run_with_timeout(
             _fetch_spot_sina,
@@ -452,10 +617,23 @@ def _pull_spot_board_failover() -> tuple[pd.DataFrame, str]:
             _primary_fail_count,
             _primary_in_cooldown(),
         )
+        # detailed success already logged inside _fetch_spot_sina; reinforce failover timing
+        logging.getLogger("alphaflow.scheduler").info(
+            "spot failover chose %s rows=%d elapsed=%.1fs",
+            SOURCE_SPOT_SINA,
+            len(df),
+            time.monotonic() - t_sina,
+        )
         return df, SOURCE_SPOT_SINA
     except Exception as exc:  # noqa: BLE001
         _record_source_error(SOURCE_SPOT_SINA, exc)
         errors[SOURCE_SPOT_SINA] = _source_last_error[SOURCE_SPOT_SINA]
+        logging.getLogger("alphaflow.scheduler").info(
+            "spot source %s failed elapsed=%.1fs error=%s",
+            SOURCE_SPOT_SINA,
+            time.monotonic() - t_sina,
+            _source_last_error.get(SOURCE_SPOT_SINA, str(exc))[:200],
+        )
 
     # If we skipped primary due to cooldown and backup also failed, still try a
     # last-ditch primary probe so a total outage surfaces both errors.

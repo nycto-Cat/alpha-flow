@@ -26,12 +26,16 @@ SOURCE_CLOSE = "akshare.spot_em.close"
 SNAPSHOT_TTL_S = 60.0
 CN_TZ = ZoneInfo("Asia/Shanghai")
 
-# In-process guard to avoid stampedes
+# In-process guard to avoid stampedes (force skips TTL only — never skips in-flight)
+_refresh_in_progress = False
 _refresh_lock_until = 0.0
 _last_refresh_mono = 0.0
+_last_success_at: str | None = None
+_last_success_source: str | None = None
 # Last failed refresh (API / ensure_fresh / job) — surfaces when table is empty
 _last_refresh_error: str | None = None
 _last_refresh_error_at: str | None = None
+_refresh_bg_task: Any = None
 _SNAPSHOT_JOB_ID = "builtin_stock_snapshot_refresh"
 _CLOSE_SNAPSHOT_JOB_ID = "builtin_close_snapshot"
 
@@ -47,6 +51,28 @@ def _clear_refresh_error() -> None:
     global _last_refresh_error, _last_refresh_error_at
     _last_refresh_error = None
     _last_refresh_error_at = None
+
+
+def is_refresh_in_progress() -> bool:
+    task_running = _refresh_bg_task is not None and not getattr(_refresh_bg_task, "done", lambda: True)()
+    return bool(_refresh_in_progress or task_running)
+
+
+def get_refresh_status() -> dict[str, Any]:
+    """Public status for GET /api/stocks/refresh-status."""
+    from server.plugins.akshare_bridge import spot_board_source, spot_failover_status
+
+    busy = is_refresh_in_progress()
+    status = "refreshing" if busy else "idle"
+    return {
+        "status": status,
+        "in_progress": busy,
+        "last_error": _last_refresh_error,
+        "last_error_at": _last_refresh_error_at,
+        "last_success_at": _last_success_at,
+        "source": _last_success_source or spot_board_source() or SOURCE,
+        "failover": spot_failover_status(),
+    }
 
 SORTABLE = {
     "symbol",
@@ -170,18 +196,26 @@ async def refresh_snapshots(
     archive_daily: bool = False,
     trade_date: date | None = None,
 ) -> dict[str, Any]:
-    """Replace stock_snapshots with a fresh board. Optionally archive to stock_daily."""
-    global _refresh_lock_until, _last_refresh_mono
+    """Replace stock_snapshots with a fresh board. Optionally archive to stock_daily.
+
+    ``force`` only bypasses TTL — in-flight lock always applies. Concurrent callers
+    receive ``{"ok": true, "in_progress": true}`` and never start a second refresh.
+    """
+    global _refresh_in_progress, _refresh_lock_until, _last_refresh_mono
+    global _last_success_at, _last_success_source
 
     now_m = time.monotonic()
-    if not force and now_m < _refresh_lock_until:
+    # In-flight lock applies even when force=True
+    if _refresh_in_progress:
         meta = await get_snapshot_meta()
-        return {"ok": True, "skipped": "in_flight", **meta}
+        return {"ok": True, "in_progress": True, "skipped": "in_flight", **meta}
     if not force and (_last_refresh_mono and now_m - _last_refresh_mono < SNAPSHOT_TTL_S):
         meta = await get_snapshot_meta()
-        return {"ok": True, "skipped": "ttl", **meta}
+        return {"ok": True, "skipped": "ttl", "in_progress": False, **meta}
 
-    _refresh_lock_until = now_m + 180.0
+    # Claim before any await so concurrent coroutines cannot start a second refresh
+    _refresh_in_progress = True
+    _refresh_lock_until = now_m + 300.0
     t0 = time.monotonic()
     _sched_event(
         "INFO",
@@ -197,7 +231,7 @@ async def refresh_snapshots(
             msg = "empty board（东方财富全市场行情返回 0 行）"
             _remember_refresh_error(msg)
             _sched_event("ERROR", "snapshot refresh failed: %s (%.1fs)", msg, time.monotonic() - t0)
-            return {"ok": False, "error": msg, "count": 0}
+            return {"ok": False, "error": msg, "count": 0, "in_progress": False}
 
         factory = get_session_factory()
         async with factory() as db:
@@ -209,7 +243,6 @@ async def refresh_snapshots(
         td = trade_date
         if archive_daily:
             if td is None:
-                # Prefer board asof in CN calendar; fall back to today CN
                 if asof.tzinfo is None:
                     asof_cn = asof.replace(tzinfo=timezone.utc).astimezone(CN_TZ)
                 else:
@@ -222,6 +255,8 @@ async def refresh_snapshots(
         from server.plugins.akshare_bridge import is_cn_a_session, spot_board_source
 
         board_source = spot_board_source() or (SOURCE_CLOSE if archive_daily else SOURCE)
+        _last_success_at = datetime.now(timezone.utc).isoformat()
+        _last_success_source = board_source
         elapsed = time.monotonic() - t0
         _sched_event(
             "INFO",
@@ -241,6 +276,7 @@ async def refresh_snapshots(
             "source": SOURCE_CLOSE if archive_daily else board_source,
             "session_active": is_cn_a_session(),
             "elapsed_s": round(elapsed, 2),
+            "in_progress": False,
         }
     except Exception as exc:  # noqa: BLE001
         logger.exception("snapshot refresh failed")
@@ -251,9 +287,63 @@ async def refresh_snapshots(
             exc,
             time.monotonic() - t0,
         )
-        return {"ok": False, "error": str(exc), "count": 0}
+        return {"ok": False, "error": str(exc), "count": 0, "in_progress": False}
     finally:
+        _refresh_in_progress = False
         _refresh_lock_until = 0.0
+
+
+def kick_refresh_background(
+    *,
+    force: bool = False,
+    archive_daily: bool = False,
+    trade_date: date | None = None,
+) -> dict[str, Any]:
+    """Schedule refresh via asyncio.create_task; never blocks the caller on I/O.
+
+    If a refresh is already running (or a task is already scheduled), returns
+    in_progress without starting another.
+    """
+    import asyncio
+
+    global _refresh_bg_task
+
+    task_running = _refresh_bg_task is not None and not _refresh_bg_task.done()
+    if _refresh_in_progress or task_running:
+        return {
+            "ok": True,
+            "in_progress": True,
+            "started": False,
+            "refresh_status": "refreshing",
+        }
+    if not force and (_last_refresh_mono and time.monotonic() - _last_refresh_mono < SNAPSHOT_TTL_S):
+        return {
+            "ok": True,
+            "skipped": "ttl",
+            "in_progress": False,
+            "started": False,
+            "refresh_status": "idle",
+        }
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return {"ok": False, "error": "no running event loop", "started": False}
+
+    async def _runner() -> None:
+        await refresh_snapshots(
+            force=force,
+            archive_daily=archive_daily,
+            trade_date=trade_date,
+        )
+
+    _refresh_bg_task = loop.create_task(_runner())
+    return {
+        "ok": True,
+        "in_progress": True,
+        "started": True,
+        "refresh_status": "refreshing",
+    }
 
 
 async def archive_rows_to_daily(rows: list[dict[str, Any]], *, trade_date: date) -> int:
@@ -389,16 +479,34 @@ async def resolve_last_refresh_error() -> dict[str, Any] | None:
 
 
 async def ensure_fresh(*, max_age_s: float = SNAPSHOT_TTL_S) -> dict[str, Any]:
-    """Lazy-load / TTL refresh: during session refresh if stale; off-hours keep last close."""
+    """Non-blocking freshness: kick background refresh when empty/stale; never await it."""
     from server.plugins.akshare_bridge import is_cn_a_session
 
     meta = await get_snapshot_meta()
-    if meta["count"] == 0:
-        return await refresh_snapshots(force=True)
+    count = int(meta.get("count") or 0)
+
+    if _refresh_in_progress:
+        status = "refreshing" if count == 0 else "stale_refreshing"
+        return {
+            "ok": True,
+            "in_progress": True,
+            "refresh_status": status,
+            **meta,
+        }
+
+    if count == 0:
+        kicked = kick_refresh_background(force=True)
+        return {
+            "ok": True,
+            "in_progress": True,
+            "refresh_status": "refreshing",
+            "started": kicked.get("started"),
+            **meta,
+        }
 
     if not is_cn_a_session():
         # Non-trading: keep last close, do not hammer Eastmoney
-        return {"ok": True, "skipped": "off_hours", **meta}
+        return {"ok": True, "skipped": "off_hours", "refresh_status": "idle", **meta}
 
     age = None
     if meta.get("snapshot_time"):
@@ -410,8 +518,15 @@ async def ensure_fresh(*, max_age_s: float = SNAPSHOT_TTL_S) -> dict[str, Any]:
         except ValueError:
             age = None
     if age is None or age > max_age_s:
-        return await refresh_snapshots(force=False)
-    return {"ok": True, "skipped": "fresh", **meta}
+        kicked = kick_refresh_background(force=False)
+        return {
+            "ok": True,
+            "in_progress": True,
+            "refresh_status": "stale_refreshing",
+            "started": kicked.get("started"),
+            **meta,
+        }
+    return {"ok": True, "skipped": "fresh", "refresh_status": "idle", **meta}
 
 
 def _cap_to_yuan(v: float | None) -> float | None:
@@ -471,6 +586,10 @@ async def list_stocks(
 
     refresh_info = await ensure_fresh()
     meta_early = await get_snapshot_meta()
+    refresh_status = str(
+        (refresh_info or {}).get("refresh_status")
+        or ("refreshing" if _refresh_in_progress else "idle")
+    )
 
     requested = {
         "industry": industry,
@@ -555,9 +674,13 @@ async def list_stocks(
         "failover": meta.get("failover"),
         "capabilities": meta.get("capabilities"),
         "filters_ignored": ignored_filters,
+        "refresh_status": refresh_status,
+        "refresh_in_progress": bool(
+            is_refresh_in_progress() or refresh_status in ("refreshing", "stale_refreshing")
+        ),
     }
 
-    if int(meta.get("count") or 0) == 0:
+    if int(meta.get("count") or 0) == 0 and refresh_status not in ("refreshing", "stale_refreshing"):
         err_msg: str | None = None
         err_at: str | None = None
         err_src: str | None = None
@@ -579,6 +702,10 @@ async def list_stocks(
             payload["last_refresh_error_at"] = err_at
         if err_src:
             payload["last_refresh_error_source"] = err_src
+    elif int(meta.get("count") or 0) == 0 and _last_refresh_error and not _refresh_in_progress:
+        payload["last_refresh_error"] = _last_refresh_error
+        payload["last_refresh_error_at"] = _last_refresh_error_at
+        payload["last_refresh_error_source"] = "snapshot.refresh"
     else:
         payload["last_refresh_error"] = None
 

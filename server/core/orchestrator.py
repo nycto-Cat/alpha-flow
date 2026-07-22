@@ -21,6 +21,14 @@ from server.core.guardrails import (
     is_demo_data_batch,
     run_risk_gate,
 )
+from server.core.plan_validate import (
+    TOOL_NAME_HARD_RULE,
+    build_planning_tool_catalog,
+    build_replan_feedback,
+    classify_tool_access,
+    is_successful_tool_result,
+    validate_plan_tools,
+)
 from server.core.model_provider import ModelProvider, ModelProviderError
 from server.core.roles import RoleDef, get_role, load_roles
 from server.core.stream import StreamEvent
@@ -35,7 +43,8 @@ PLAN_JSON_HINT = """只输出 JSON：
 {"steps":[{"id":1,"title":"...","role":"data_analyst","tool":"query_quote","arguments":{"symbol":"600519"}}]}
 约束：最多 6 步；role 必须是可调度专家；tool 可空。
 选股/筛选条件任务必须安排 data_analyst + tool=screen_stocks，arguments 填结构化区间。
-"""
+多标的对比/并排行情必须安排 data_analyst + tool=batch_query_quote，arguments.symbols 为代码列表。
+""" + TOOL_NAME_HARD_RULE
 
 
 @dataclass
@@ -45,15 +54,35 @@ class OrchStep:
     role: str
     tool: str | None = None
     arguments: dict[str, Any] = field(default_factory=dict)
+    fail_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "id": self.id,
             "title": self.title,
             "role": self.role,
             "tool": self.tool,
             "arguments": self.arguments,
         }
+        if self.fail_reason:
+            d["fail_reason"] = self.fail_reason
+            d["status"] = "failed"
+        return d
+
+
+def _guess_symbols(task: str, *, limit: int = 50) -> list[str]:
+    found = re.findall(r"\b(\d{6})\b", task)
+    out: list[str] = []
+    seen: set[str] = set()
+    for c in found:
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+        if len(out) >= limit:
+            break
+    if out:
+        return out
+    return [_guess_symbol(task)]
 
 
 def _guess_symbol(task: str) -> str:
@@ -115,7 +144,22 @@ def _parse_screen_args(task: str) -> dict[str, Any]:
 
 
 def _default_plan(task: str) -> list[OrchStep]:
-    symbol = _guess_symbol(task)
+    symbols = _guess_symbols(task)
+    symbol = symbols[0]
+    # Multi-symbol compare → batch_query_quote once
+    compare_hints = ("对比", "比较", "并排", "vs", "VS", "相比", "两者", "两只", "多只")
+    if len(symbols) >= 2 and (
+        any(h in task for h in compare_hints) or "分析" in task and len(symbols) >= 2
+    ):
+        return [
+            OrchStep(
+                1,
+                "批量拉取多标的行情",
+                "data_analyst",
+                "batch_query_quote",
+                {"symbols": symbols},
+            ),
+        ]
     # Stock screening / selection by criteria → screen_stocks
     screen_hints = (
         "选股",
@@ -159,6 +203,16 @@ def _default_plan(task: str) -> list[OrchStep]:
     # Quote / price questions → realtime akshare quote
     quote_hints = ("最新价", "行情", "现价", "涨跌", "报价", "股价", "quote", "price")
     if any(h in task for h in quote_hints) or any(h in task.lower() for h in ("quote", "price")):
+        if len(symbols) >= 2:
+            return [
+                OrchStep(
+                    1,
+                    "批量拉取多标的行情",
+                    "data_analyst",
+                    "batch_query_quote",
+                    {"symbols": symbols},
+                ),
+            ]
         return [
             OrchStep(1, "拉取实时行情", "data_analyst", "query_quote", {"symbol": symbol}),
         ]
@@ -210,6 +264,18 @@ def _default_plan(task: str) -> list[OrchStep]:
             OrchStep(4, "舆情摘要", "sentiment_monitor", "probe_echo", {"payload": f"{symbol} sentiment demo"}),
         ]
     # Production path: realtime quote + tech + financials
+    if len(symbols) >= 2:
+        return [
+            OrchStep(
+                1,
+                "批量拉取多标的行情",
+                "data_analyst",
+                "batch_query_quote",
+                {"symbols": symbols},
+            ),
+            OrchStep(2, "MACD 技术指标", "technical_analyst", "calc_macd", {"symbol": symbol}),
+            OrchStep(3, "财务快照", "fundamental_researcher", "query_financials", {"symbol": symbol}),
+        ]
     return [
         OrchStep(1, "拉取实时行情", "data_analyst", "query_quote", {"symbol": symbol}),
         OrchStep(2, "MACD 技术指标", "technical_analyst", "calc_macd", {"symbol": symbol}),
@@ -305,7 +371,7 @@ async def run_orchestrator(
         except Exception:  # noqa: BLE001
             memory_ctx = ""
 
-        # ---- Plan ----
+        # ---- Plan (with catalog + validate + one replan) ----
         yield se.token_event(sid, sm.id, "正在拆解执行计划…\n", phase="plan")
         if abort_event.is_set():
             async for ev in _abort(sid, sm.id):
@@ -315,11 +381,18 @@ async def run_orchestrator(
         plan_user = task
         if memory_ctx:
             plan_user = f"{task}\n\n{memory_ctx}"
+        plan_system = (
+            sm.system_prompt
+            + "\n"
+            + PLAN_JSON_HINT
+            + "\n"
+            + build_planning_tool_catalog()
+        )
 
         try:
             plan_data = await provider.complete_json(
                 [
-                    {"role": "system", "content": sm.system_prompt + "\n" + PLAN_JSON_HINT},
+                    {"role": "system", "content": plan_system},
                     {"role": "user", "content": plan_user},
                 ],
                 temperature=0.0,
@@ -329,10 +402,43 @@ async def run_orchestrator(
         except ModelProviderError:
             steps = _default_plan(task)
 
+        plan_issues = validate_plan_tools(steps)
+        if plan_issues:
+            bad = "、".join(sorted({i.tool for i in plan_issues}))
+            yield se.token_event(
+                sid,
+                sm.id,
+                f"计划含非法工具（{bad}），正在带着合法清单重新规划…\n",
+                phase="plan",
+            )
+            feedback = build_replan_feedback(plan_issues)
+            try:
+                plan_data2 = await provider.complete_json(
+                    [
+                        {"role": "system", "content": plan_system},
+                        {
+                            "role": "user",
+                            "content": f"{plan_user}\n\n{feedback}",
+                        },
+                    ],
+                    temperature=0.0,
+                    max_tokens=2048,
+                )
+                steps = _parse_plan(plan_data2, task)
+            except ModelProviderError:
+                steps = _default_plan(task)
+            # Second pass: still-illegal → mark failed (no silent skip)
+            for iss in validate_plan_tools(steps):
+                for step in steps:
+                    if step.id == iss.step_id and step.tool == iss.tool:
+                        step.fail_reason = iss.message
+                        break
+
         yield se.plan_event(sid, [s.to_dict() for s in steps])
         yield se.role_end(sid, sm.id)
 
         # ---- Experts (serial for ordered streaming; context isolated) ----
+        step_failures: list[str] = []
         for step in steps:
             if abort_event.is_set():
                 async for ev in _abort(sid, step.role):
@@ -343,8 +449,40 @@ async def run_orchestrator(
 
             summary_text = ""
             if step.tool:
-                if step.tool not in role.allowed_tools and role.allowed_tools:
-                    summary_text = f"角色 {role.name} 无权调用工具 {step.tool}，已跳过。"
+                access = classify_tool_access(step.tool, role.id)
+                fail_msg = step.fail_reason or (access.message if access else None)
+
+                if fail_msg:
+                    call_id = f"{role.id}-{step.id}-{uuid4().hex[:8]}"
+                    yield se.tool_call_event(
+                        sid,
+                        role=role.id,
+                        call_id=call_id,
+                        name=step.tool,
+                        arguments=step.arguments,
+                    )
+                    fail_tr = ToolResult(
+                        data={
+                            "error": fail_msg,
+                            "plan_failed": True,
+                            "kind": (access.kind if access else "missing"),
+                        },
+                        summary=fail_msg,
+                        source="alphaflow.plan",
+                    )
+                    tool_results.append(fail_tr)
+                    step_failures.append(f"步骤{step.id}「{step.title}」: {fail_msg}")
+                    yield se.tool_result_event(
+                        sid,
+                        role=role.id,
+                        call_id=call_id,
+                        name=step.tool,
+                        summary=fail_msg,
+                        source="alphaflow.plan",
+                        data_asof=fail_tr.data_asof.isoformat(),
+                        ok=False,
+                    )
+                    summary_text = fail_msg
                 else:
                     call_id = f"{role.id}-{step.id}-{uuid4().hex[:8]}"
                     yield se.tool_call_event(
@@ -356,6 +494,10 @@ async def run_orchestrator(
                     )
                     result = await asyncio.to_thread(run_tool, step.tool, step.arguments)
                     tool_results.append(result)
+                    if not is_successful_tool_result(result):
+                        step_failures.append(
+                            f"步骤{step.id}「{step.title}」: {result.summary}"
+                        )
                     if result.persist:
                         try:
                             from server.knowledge.ingest import ingest_document
@@ -379,6 +521,7 @@ async def run_orchestrator(
                         summary=result.summary,
                         source=result.source,
                         data_asof=result.data_asof.isoformat(),
+                        ok=is_successful_tool_result(result),
                     )
                     summary_text = await _expert_narrate(
                         provider, role, task, step, result, abort_event
@@ -393,6 +536,32 @@ async def run_orchestrator(
                     yield ev
             expert_summaries.append({"role": role.id, "name": role.name, "summary": summary_text})
             yield se.role_end(sid, role.id)
+
+        # ---- Zero-data circuit breaker: no successful tools → abort before draft ----
+        data_steps = [s for s in steps if s.tool]
+        ok_tools = [t for t in tool_results if is_successful_tool_result(t)]
+        if not ok_tools:
+            reasons = step_failures or [
+                f"步骤{s.id}「{s.title}」: {s.fail_reason or '失败或被跳过'}"
+                for s in (data_steps or steps)
+            ]
+            if not reasons:
+                reasons = ["本轮计划未产生任何成功的数据工具调用"]
+            abort_text = (
+                "本轮未能获取任何数据，无法给出研究结论。\n"
+                "各步骤失败原因：\n"
+                + "\n".join(f"- {r}" for r in reasons)
+            )
+            yield se.role_start(sid, sm.id, role_name=sm.name)
+            async for ev in _stream_text(sid, sm.id, abort_text + "\n", phase="answer"):
+                yield ev
+            yield se.role_end(sid, sm.id)
+            yield se.done_event(
+                sid,
+                status="no_data",
+                meta={"step_failures": reasons, "tool_ok_count": 0},
+            )
+            return
 
         # ---- Strategy manager draft ----
         yield se.role_start(sid, sm.id, role_name=sm.name)

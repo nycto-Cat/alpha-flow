@@ -10,7 +10,13 @@ from pydantic import BaseModel, Field
 from server.knowledge.connectors import announcement as ann_conn
 from server.knowledge.connectors import rss as rss_conn
 from server.knowledge.connectors import upload as upload_conn
-from server.knowledge.ingest import ingest_stats, list_knowledge, retry_due_jobs
+from server.knowledge.ingest import (
+    delete_demo_rss_items,
+    get_knowledge_item,
+    ingest_stats,
+    list_knowledge,
+    retry_due_jobs,
+)
 from server.memory import cards, episodic, graph as kg, retriever, working
 
 router = APIRouter(prefix="/api", tags=["memory"])
@@ -125,17 +131,39 @@ async def api_growth() -> dict[str, Any]:
 
 @router.get("/memory/knowledge")
 async def api_knowledge(
-    source_type: str | None = None,
+    source_type: str | None = Query(
+        None,
+        description="rss|announcement|report|session|card|tool；省略=全部",
+    ),
     q: str | None = None,
     limit: int = Query(50, ge=1, le=200),
 ) -> dict[str, Any]:
-    items = await list_knowledge(source_type=source_type, q=q, limit=limit)
-    return {"items": items, "count": len(items)}
+    st = (source_type or "").strip().lower() or None
+    if st in ("all", "*"):
+        st = None
+    items = await list_knowledge(source_type=st, q=q, limit=limit)
+    return {"items": items, "count": len(items), "source_type": st}
 
 
 @router.get("/memory/knowledge/stats")
 async def api_knowledge_stats() -> dict[str, Any]:
     return await ingest_stats()
+
+
+@router.delete("/memory/knowledge/demo")
+async def api_clear_demo_knowledge() -> dict[str, Any]:
+    """Delete all knowledge items with source LIKE 'rss:demo:%' (+ Milvus + Neo4j)."""
+    return await delete_demo_rss_items()
+
+
+@router.get("/memory/knowledge/{item_id}")
+async def api_knowledge_item(item_id: str) -> dict[str, Any]:
+    if item_id in ("stats", "retry", "rss", "announcements", "upload", "demo"):
+        raise HTTPException(404, "not found")
+    item = await get_knowledge_item(item_id)
+    if item is None:
+        raise HTTPException(404, "knowledge item not found")
+    return item
 
 
 @router.post("/memory/knowledge/retry")

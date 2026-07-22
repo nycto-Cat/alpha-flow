@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import ReactECharts from "echarts-for-react";
-import { Badge, Banner, Button, Card, CardHeader } from "../components/ui";
+import { Badge, Banner, Button, Card, CardHeader, Drawer } from "../components/ui";
 import { Table, TBody, TD, TH, THead, TR } from "../components/ui/Table";
 import { useThemeTokens } from "../styles/tokens";
 
@@ -319,18 +319,34 @@ function mergeUnique(a: any[], b: any[]) {
 }
 
 function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
+  type SourceFilter = "" | "rss" | "announcement" | "report" | "session" | "card";
+  const FILTERS: { id: SourceFilter; label: string }[] = [
+    { id: "", label: "全部" },
+    { id: "rss", label: "新闻(rss)" },
+    { id: "announcement", label: "公告" },
+    { id: "report", label: "研报" },
+    { id: "session", label: "会话总结" },
+    { id: "card", label: "分析卡片" },
+  ];
+
   const [stats, setStats] = useState<any>(null);
   const [items, setItems] = useState<any[]>([]);
+  const [filter, setFilter] = useState<SourceFilter>("");
   const [dragOver, setDragOver] = useState(false);
+  const [selected, setSelected] = useState<any | null>(null);
+  const [clearing, setClearing] = useState(false);
 
   const refresh = useCallback(async () => {
+    const qs = new URLSearchParams();
+    qs.set("limit", "80");
+    if (filter) qs.set("source_type", filter);
     const [s, k] = await Promise.all([
       fetch("/api/memory/knowledge/stats").then((r) => r.json()),
-      fetch("/api/memory/knowledge").then((r) => r.json()),
+      fetch(`/api/memory/knowledge?${qs.toString()}`).then((r) => r.json()),
     ]);
     setStats(s);
     setItems(k.items || []);
-  }, []);
+  }, [filter]);
 
   useEffect(() => {
     void refresh().catch((e: Error) => onError(e.message));
@@ -345,9 +361,29 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
     await refresh();
   };
 
+  const clearDemo = async () => {
+    if (!window.confirm("确认清空所有 rss:demo:* 演示知识条目？（含向量与图谱关系）")) return;
+    setClearing(true);
+    try {
+      const res = await fetch("/api/memory/knowledge/demo", { method: "DELETE" });
+      if (!res.ok) throw new Error(await res.text());
+      const data = await res.json();
+      onError(null);
+      window.alert(`已清空演示条目 ${data.deleted ?? 0} 条`);
+      setSelected(null);
+      await refresh();
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  const demoCount = Number(stats?.demo_rss_count ?? stats?.demo_rss?.count ?? 0);
+
   return (
     <div className="space-y-4">
-      <div className="grid gap-3 sm:grid-cols-3">
+      <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-4">
         {(stats?.by_source || []).map((s: any) => (
           <div key={s.source_type} className="rounded-[8px] border border-line bg-panel px-3 py-3">
             <p className="text-[11px] uppercase tracking-wide text-muted">{s.source_type}</p>
@@ -357,6 +393,11 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
             </p>
           </div>
         ))}
+        <div className="rounded-[8px] border border-line bg-panel px-3 py-3">
+          <p className="text-[11px] uppercase tracking-wide text-muted">演示 RSS</p>
+          <p className="mt-1 font-num text-[22px] text-muted">{demoCount}</p>
+          <p className="text-[11px] text-muted">不计入 rss 真实量</p>
+        </div>
         <div className="rounded-[8px] border border-line bg-panel px-3 py-3">
           <p className="text-[11px] uppercase tracking-wide text-muted">失败 / 待重试</p>
           <p className="mt-1 font-num text-[22px] text-up">{stats?.failed_jobs ?? 0}</p>
@@ -394,7 +435,7 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
             }}
           />
         </label>
-        <div className="mt-3 flex justify-center gap-2">
+        <div className="mt-3 flex flex-wrap justify-center gap-2">
           <Button
             variant="secondary"
             size="sm"
@@ -417,13 +458,21 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
               void fetch("/api/memory/knowledge/rss", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ url: "https://example.com/rss", limit: 1 }),
+                body: JSON.stringify({ url: "https://www.cls.cn/node/api/rss", limit: 5 }),
               })
-                .then(() => refresh())
+                .then(async (r) => {
+                  const data = await r.json().catch(() => ({}));
+                  if (!r.ok) throw new Error(JSON.stringify(data));
+                  const failed = (data.items || []).filter((x: any) => x?.ok === false || x?.error);
+                  if (failed.length && !(data.items || []).some((x: any) => x?.id || x?.deduped != null)) {
+                    onError(`RSS 抓取失败：${failed[0]?.error || "unknown"}（演示工具关闭时不写 demo）`);
+                  }
+                  await refresh();
+                })
                 .catch((e: Error) => onError(e.message))
             }
           >
-            演示 RSS 入库
+            抓取 RSS 新闻
           </Button>
           <Button
             variant="secondary"
@@ -436,11 +485,35 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
           >
             重试失败队列
           </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={clearing || demoCount === 0}
+            onClick={() => void clearDemo()}
+          >
+            {clearing ? "清空中…" : `清空演示条目 (${demoCount})`}
+          </Button>
         </div>
       </div>
 
+      <div className="flex flex-wrap gap-1 rounded-[8px] border border-line bg-panel p-1">
+        {FILTERS.map((f) => (
+          <button
+            key={f.id || "all"}
+            type="button"
+            onClick={() => setFilter(f.id)}
+            className={[
+              "rounded-[6px] px-3 py-1.5 text-[12px] transition-colors duration-150",
+              filter === f.id ? "bg-elevated text-accent" : "text-muted hover:text-ink",
+            ].join(" ")}
+          >
+            {f.label}
+          </button>
+        ))}
+      </div>
+
       <Card>
-        <CardHeader title="最近入库" />
+        <CardHeader title="最近入库" subtitle="点击行查看全文与来源链接" />
         <Table>
           <THead>
             <TR>
@@ -452,13 +525,31 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
             </TR>
           </THead>
           <TBody>
+            {items.length === 0 ? (
+              <TR>
+                <TD colSpan={5}>
+                  <p className="py-8 text-center text-[13px] text-muted">暂无条目</p>
+                </TD>
+              </TR>
+            ) : null}
             {items.map((it) => (
-              <TR key={it.id}>
-                <TD>{it.title}</TD>
+              <TR
+                key={it.id}
+                className="cursor-pointer hover:bg-elevated/60"
+                onClick={() => setSelected(it)}
+              >
+                <TD>
+                  <span className="inline-flex flex-wrap items-center gap-1.5">
+                    <span>{it.title}</span>
+                    {it.is_demo ? <Badge tone="muted">演示</Badge> : null}
+                  </span>
+                </TD>
                 <TD>
                   <Badge>{it.source_type}</Badge>
                 </TD>
-                <TD className="max-w-[200px] truncate text-[12px] text-muted">{it.source}</TD>
+                <TD className="max-w-[220px] truncate text-[12px] text-muted" title={it.source}>
+                  {it.source}
+                </TD>
                 <TD mono className="text-[12px]">
                   {String(it.data_asof || "").slice(0, 19)}
                 </TD>
@@ -481,6 +572,75 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
           </ul>
         </Card>
       ) : null}
+
+      <Drawer
+        open={Boolean(selected)}
+        title={selected?.is_demo ? "知识详情（演示）" : "知识详情"}
+        onClose={() => setSelected(null)}
+        width={480}
+      >
+        {selected ? (
+          <div className="space-y-4 text-[13px]">
+            <div>
+              <p className="text-[11px] uppercase tracking-wide text-muted">标题</p>
+              <h3 className="mt-1 text-[16px] font-semibold text-ink">{selected.title}</h3>
+              {selected.is_demo ? (
+                <div className="mt-2">
+                  <Badge tone="muted">演示</Badge>
+                </div>
+              ) : null}
+            </div>
+            <div>
+              <p className="text-[11px] uppercase tracking-wide text-muted">摘要正文</p>
+              <pre className="mt-1 whitespace-pre-wrap rounded-[8px] border border-line bg-elevated p-3 font-sans text-[13px] leading-relaxed text-ink">
+                {selected.body || selected.excerpt || "—"}
+              </pre>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <p className="text-[11px] uppercase tracking-wide text-muted">来源类型</p>
+                <p className="mt-1 text-ink">{selected.source_type}</p>
+              </div>
+              <div>
+                <p className="text-[11px] uppercase tracking-wide text-muted">关联标的</p>
+                <p className="mt-1 font-num text-ink">
+                  {(selected.symbols || []).join(", ") || "—"}
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] uppercase tracking-wide text-muted">data_asof</p>
+                <p className="mt-1 font-num text-ink">{String(selected.data_asof || "—")}</p>
+              </div>
+              <div>
+                <p className="text-[11px] uppercase tracking-wide text-muted">入库时间</p>
+                <p className="mt-1 font-num text-ink">{String(selected.ingested_at || "—")}</p>
+              </div>
+            </div>
+            <div>
+              <p className="text-[11px] uppercase tracking-wide text-muted">source</p>
+              <p className="mt-1 break-all font-num text-[12px] text-muted">{selected.source}</p>
+              {selected.source_url ? (
+                <a
+                  href={selected.source_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="mt-2 inline-flex text-[13px] text-accent hover:underline"
+                >
+                  打开原始链接 ↗
+                </a>
+              ) : (
+                <p className="mt-2 text-[12px] text-muted">无可用原始链接</p>
+              )}
+            </div>
+            <div>
+              <p className="text-[11px] uppercase tracking-wide text-muted">内容 hash</p>
+              <p className="mt-1 break-all font-num text-[11px] text-muted">
+                {selected.content_hash || "—"}
+              </p>
+            </div>
+          </div>
+        ) : null}
+      </Drawer>
     </div>
   );
 }

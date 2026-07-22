@@ -139,10 +139,19 @@ async def job_card_review(job_id: str, **_kw: Any) -> dict[str, Any]:
 
 
 async def job_news_ingest(job_id: str, **_kw: Any) -> dict[str, Any]:
-    rss = await rss_conn.ingest_rss("https://example.invalid/finance.rss", limit=2)
+    rss_err = None
+    try:
+        rss = await rss_conn.ingest_rss("https://example.invalid/finance.rss", limit=2)
+    except Exception as exc:  # noqa: BLE001
+        rss = []
+        rss_err = str(exc)
     anns = await ann_conn.ingest_announcements()
+    ok_rss = sum(1 for r in rss if isinstance(r, dict) and r.get("ok") is not False and not r.get("error"))
+    fail_rss = sum(1 for r in rss if isinstance(r, dict) and (r.get("ok") is False or r.get("error")))
     body = (
-        f"【新闻抓取入库】RSS {len(rss)} 条，公告 {len(anns)} 条已进入自动入库流水线。"
+        f"【新闻抓取入库】RSS 成功 {ok_rss} / 失败 {fail_rss} 条"
+        + (f"（{rss_err}）" if rss_err else "")
+        + f"，公告 {len(anns)} 条已进入自动入库流水线。"
     )
     return await publish_proactive(
         job_id=job_id,

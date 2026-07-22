@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   Badge,
@@ -79,12 +79,21 @@ type SourceCapabilities = {
   banner?: string | null;
 };
 
+/** Exactly one UI phase at a time for the status strip. */
+type LoadPhase = "idle" | "initial" | "refreshing" | "failed";
+
 function fmtNum(v: number | null | undefined, digits = 2): string {
   if (v == null || Number.isNaN(Number(v))) return "—";
   return Number(v).toLocaleString("zh-CN", {
     maximumFractionDigits: digits,
     minimumFractionDigits: digits,
   });
+}
+
+function setsEqual(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const x of a) if (!b.has(x)) return false;
+  return true;
 }
 
 export function StocksPage() {
@@ -111,8 +120,7 @@ export function StocksPage() {
   }>({ snapshot_time: null, source: "" });
   const [asOf, setAsOf] = useState<string>(""); // "" = live
   const [tradeDates, setTradeDates] = useState<{ trade_date: string; count: number }[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
+  const [phase, setPhase] = useState<LoadPhase>("initial");
   const [error, setError] = useState<string | null>(null);
   const [lastRefreshError, setLastRefreshError] = useState<string | null>(null);
   const [showTips, setShowTips] = useState(false);
@@ -121,6 +129,12 @@ export function StocksPage() {
     "帮我找市值100亿以下、今天涨幅大于5%、PE小于30的股票",
   );
   const [batchBusy, setBatchBusy] = useState(false);
+  const [refreshStatus, setRefreshStatus] = useState<string>("idle");
+
+  /** Strip unsupported chips once per capability signature — avoid load↔chip loops. */
+  const strippedCapsKeyRef = useRef<string>("");
+  const pollTimerRef = useRef<number | null>(null);
+  const hasLoadedOnceRef = useRef(false);
 
   const chipFilters = useMemo(() => {
     const f: Record<string, number | string> = {};
@@ -129,6 +143,13 @@ export function StocksPage() {
     }
     return f;
   }, [activeChips]);
+
+  const stopPolling = useCallback(() => {
+    if (pollTimerRef.current != null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
 
   const loadIndustries = useCallback(async () => {
     const qs = asOf ? `?as_of=${encodeURIComponent(asOf)}` : "";
@@ -145,8 +166,36 @@ export function StocksPage() {
     setTradeDates(data.items || []);
   }, []);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const applyUnsupportedChipStrip = useCallback((unsupported: string[]) => {
+    const key = unsupported.slice().sort().join(",");
+    if (!key) {
+      strippedCapsKeyRef.current = "";
+      return;
+    }
+    if (strippedCapsKeyRef.current === key) return;
+    strippedCapsKeyRef.current = key;
+
+    setActiveChips((prev) => {
+      const next = new Set(prev);
+      let changed = false;
+      for (const c of CHIPS) {
+        if (c.needsFields?.some((f) => unsupported.includes(f)) && next.has(c.id)) {
+          next.delete(c.id);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    if (unsupported.includes("industry")) {
+      setIndustry((prev) => (prev ? "" : prev));
+    }
+  }, []);
+
+  const load = useCallback(async (opts?: { quiet?: boolean }) => {
+    const quiet = Boolean(opts?.quiet);
+    if (!quiet && !hasLoadedOnceRef.current) {
+      setPhase("initial");
+    }
     setError(null);
     try {
       const qs = new URLSearchParams();
@@ -176,52 +225,80 @@ export function StocksPage() {
         capabilities: data.capabilities,
       });
       const unsupported: string[] = data.capabilities?.unsupported_fields || [];
-      if (unsupported.length > 0) {
-        setActiveChips((prev) => {
-          const next = new Set(prev);
-          for (const c of CHIPS) {
-            if (c.needsFields?.some((f) => unsupported.includes(f))) next.delete(c.id);
-          }
-          return next;
-        });
-        if (unsupported.includes("industry")) setIndustry("");
-      }
-      setLastRefreshError(
+      applyUnsupportedChipStrip(unsupported);
+
+      const rs = String(data.refresh_status || "idle");
+      setRefreshStatus(rs);
+      const errMsg =
         typeof data.last_refresh_error === "string" && data.last_refresh_error
           ? data.last_refresh_error
-          : null,
-      );
+          : null;
+      setLastRefreshError(errMsg);
+
+      hasLoadedOnceRef.current = true;
+      const empty = !(data.items || []).length && !(data.snapshot_count > 0);
+      if (rs === "refreshing" || rs === "stale_refreshing" || data.refresh_in_progress) {
+        setPhase("refreshing");
+      } else if (empty && errMsg) {
+        setPhase("failed");
+      } else {
+        setPhase("idle");
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setItems([]);
       setLastRefreshError(null);
-    } finally {
-      setLoading(false);
+      setPhase("failed");
     }
-  }, [page, size, sort, order, keyword, industry, chipFilters, asOf]);
+  }, [page, size, sort, order, keyword, industry, chipFilters, asOf, applyUnsupportedChipStrip]);
+
+  const startRefreshPolling = useCallback(() => {
+    stopPolling();
+    setPhase("refreshing");
+    pollTimerRef.current = window.setInterval(() => {
+      void (async () => {
+        try {
+          const res = await fetch("/api/stocks/refresh-status");
+          if (!res.ok) return;
+          const data = await res.json();
+          const st = String(data.status || "idle");
+          setRefreshStatus(st);
+          if (data.last_error) setLastRefreshError(String(data.last_error));
+          if (st === "idle") {
+            stopPolling();
+            await load({ quiet: true });
+            await loadTradeDates();
+          }
+        } catch {
+          /* keep polling */
+        }
+      })();
+    }, 5000);
+  }, [load, loadTradeDates, stopPolling]);
 
   const manualRefresh = useCallback(async () => {
-    setRefreshing(true);
     setShowTips(false);
+    setError(null);
+    setPhase("refreshing");
     try {
       const res = await fetch("/api/stocks/refresh", { method: "POST" });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || data.ok === false) {
+      if (!res.ok && data.ok === false) {
         const reason =
           (typeof data.error === "string" && data.error) ||
           (typeof data.detail === "string" && data.detail) ||
           `HTTP ${res.status}`;
         setLastRefreshError(reason);
-        setError(null);
+        setPhase("failed");
+        return;
       }
-      await load();
-      await loadTradeDates();
+      setRefreshStatus(String(data.status || data.refresh_status || "refreshing"));
+      startRefreshPolling();
     } catch (e) {
       setLastRefreshError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setRefreshing(false);
+      setPhase("failed");
     }
-  }, [load, loadTradeDates]);
+  }, [startRefreshPolling]);
 
   useEffect(() => {
     void loadIndustries();
@@ -234,6 +311,18 @@ export function StocksPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // When list reports background refresh, poll until idle then reload once
+  useEffect(() => {
+    if (phase === "refreshing" && pollTimerRef.current == null && !asOf) {
+      startRefreshPolling();
+    }
+    return () => {
+      /* keep polling across filter changes; cleaned on unmount */
+    };
+  }, [phase, asOf, startRefreshPolling]);
+
+  useEffect(() => () => stopPolling(), [stopPolling]);
 
   const unsupportedFields = useMemo(() => {
     const fromCaps = meta.capabilities?.unsupported_fields;
@@ -260,7 +349,7 @@ export function StocksPage() {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
-      return next;
+      return setsEqual(prev, next) ? prev : next;
     });
   };
 
@@ -378,10 +467,10 @@ export function StocksPage() {
               variant="secondary"
               size="sm"
               onClick={() => void manualRefresh()}
-              disabled={loading || refreshing || !!asOf}
+              disabled={phase === "refreshing" || !!asOf}
               title={asOf ? "历史收盘不可刷新；请切回实时快照" : undefined}
             >
-              {refreshing ? "刷新中…" : loading ? "加载中…" : "手动刷新"}
+              {phase === "refreshing" ? "刷新中…" : "手动刷新"}
             </Button>
           </div>
         </div>
@@ -398,13 +487,17 @@ export function StocksPage() {
           </p>
         ) : null}
 
-        {loading && items.length === 0 && !refreshing ? (
+        {phase === "initial" || phase === "refreshing" ? (
           <p className="rounded-[8px] border border-info/30 bg-info/10 px-3 py-2 text-[13px] text-info">
-            正在加载行情快照（首次可能触发全市场刷新）…
+            {phase === "initial" && items.length > 0
+              ? "正在加载行情快照…"
+              : `正在刷新行情快照（可能需要30秒）${
+                  refreshStatus === "stale_refreshing" ? " — 先展示现有数据，后台更新中" : ""
+                }…`}
           </p>
         ) : null}
 
-        {error || (items.length === 0 && lastRefreshError && !loading && !refreshing) ? (
+        {phase === "failed" ? (
           <Banner
             tone="up"
             action={
@@ -412,10 +505,10 @@ export function StocksPage() {
                 <Button
                   size="sm"
                   variant="secondary"
-                  disabled={refreshing || loading}
+                  disabled={phase === "refreshing"}
                   onClick={() => void manualRefresh()}
                 >
-                  {refreshing ? "刷新中…" : "手动刷新"}
+                  手动刷新
                 </Button>
                 <Link
                   to="/logs?file=scheduler.log"
@@ -457,15 +550,9 @@ export function StocksPage() {
           </Banner>
         ) : null}
 
-        {!loading && !refreshing && items.length === 0 && !error && !lastRefreshError ? (
+        {phase === "idle" && items.length === 0 && !error && !lastRefreshError ? (
           <p className="rounded-[8px] border border-line bg-panel py-12 text-center text-[13px] text-muted">
             无匹配结果。放宽筛选条件，或等待快照首次入库。
-          </p>
-        ) : null}
-
-        {refreshing ? (
-          <p className="rounded-[8px] border border-info/30 bg-info/10 px-3 py-2 text-[13px] text-info">
-            正在强制刷新全市场快照，完成后将自动重载列表…
           </p>
         ) : null}
 

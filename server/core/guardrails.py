@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from server.config import Settings, get_settings
 from server.core.model_provider import ModelProvider, ModelProviderError
+from server.core.plan_validate import is_successful_tool_result
 from server.core.tools import ToolResult
 
 logger = logging.getLogger("alphaflow.risk.gate")
@@ -282,6 +283,36 @@ def check_freshness(
     return issues
 
 
+ANALYSIS_HINTS = [
+    "分析",
+    "结论",
+    "研判",
+    "基本面",
+    "技术面",
+    "汇总",
+    "研究",
+    "看法",
+    "观点",
+]
+
+
+def check_zero_tool_evidence(text: str, tool_results: list[ToolResult]) -> list[GateIssue]:
+    """Evidence chain #0: analysis-like conclusions with zero successful tool calls → VETO."""
+    looks_like_analysis = any(h in (text or "") for h in (SELECTION_HINTS + STRATEGY_HINTS + ANALYSIS_HINTS))
+    if not looks_like_analysis:
+        return []
+    ok_n = sum(1 for tr in tool_results if is_successful_tool_result(tr))
+    if ok_n > 0:
+        return []
+    return [
+        GateIssue(
+            code="evidence_chain_zero",
+            message="分析类结论但本轮工具调用数=0（证据链第0条），禁止无数据汇总",
+            severity="veto",
+        )
+    ]
+
+
 def check_evidence_chain(
     text: str,
     *,
@@ -408,6 +439,7 @@ async def run_risk_gate(
     # "强制附警示或打回". For M3 we attach warn and let officer decide; if only freshness
     # warns, still pass code gate but annotate.
     issues.extend(fresh)
+    issues.extend(check_zero_tool_evidence(text, tool_results))
     issues.extend(check_evidence_chain(text, evidence_card_ids=evidence_card_ids, backtest_id=backtest_id))
     issues.extend(check_factor_citation(text, factor_evaluation_ids=factor_evaluation_ids))
     wording_issues, sanitized = check_banned_phrases(text)

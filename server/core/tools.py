@@ -193,12 +193,16 @@ _CORE_SCHEMAS: list[dict[str, Any]] = []
 
 def register_core_market_tools() -> None:
     """Register always-on market tools (lazy import avoids circular deps)."""
+    from server.market.batch_quote import BATCH_QUERY_QUOTE_SCHEMA, batch_query_quote
     from server.market.screen_tool import SCREEN_STOCKS_SCHEMA, screen_stocks
 
     _CORE_HANDLERS["screen_stocks"] = screen_stocks
+    _CORE_HANDLERS["batch_query_quote"] = batch_query_quote
     names = {(s.get("function") or {}).get("name") for s in _CORE_SCHEMAS}
     if "screen_stocks" not in names:
         _CORE_SCHEMAS.append(SCREEN_STOCKS_SCHEMA)
+    if "batch_query_quote" not in names:
+        _CORE_SCHEMAS.append(BATCH_QUERY_QUOTE_SCHEMA)
 
 
 # Mutable registries — sync_demo_tools() applies ALPHAFLOW_DEMO_TOOLS
