@@ -44,34 +44,54 @@ type Chip = {
 const CHIPS: Chip[] = [
   { id: "up5", label: "涨幅>5%", apply: { change_pct_min: 5 } },
   { id: "down5", label: "跌幅>5%", apply: { change_pct_max: -5 } },
-  { id: "turn10", label: "换手>10%", apply: { turnover_rate_min: 10 }, needsFields: ["turnover_rate"] },
-  { id: "cap100", label: "市值<100亿", apply: { market_cap_max: 100 }, needsFields: ["total_market_cap"] },
-  { id: "cap500", label: "市值<500亿", apply: { market_cap_max: 500 }, needsFields: ["total_market_cap"] },
-  { id: "pe30", label: "PE<30", apply: { pe_max: 30 }, needsFields: ["pe"] },
+  { id: "turn10", label: "换手率>10%", apply: { turnover_rate_min: 10 }, needsFields: ["turnover_rate"] },
+  { id: "cap100", label: "总市值<100亿", apply: { market_cap_max: 100 }, needsFields: ["total_market_cap"] },
+  { id: "cap500", label: "总市值<500亿", apply: { market_cap_max: 500 }, needsFields: ["total_market_cap"] },
+  { id: "pe30", label: "市盈率(PE)<30", apply: { pe_max: 30 }, needsFields: ["pe"] },
 ];
 
 const COLS: {
   key: string;
   label: string;
+  hint?: string;
   numeric?: boolean;
   limitedField?: string;
 }[] = [
-  { key: "symbol", label: "代码" },
-  { key: "name", label: "名称" },
-  { key: "latest", label: "最新价", numeric: true },
-  { key: "change_pct", label: "涨跌幅", numeric: true },
-  { key: "volume", label: "成交量", numeric: true },
-  { key: "turnover", label: "成交额", numeric: true },
-  { key: "turnover_rate", label: "换手率", numeric: true, limitedField: "turnover_rate" },
-  { key: "pe", label: "PE", numeric: true, limitedField: "pe" },
-  { key: "pb", label: "PB", numeric: true, limitedField: "pb" },
+  { key: "symbol", label: "代码", hint: "证券代码" },
+  { key: "name", label: "名称", hint: "证券简称" },
+  { key: "latest", label: "最新价", hint: "最近成交价（元）", numeric: true },
+  { key: "change_pct", label: "涨跌幅", hint: "相对昨收的涨跌百分比", numeric: true },
+  { key: "volume", label: "成交量", hint: "成交股数", numeric: true },
+  { key: "turnover", label: "成交额", hint: "成交金额（元）", numeric: true },
+  {
+    key: "turnover_rate",
+    label: "换手率",
+    hint: "换手率：当日成交量 ÷ 流通股本，反映交易活跃度",
+    numeric: true,
+    limitedField: "turnover_rate",
+  },
+  {
+    key: "pe",
+    label: "市盈率(PE)",
+    hint: "市盈率 PE（动态）：最新价 ÷ 每股收益(TTM)，衡量估值高低",
+    numeric: true,
+    limitedField: "pe",
+  },
+  {
+    key: "pb",
+    label: "市净率(PB)",
+    hint: "市净率 PB：最新价 ÷ 每股净资产，衡量相对账面价值的溢价",
+    numeric: true,
+    limitedField: "pb",
+  },
   {
     key: "total_market_cap_yi",
     label: "总市值(亿)",
+    hint: "总市值：最新价 × 总股本（亿元）",
     numeric: true,
     limitedField: "total_market_cap",
   },
-  { key: "industry", label: "行业", limitedField: "industry" },
+  { key: "industry", label: "行业", hint: "所属行业分类", limitedField: "industry" },
 ];
 
 type SourceCapabilities = {
@@ -130,7 +150,7 @@ export function StocksPage() {
   const [showTips, setShowTips] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [agentPrompt, setAgentPrompt] = useState(
-    "帮我找市值100亿以下、今天涨幅大于5%、PE小于30的股票",
+    "帮我找市值100亿以下、今天涨幅大于5%、市盈率(PE)小于30的股票",
   );
   const [batchBusy, setBatchBusy] = useState(false);
   const [refreshStatus, setRefreshStatus] = useState<string>("idle");
@@ -209,6 +229,7 @@ export function StocksPage() {
       qs.set("size", String(size));
       qs.set("sort", sort);
       qs.set("order", order);
+      if (quiet) qs.set("skip_refresh", "1");
       if (keyword.trim()) qs.set("keyword", keyword.trim());
       if (industry) qs.set("industry", industry);
       if (asOf) qs.set("as_of", asOf);
@@ -241,14 +262,20 @@ export function StocksPage() {
           : null;
       setLastRefreshError(errMsg);
 
+      const hasItems = Boolean((data.items || []).length || data.snapshot_count > 0);
       hasLoadedOnceRef.current = true;
-      const empty = !(data.items || []).length && !(data.snapshot_count > 0);
-      if (rs === "refreshing" || rs === "stale_refreshing" || data.refresh_in_progress) {
+      const empty = !hasItems;
+      const hardRefreshing =
+        rs === "refreshing" || (Boolean(data.refresh_in_progress) && rs !== "stale_refreshing");
+      const softRefreshing = rs === "stale_refreshing" && hasItems;
+      if (hardRefreshing && !quiet) {
         setPhase("refreshing");
       } else if (empty && errMsg) {
         setPhase("failed");
       } else {
+        // Keep idle when we already have rows and only a soft background refresh
         setPhase("idle");
+        if (softRefreshing) setRefreshStatus("stale_refreshing");
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -336,7 +363,18 @@ export function StocksPage() {
       src.includes("spot_tx") ||
       src.includes("tencent") ||
       src.includes("sina");
-    return Boolean(limitedSrc && !asOf && items.some((r) => r.pb == null));
+    // Poll while key fields still missing on the visible page
+    return Boolean(
+      limitedSrc &&
+        !asOf &&
+        items.some(
+          (r) =>
+            r.pb == null ||
+            r.pe == null ||
+            r.turnover_rate == null ||
+            r.total_market_cap_yi == null,
+        ),
+    );
   }, [meta.source, asOf, items]);
 
   // Quietly reload while TX/Sina PB enrichment fills visible rows
@@ -388,8 +426,8 @@ export function StocksPage() {
     meta.capabilities?.banner ||
     (sourceLimited
       ? meta.source?.includes("spot_tx") || meta.source?.includes("tencent")
-        ? "当前来源为腾讯，PB/行业数据为补充计算/映射，东财恢复后为官方口径"
-        : `当前来源为${meta.capabilities?.source_label || "新浪"}，该源不提供换手率/PE/PB/市值/行业数据；恢复东财连接后自动补全`
+        ? "当前来源为腾讯，市净率(PB)/行业为补充计算或映射，东财恢复后为官方口径"
+        : `当前来源为${meta.capabilities?.source_label || "新浪"}，该源不提供换手率/市盈率(PE)/市净率(PB)/市值/行业；恢复东财后自动补全`
       : null);
 
   const toggleChip = (id: string) => {
@@ -542,9 +580,15 @@ export function StocksPage() {
           <p className="rounded-[8px] border border-info/30 bg-info/10 px-3 py-2 text-[13px] text-info">
             {phase === "initial" && items.length > 0
               ? "正在加载行情快照…"
-              : `正在刷新行情快照（可能需要30秒）${
+              : `正在刷新行情快照（可能需要1–2分钟）${
                   refreshStatus === "stale_refreshing" ? " — 先展示现有数据，后台更新中" : ""
                 }…`}
+          </p>
+        ) : null}
+
+        {phase === "idle" && refreshStatus === "stale_refreshing" && !asOf ? (
+          <p className="rounded-[8px] border border-line bg-elevated px-3 py-1.5 text-[12px] text-muted">
+            后台正在更新快照，当前仍展示已有数据…
           </p>
         ) : null}
 
@@ -707,7 +751,11 @@ export function StocksPage() {
                         c.numeric ? "cursor-pointer text-right" : "cursor-pointer",
                         limited ? "text-muted/55" : "",
                       ].join(" ")}
-                      title={limited ? "当前数据源不提供该字段" : undefined}
+                      title={
+                        limited
+                          ? `${c.hint || c.label}（当前数据源暂不提供，后台补全中）`
+                          : c.hint || c.label
+                      }
                       onClick={() => toggleSort(c.key)}
                     >
                       {limited ? `${c.label}¹` : c.label}
@@ -754,27 +802,26 @@ export function StocksPage() {
                     <TD className="text-right font-num">{fmtNum(row.volume, 0)}</TD>
                     <TD className="text-right font-num">{fmtNum(row.turnover, 0)}</TD>
                     <TD
-                      className="text-right font-num text-muted/50"
+                      className="text-right font-num"
                       title={
-                        unsupportedFields.has("turnover_rate")
-                          ? "当前数据源不提供换手率"
-                          : undefined
+                        unsupportedFields.has("turnover_rate") && row.turnover_rate == null
+                          ? "换手率：当日成交量÷流通股本；当前源暂无，补全中"
+                          : "换手率：当日成交量 ÷ 流通股本"
                       }
                     >
-                      {unsupportedFields.has("turnover_rate")
+                      {row.turnover_rate == null
                         ? "—"
-                        : row.turnover_rate == null
-                          ? "—"
-                          : `${fmtNum(row.turnover_rate)}%`}
+                        : `${fmtNum(row.turnover_rate)}%`}
                     </TD>
                     <TD
-                      className={[
-                        "text-right font-num",
-                        unsupportedFields.has("pe") ? "text-muted/50" : "",
-                      ].join(" ")}
-                      title={unsupportedFields.has("pe") ? "当前数据源不提供 PE" : undefined}
+                      className="text-right font-num"
+                      title={
+                        unsupportedFields.has("pe") && row.pe == null
+                          ? "市盈率(PE)：最新价÷每股收益(TTM)；当前源暂无，补全中"
+                          : "市盈率(PE)：最新价 ÷ 每股收益(TTM)"
+                      }
                     >
-                      {unsupportedFields.has("pe") ? "—" : fmtNum(row.pe)}
+                      {fmtNum(row.pe)}
                     </TD>
                     <TD
                       className={[
@@ -783,10 +830,10 @@ export function StocksPage() {
                       ].join(" ")}
                       title={
                         row.pb_note === "computed" || row.pb_label === "PB(computed)"
-                          ? "PB(computed)：最新价÷每股净资产"
+                          ? "市净率(PB·计算)：最新价 ÷ 每股净资产"
                           : unsupportedFields.has("pb") && row.pb == null
-                            ? "当前数据源不提供 PB，补充计算中"
-                            : undefined
+                            ? "市净率(PB)：最新价÷每股净资产；补充计算中"
+                            : "市净率(PB)：最新价 ÷ 每股净资产"
                       }
                     >
                       {row.pb != null ? (
@@ -803,19 +850,15 @@ export function StocksPage() {
                       )}
                     </TD>
                     <TD
-                      className={[
-                        "text-right font-num",
-                        unsupportedFields.has("total_market_cap") ? "text-muted/50" : "",
-                      ].join(" ")}
+                      className="text-right font-num"
                       title={
-                        unsupportedFields.has("total_market_cap")
-                          ? "当前数据源不提供市值"
-                          : undefined
+                        unsupportedFields.has("total_market_cap") &&
+                        row.total_market_cap_yi == null
+                          ? "总市值：最新价×总股本；当前源暂无，补全中"
+                          : "总市值：最新价 × 总股本（亿元）"
                       }
                     >
-                      {unsupportedFields.has("total_market_cap")
-                        ? "—"
-                        : fmtNum(row.total_market_cap_yi)}
+                      {fmtNum(row.total_market_cap_yi)}
                     </TD>
                     <TD
                       className={
@@ -825,10 +868,10 @@ export function StocksPage() {
                       }
                       title={
                         row.industry_note === "mapped"
-                          ? "行业为映射补充（非东财官方口径）"
+                          ? "行业：非东财官方口径的映射补充"
                           : unsupportedFields.has("industry") && !row.industry
-                            ? "当前数据源不提供行业"
-                            : undefined
+                            ? "所属行业；当前源暂无"
+                            : "所属行业分类"
                       }
                     >
                       {row.industry
@@ -906,7 +949,7 @@ export function StocksPage() {
               type="button"
               className="block text-left text-accent hover:underline"
               onClick={() =>
-                setAgentPrompt("筛选换手率大于10%、量比大于2、PE小于40的放量上涨票")
+                setAgentPrompt("筛选换手率大于10%、量比大于2、市盈率(PE)小于40的放量上涨票")
               }
             >
               放量换手+低估值

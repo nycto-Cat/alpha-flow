@@ -33,6 +33,10 @@ async def api_list_stocks(
     page: int = Query(1, ge=1),
     size: int = Query(100, ge=1, le=500),
     as_of: str | None = Query(None, description="YYYY-MM-DD for stock_daily EOD; omit for live snapshot"),
+    skip_refresh: bool = Query(
+        False,
+        description="Skip ensure_fresh kick (quiet UI polls / enrichment reload)",
+    ),
 ) -> dict[str, Any]:
     return await snap.list_stocks(
         keyword=keyword,
@@ -54,6 +58,7 @@ async def api_list_stocks(
         page=page,
         size=size,
         as_of=as_of,
+        skip_refresh=skip_refresh,
     )
 
 

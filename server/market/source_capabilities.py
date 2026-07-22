@@ -26,9 +26,9 @@ TX_BASE_UNSUPPORTED: tuple[str, ...] = (
 
 LIMITED_FIELD_LABELS: dict[str, str] = {
     "turnover_rate": "换手率",
-    "pe": "PE",
-    "pb": "PB",
-    "total_market_cap": "市值",
+    "pe": "市盈率(PE)",
+    "pb": "市净率(PB)",
+    "total_market_cap": "总市值",
     "industry": "行业",
 }
 
@@ -96,40 +96,54 @@ def capabilities_for(
     *,
     pb_coverage: float | None = None,
     industry_coverage: float | None = None,
+    pe_coverage: float | None = None,
+    turnover_coverage: float | None = None,
+    mcap_coverage: float | None = None,
 ) -> dict[str, Any]:
     """
     Dynamic capabilities by source.
-    ``pb_coverage`` / ``industry_coverage`` in [0,1] — when >= 0.3, field is considered enriched.
+    Coverage floats in [0,1] — when >= 0.3, field is considered enriched / available.
     """
     kind = classify_source(source)
     unsupported: list[str] = []
     field_notes: dict[str, str] = {}
+    cov_ok = 0.3
+
+    def _lift(field: str, cov: float | None, note: str) -> None:
+        nonlocal unsupported
+        if cov is not None and cov >= cov_ok and field in unsupported:
+            unsupported = [f for f in unsupported if f != field]
+            field_notes[field] = note
 
     if kind == "sina":
         unsupported = list(SINA_UNSUPPORTED)
+        _lift("pb", pb_coverage, "computed")
+        _lift("pe", pe_coverage, "enriched")
+        _lift("turnover_rate", turnover_coverage, "tx_enrich")
+        _lift("total_market_cap", mcap_coverage, "tx_enrich")
+        _lift("industry", industry_coverage, "mapped")
     elif kind == "tx":
         unsupported = list(TX_BASE_UNSUPPORTED)
-        if pb_coverage is not None and pb_coverage >= 0.3:
-            unsupported = [f for f in unsupported if f != "pb"]
-            field_notes["pb"] = "computed"
-        if industry_coverage is not None and industry_coverage >= 0.3:
-            unsupported = [f for f in unsupported if f != "industry"]
-            field_notes["industry"] = "mapped"
+        _lift("pb", pb_coverage, "computed")
+        _lift("industry", industry_coverage, "mapped")
     # em / demo / unknown → no unsupported
 
     labels = [LIMITED_FIELD_LABELS[f] for f in unsupported if f in LIMITED_FIELD_LABELS]
     banner = None
     if kind == "tx":
         banner = (
-            "当前来源为腾讯，PB/行业数据为补充计算/映射，东财恢复后为官方口径"
+            "当前来源为腾讯，市净率(PB)/行业为补充计算或映射，东财恢复后为官方口径"
             if ("pb" in unsupported or "industry" in unsupported or field_notes)
-            else "当前来源为腾讯（PB/行业已补充），东财恢复后为官方口径"
+            else "当前来源为腾讯（市净率(PB)/行业已补充），东财恢复后为官方口径"
         )
-    elif kind == "sina" and labels:
-        banner = (
-            f"当前来源为新浪，该源不提供{'/'.join(labels)}数据；"
-            "恢复东财连接后自动补全"
-        )
+    elif kind == "sina":
+        if unsupported:
+            banner = (
+                f"当前来源为新浪，缺失{'/'.join(labels)}正通过腾讯报价与财务接口后台补全；"
+                "东财恢复后为官方口径"
+            )
+        else:
+            banner = "当前来源为新浪（字段已补充），东财恢复后为官方口径"
 
     return {
         "source": source or "",
@@ -141,6 +155,9 @@ def capabilities_for(
         "banner": banner,
         "pb_coverage": pb_coverage,
         "industry_coverage": industry_coverage,
+        "pe_coverage": pe_coverage,
+        "turnover_coverage": turnover_coverage,
+        "mcap_coverage": mcap_coverage,
     }
 
 

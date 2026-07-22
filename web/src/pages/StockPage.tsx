@@ -614,15 +614,15 @@ export function StockPage() {
               <div className="grid grid-cols-2 gap-3 px-4 py-3 sm:grid-cols-3 lg:grid-cols-6">
                 {(
                   [
-                    ["PE", fin.pe],
-                    ["PB", fin.pb],
-                    ["ROE%", fin.roe],
-                    ["营收同比%", fin.revenue_yoy],
-                    ["净利同比%", fin.net_profit_yoy],
-                    ["报告期", fin.report_date],
-                  ] as [string, unknown][]
-                ).map(([label, val]) => (
-                  <div key={label}>
+                    ["市盈率(PE)", fin.pe, "最新价 ÷ 每股收益(TTM)"],
+                    ["市净率(PB)", fin.pb, "最新价 ÷ 每股净资产"],
+                    ["净资产收益率(ROE)%", fin.roe, "净利润 ÷ 净资产"],
+                    ["营收同比%", fin.revenue_yoy, "营业收入同比增长率"],
+                    ["净利同比%", fin.net_profit_yoy, "归母净利润同比增长率"],
+                    ["报告期", fin.report_date, "最近财报报告期"],
+                  ] as [string, unknown, string][]
+                ).map(([label, val, hint]) => (
+                  <div key={label} title={hint}>
                     <p className="text-[11px] text-muted">{label}</p>
                     <Prov
                       source={ov?.financials?.source}

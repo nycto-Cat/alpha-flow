@@ -119,7 +119,7 @@ def _fetch_board_rows() -> tuple[list[dict[str, Any]], datetime]:
         _now,
         spot_board_source,
     )
-    from server.market.industry_map import apply_industry_map, remember_industries
+    from server.market.industry_map import remember_industries
     from server.market.source_capabilities import classify_source
     from server.market.snapshot_enrich import clear_computed_pb
     from server.market.spot_tencent import remember_universe_codes
@@ -173,16 +173,77 @@ def _fetch_board_rows() -> tuple[list[dict[str, Any]], datetime]:
     if kind == "em":
         remember_industries(rows, persist=True)
         clear_computed_pb()
-    elif kind in {"tx", "sina"}:
-        from server.market.industry_map import load_industry_map, try_fetch_sina_industry_map
+    # EM spot now includes 所属行业; TX/Sina (and any EM gaps) fill from cached map
+    missing_ind = sum(1 for r in rows if not (r.get("industry") or "").strip())
+    if missing_ind:
+        from server.market.industry_map import ensure_industry_map, apply_industry_map
 
-        if not load_industry_map():
-            try_fetch_sina_industry_map()
+        ensure_industry_map()
         filled = apply_industry_map(rows)
         if filled:
-            logger.info("industry map filled %d rows for source=%s", filled, board_source)
+            logger.info(
+                "industry map filled %d/%d rows for source=%s",
+                filled,
+                missing_ind,
+                board_source,
+            )
+            if kind == "em":
+                remember_industries(rows, persist=True)
 
     return rows, asof
+
+
+async def backfill_snapshot_industries(*, force_map: bool = False) -> dict[str, Any]:
+    """Fill empty industry on existing stock_snapshots from EM f100 map (no full refresh)."""
+    import asyncio
+
+    from sqlalchemy import update
+
+    from server.market.industry_map import ensure_industry_map
+    from server.storage.models import StockSnapshot
+
+    m = await asyncio.to_thread(ensure_industry_map, force=force_map)
+    if not m:
+        return {"ok": False, "updated": 0, "error": "industry map empty"}
+
+    factory = get_session_factory()
+    updated = 0
+    async with factory() as db:
+        for code, ind in m.items():
+            if not code or not ind:
+                continue
+            res = await db.execute(
+                update(StockSnapshot)
+                .where(
+                    StockSnapshot.symbol == code,
+                    (StockSnapshot.industry == "") | (StockSnapshot.industry.is_(None)),
+                )
+                .values(industry=ind)
+            )
+            updated += int(res.rowcount or 0)
+        await db.commit()
+    logger.info("backfill snapshot industries updated=%d map_size=%d", updated, len(m))
+    return {"ok": True, "updated": updated, "map_size": len(m)}
+
+
+_industry_backfill_task: Any = None
+
+
+def kick_industry_backfill(*, force_map: bool = False) -> dict[str, Any]:
+    """Background fill of empty industry fields (deduped)."""
+    import asyncio
+
+    global _industry_backfill_task
+    task_running = _industry_backfill_task is not None and not _industry_backfill_task.done()
+    if task_running:
+        return {"ok": True, "started": False, "in_progress": True}
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return {"ok": False, "started": False, "error": "no running event loop"}
+
+    _industry_backfill_task = loop.create_task(backfill_snapshot_industries(force_map=force_map))
+    return {"ok": True, "started": True, "in_progress": True}
 
 
 def _sched_event(level: str, msg: str, *args: Any) -> None:
@@ -450,11 +511,14 @@ async def get_snapshot_meta() -> dict[str, Any]:
     session_active = is_cn_a_session()
     fo = spot_failover_status()
     src = source or SOURCE
-    pb_cov = ind_cov = None
+    pb_cov = ind_cov = pe_cov = turn_cov = mcap_cov = None
     if classify_source(src) in {"tx", "sina"}:
         cov = await coverage_stats()
         pb_cov = cov.get("pb")
         ind_cov = cov.get("industry")
+        pe_cov = cov.get("pe")
+        turn_cov = cov.get("turnover_rate")
+        mcap_cov = cov.get("total_market_cap")
     return {
         "count": int(count or 0),
         "snapshot_time": ts.isoformat() if ts else None,
@@ -463,7 +527,12 @@ async def get_snapshot_meta() -> dict[str, Any]:
         "data_label": "交易时段实时" if session_active else "最近收盘数据",
         "failover": fo,
         "capabilities": capabilities_for(
-            src, pb_coverage=pb_cov, industry_coverage=ind_cov
+            src,
+            pb_coverage=pb_cov,
+            industry_coverage=ind_cov,
+            pe_coverage=pe_cov,
+            turnover_coverage=turn_cov,
+            mcap_coverage=mcap_cov,
         ),
     }
 
@@ -513,7 +582,7 @@ async def ensure_fresh(*, max_age_s: float = SNAPSHOT_TTL_S) -> dict[str, Any]:
     meta = await get_snapshot_meta()
     count = int(meta.get("count") or 0)
 
-    if _refresh_in_progress:
+    if is_refresh_in_progress():
         status = "refreshing" if count == 0 else "stale_refreshing"
         return {
             "ok": True,
@@ -524,10 +593,11 @@ async def ensure_fresh(*, max_age_s: float = SNAPSHOT_TTL_S) -> dict[str, Any]:
 
     if count == 0:
         kicked = kick_refresh_background(force=True)
+        busy = bool(kicked.get("in_progress") or kicked.get("started"))
         return {
             "ok": True,
-            "in_progress": True,
-            "refresh_status": "refreshing",
+            "in_progress": busy,
+            "refresh_status": "refreshing" if busy else "idle",
             "started": kicked.get("started"),
             **meta,
         }
@@ -547,6 +617,17 @@ async def ensure_fresh(*, max_age_s: float = SNAPSHOT_TTL_S) -> dict[str, Any]:
             age = None
     if age is None or age > max_age_s:
         kicked = kick_refresh_background(force=False)
+        # Critical: TTL skip / no loop must report idle — otherwise UI flips forever
+        if kicked.get("skipped") == "ttl" or (
+            not kicked.get("started") and not kicked.get("in_progress")
+        ):
+            return {
+                "ok": True,
+                "skipped": kicked.get("skipped") or "not_started",
+                "in_progress": False,
+                "refresh_status": "idle",
+                **meta,
+            }
         return {
             "ok": True,
             "in_progress": True,
@@ -587,6 +668,7 @@ async def list_stocks(
     page: int = 1,
     size: int = 100,
     as_of: str | date | None = None,
+    skip_refresh: bool = False,
 ) -> dict[str, Any]:
     td = _parse_as_of(as_of)
     if td is not None:
@@ -612,7 +694,11 @@ async def list_stocks(
             size=size,
         )
 
-    refresh_info = await ensure_fresh()
+    refresh_info = (
+        {"refresh_status": "idle", "in_progress": False}
+        if skip_refresh
+        else await ensure_fresh()
+    )
     meta_early = await get_snapshot_meta()
     refresh_status = str(
         (refresh_info or {}).get("refresh_status")
@@ -692,26 +778,30 @@ async def list_stocks(
     from server.market.source_capabilities import classify_source, is_limited_source
     from server.market.snapshot_enrich import (
         annotate_items,
-        kick_pb_enrich,
+        kick_limited_source_enrich,
         watchlist_symbols,
     )
 
     src = str(meta.get("source") or "")
+    # EM spot historically lacked 所属行业 — backfill empty cells without full refresh
+    empty_ind = sum(1 for it in items if not (it.get("industry") or "").strip())
+    if empty_ind >= max(3, len(items) // 2):
+        kick_industry_backfill()
+
     if is_limited_source(src):
         page_syms = [str(it.get("symbol") or "") for it in items]
-        # Kick async PB for visible page + watchlist (non-blocking)
+        # Kick async enrich: TX fields (Sina) + PB/PE from financials
         async def _kick() -> None:
             wl = await watchlist_symbols()
-            kick_pb_enrich(page_syms + wl)
+            kick_limited_source_enrich(page_syms + wl, source=src)
 
         try:
             import asyncio
 
             asyncio.get_running_loop().create_task(_kick())
         except RuntimeError:
-            kick_pb_enrich(page_syms)
+            kick_limited_source_enrich(page_syms, source=src)
         items = annotate_items(items)
-        # Industry mapped rows: annotate note when source is tx/sina and industry present
         if classify_source(src) in {"tx", "sina"}:
             for it in items:
                 if it.get("industry"):

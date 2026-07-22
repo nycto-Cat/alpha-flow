@@ -43,8 +43,8 @@ SOURCE_SPOT_SINA = "akshare.spot_sina"
 _SPOT_SOURCE: str = SOURCE_SPOT_EM
 _SPOT_FAILOVER_KEY = "spot_board"
 
-_PRIMARY_TIMEOUT_S = 15.0
-_TX_TIMEOUT_S = 45.0
+_PRIMARY_TIMEOUT_S = 90.0  # full EM board often 50–70s on this host
+_TX_TIMEOUT_S = 90.0
 _BACKUP_TIMEOUT_S = 60.0
 _PRIMARY_FAIL_THRESHOLD = 3
 _PRIMARY_COOLDOWN_S = 30 * 60
@@ -352,11 +352,92 @@ def _normalize_sina_spot(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _fetch_spot_em() -> pd.DataFrame:
-    """Primary: akshare Eastmoney full A board."""
-    import akshare as ak
+    """Primary: Eastmoney full A board, including 所属行业 (clist f100).
 
-    df = ak.stock_zh_a_spot_em()
-    if df is None or getattr(df, "empty", True):
+    Mirrors ``ak.stock_zh_a_spot_em`` but requests ``f100`` so行情中心 can show industry.
+    """
+    import pandas as pd
+    from akshare.utils.func import fetch_paginated_data
+
+    url = "https://82.push2.eastmoney.com/api/qt/clist/get"
+    params = {
+        "pn": "1",
+        "pz": "100",
+        "po": "1",
+        "np": "1",
+        "ut": "bd1d9ddb04089700cf9c27f6f7426281",
+        "fltt": "2",
+        "invt": "2",
+        "fid": "f12",
+        "fs": "m:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23,m:0 t:81 s:2048",
+        "fields": "f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f12,f13,f14,f15,f16,f17,f18,"
+        "f20,f21,f23,f24,f25,f22,f11,f62,f128,f136,f115,f152,f100",
+    }
+    raw = fetch_paginated_data(url, params)
+    rename = {
+        "f12": "代码",
+        "f14": "名称",
+        "f2": "最新价",
+        "f3": "涨跌幅",
+        "f4": "涨跌额",
+        "f5": "成交量",
+        "f6": "成交额",
+        "f7": "振幅",
+        "f15": "最高",
+        "f16": "最低",
+        "f17": "今开",
+        "f18": "昨收",
+        "f10": "量比",
+        "f8": "换手率",
+        "f9": "市盈率-动态",
+        "f23": "市净率",
+        "f20": "总市值",
+        "f21": "流通市值",
+        "f22": "涨速",
+        "f11": "5分钟涨跌",
+        "f24": "60日涨跌幅",
+        "f25": "年初至今涨跌幅",
+        "f100": "所属行业",
+    }
+    df = raw.rename(columns=rename)
+    keep = [
+        "代码",
+        "名称",
+        "最新价",
+        "涨跌幅",
+        "涨跌额",
+        "成交量",
+        "成交额",
+        "振幅",
+        "最高",
+        "最低",
+        "今开",
+        "昨收",
+        "量比",
+        "换手率",
+        "市盈率-动态",
+        "市净率",
+        "总市值",
+        "流通市值",
+        "涨速",
+        "5分钟涨跌",
+        "60日涨跌幅",
+        "年初至今涨跌幅",
+        "所属行业",
+    ]
+    missing = [c for c in keep if c not in df.columns]
+    if missing:
+        raise RuntimeError(f"EM spot missing columns: {missing}")
+    df = df[keep].copy()
+    df.insert(0, "序号", range(1, len(df) + 1))
+    for col in keep:
+        if col in ("代码", "名称", "所属行业"):
+            continue
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df["所属行业"] = (
+        df["所属行业"].astype(str).str.strip().replace({"nan": "", "None": "", "-": ""})
+    )
+    if df.empty:
         raise RuntimeError("empty board from stock_zh_a_spot_em")
     return df
 

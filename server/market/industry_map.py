@@ -1,10 +1,11 @@
-"""Industry map for non-EM snapshot sources (TX / Sina)."""
+"""Industry map for snapshot sources (EM / TX / Sina)."""
 
 from __future__ import annotations
 
 import json
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,8 @@ logger = logging.getLogger(__name__)
 
 _MAP: dict[str, str] = {}
 _MAP_PATH = Path(__file__).resolve().parents[2] / "data" / "industry_map.json"
+_MAP_FETCHED_MONO = 0.0
+_MAP_TTL_S = 24 * 3600.0
 
 
 def _norm_code(code: str) -> str:
@@ -33,11 +36,15 @@ def remember_industries(rows: list[dict[str, Any]] | None = None, *, persist: bo
                 _MAP[code] = ind[:64]
                 changed = True
     if persist and changed:
-        try:
-            _MAP_PATH.parent.mkdir(parents=True, exist_ok=True)
-            _MAP_PATH.write_text(json.dumps(_MAP, ensure_ascii=False), encoding="utf-8")
-        except Exception as exc:  # noqa: BLE001
-            logger.info("persist industry map failed: %s", exc)
+        _persist_map()
+
+
+def _persist_map() -> None:
+    try:
+        _MAP_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _MAP_PATH.write_text(json.dumps(_MAP, ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        logger.info("persist industry map failed: %s", exc)
 
 
 def load_industry_map() -> dict[str, str]:
@@ -69,8 +76,7 @@ def apply_industry_map(df_rows: list[dict[str, Any]]) -> int:
         if ind:
             if "所属行业" in r or "代码" in r:
                 r["所属行业"] = ind
-            else:
-                r["industry"] = ind
+            r["industry"] = ind
             n += 1
     return n
 
@@ -96,40 +102,70 @@ async def hydrate_industry_map_from_db() -> int:
     return len(payload)
 
 
-def try_fetch_sina_industry_map() -> int:
-    """Best-effort: build map from sina industry boards (non-EM)."""
+def try_fetch_em_industry_map() -> int:
+    """Build symbol→行业 from Eastmoney clist field f100 (所属行业)."""
+    global _MAP, _MAP_FETCHED_MONO
     try:
-        import akshare as ak
+        from akshare.utils.func import fetch_paginated_data
 
-        # stock_sector_detail / industry — prefer ths abstract name list if available
-        df = None
-        for fn_name in ("stock_board_industry_name_ths", "stock_industry_clf_hist_sina"):
-            fn = getattr(ak, fn_name, None)
-            if fn is None:
-                continue
-            try:
-                df = fn()
-                if df is not None and not getattr(df, "empty", True):
-                    break
-            except Exception:  # noqa: BLE001
-                continue
+        url = "https://82.push2.eastmoney.com/api/qt/clist/get"
+        params = {
+            "pn": "1",
+            "pz": "100",
+            "po": "1",
+            "np": "1",
+            "ut": "bd1d9ddb04089700cf9c27f6f7426281",
+            "fltt": "2",
+            "invt": "2",
+            "fid": "f12",
+            "fs": "m:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23,m:0 t:81 s:2048",
+            "fields": "f12,f14,f100",
+        }
+        df = fetch_paginated_data(url, params)
         if df is None or getattr(df, "empty", True):
             return 0
-        # Heuristic columns
-        code_col = next((c for c in df.columns if "代码" in str(c) or str(c).lower() == "code"), None)
-        ind_col = next(
-            (c for c in df.columns if "行业" in str(c) or "板块" in str(c) or "name" in str(c).lower()),
-            None,
-        )
-        if not code_col or not ind_col:
+        if "f12" not in df.columns or "f100" not in df.columns:
+            logger.info("em industry map unexpected columns: %s", list(df.columns))
             return 0
-        rows = [
-            {"symbol": str(r[code_col]), "industry": str(r[ind_col])}
-            for _, r in df.iterrows()
-        ]
+        rows: list[dict[str, Any]] = []
+        for _, r in df.iterrows():
+            code = _norm_code(str(r.get("f12") or ""))
+            ind = str(r.get("f100") or "").strip()
+            if code and ind and ind not in ("nan", "None", "-", ""):
+                rows.append({"symbol": code, "industry": ind[:64]})
         before = len(_MAP)
         remember_industries(rows, persist=True)
-        return max(0, len(_MAP) - before)
+        _MAP_FETCHED_MONO = time.monotonic()
+        logger.info(
+            "em industry map refreshed size=%d rows=%d prev=%d",
+            len(_MAP),
+            len(rows),
+            before,
+        )
+        return len(rows)
     except Exception as exc:  # noqa: BLE001
-        logger.info("sina industry map soft-fail: %s", exc)
+        logger.info("em industry map soft-fail: %s", exc)
         return 0
+
+
+def try_fetch_sina_industry_map() -> int:
+    """Deprecated fallback — prefer try_fetch_em_industry_map."""
+    return try_fetch_em_industry_map()
+
+
+def ensure_industry_map(*, force: bool = False, max_age_s: float = _MAP_TTL_S) -> dict[str, str]:
+    """Ensure in-memory map is populated (disk cache or EM f100 fetch)."""
+    global _MAP_FETCHED_MONO
+    m = load_industry_map()
+    if m and not force:
+        if _MAP_PATH.exists():
+            try:
+                age = time.time() - _MAP_PATH.stat().st_mtime
+                if age <= max_age_s:
+                    return m
+            except OSError:
+                return m
+        else:
+            return m
+    try_fetch_em_industry_map()
+    return load_industry_map()
