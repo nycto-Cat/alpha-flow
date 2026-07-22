@@ -96,6 +96,7 @@ async def ensure_builtins(settings: Settings | None = None) -> None:
     factory = get_session_factory()
     async with factory() as db:
         for spec in BUILTIN_SPECS:
+            push_mode = str(spec.get("push_mode") or "job_session")
             row = await db.get(ScheduledJob, spec["id"])
             if row is None:
                 db.add(
@@ -108,16 +109,20 @@ async def ensure_builtins(settings: Settings | None = None) -> None:
                         handler=spec["handler"],
                         enabled=True,
                         builtin=True,
+                        push_mode=push_mode,
                         meta={},
                     )
                 )
             else:
-                # keep user enabled flag; refresh cron/name from spec if builtin
+                # keep user enabled + push_mode; refresh cron/name from spec if builtin
                 row.name = spec["name"]
                 row.cron = spec["cron"]
                 row.handler = spec["handler"]
                 row.role_id = spec["role_id"]
                 row.builtin = True
+                # Only fill push_mode if missing/empty (do not clobber user edits)
+                if not getattr(row, "push_mode", None):
+                    row.push_mode = push_mode
         await db.commit()
 
 
@@ -218,6 +223,7 @@ async def list_jobs() -> list[dict[str, Any]]:
                 "handler": r.handler,
                 "enabled": r.enabled,
                 "builtin": r.builtin,
+                "push_mode": getattr(r, "push_mode", None) or "job_session",
                 "last_status": r.last_status,
                 "last_run_at": r.last_run_at.isoformat() if r.last_run_at else None,
                 "last_error": r.last_error,
@@ -237,9 +243,13 @@ async def create_job(
     enabled: bool = True,
     job_id: str | None = None,
     handler: str = "custom",
+    push_mode: str = "job_session",
 ) -> dict[str, Any]:
+    from server.scheduler.publish import normalize_push_mode
+
     settings = get_settings()
     parse_cron(cron, settings.timezone)  # validate
+    mode = normalize_push_mode(push_mode)
     jid = job_id or f"custom_{uuid4().hex[:12]}"
     factory = get_session_factory()
     async with factory() as db:
@@ -253,6 +263,7 @@ async def create_job(
                 handler=handler,
                 enabled=enabled,
                 builtin=False,
+                push_mode=mode,
             )
         )
         await db.commit()
@@ -260,6 +271,43 @@ async def create_job(
         await reconcile_jobs(settings)
     items = await list_jobs()
     return next(i for i in items if i["id"] == jid)
+
+
+async def update_job(
+    job_id: str,
+    *,
+    name: str | None = None,
+    cron: str | None = None,
+    role_id: str | None = None,
+    prompt: str | None = None,
+    push_mode: str | None = None,
+    enabled: bool | None = None,
+) -> dict[str, Any] | None:
+    from server.scheduler.publish import normalize_push_mode
+
+    settings = get_settings()
+    factory = get_session_factory()
+    async with factory() as db:
+        row = await db.get(ScheduledJob, job_id)
+        if row is None:
+            return None
+        if name is not None:
+            row.name = name.strip() or row.name
+        if cron is not None:
+            parse_cron(cron, settings.timezone)
+            row.cron = cron
+        if role_id is not None:
+            row.role_id = role_id
+        if prompt is not None:
+            row.prompt = prompt
+        if push_mode is not None:
+            row.push_mode = normalize_push_mode(push_mode)
+        if enabled is not None:
+            row.enabled = enabled
+        await db.commit()
+    await reconcile_jobs(settings)
+    items = await list_jobs()
+    return next((i for i in items if i["id"] == job_id), None)
 
 
 async def set_enabled(job_id: str, enabled: bool) -> dict[str, Any] | None:

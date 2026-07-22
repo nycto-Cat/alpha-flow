@@ -30,11 +30,20 @@ def _heuristic_title(message: str) -> str:
     return text if len(text) <= 36 else text[:36] + "…"
 
 
-async def ensure_session(session_id: str, *, title: str | None = None) -> ChatSession:
+async def ensure_session(
+    session_id: str,
+    *,
+    title: str | None = None,
+    refresh_title: bool = False,
+) -> ChatSession:
     factory = get_session_factory()
     async with factory() as db:
         row = await db.get(ChatSession, session_id)
         if row is not None:
+            if refresh_title and title and row.title != title:
+                row.title = title
+                await db.commit()
+                await db.refresh(row)
             return row
         row = ChatSession(
             id=session_id,

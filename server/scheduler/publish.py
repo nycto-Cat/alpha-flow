@@ -1,10 +1,10 @@
-"""Job output → risk gate → session + proactive message + WS push."""
+"""Job output → risk gate → session (by push_mode) + proactive message + WS push."""
 
 from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from server.core.guardrails import GateResult, check_banned_phrases, check_evidence_chain, check_numbers
@@ -17,6 +17,22 @@ from server.storage.db import get_session_factory
 from server.storage.models import JobRunLog, ProactiveMessage, ScheduledJob
 
 logger = logging.getLogger("alphaflow.scheduler")
+
+PushMode = Literal["new_session", "job_session", "timeline_only"]
+VALID_PUSH_MODES = frozenset({"new_session", "job_session", "timeline_only"})
+
+
+def normalize_push_mode(raw: str | None, *, default: str = "job_session") -> PushMode:
+    mode = (raw or default).strip().lower()
+    if mode not in VALID_PUSH_MODES:
+        return "job_session"  # type: ignore[return-value]
+    return mode  # type: ignore[return-value]
+
+
+def job_session_id(job_id: str) -> str:
+    """Stable session id for job_session push mode (fits String(64))."""
+    sid = f"job-{job_id}"
+    return sid[:64]
 
 
 def gate_job_output(
@@ -69,6 +85,16 @@ async def append_run_log(
         await db.commit()
 
 
+async def _load_job_push_context(job_id: str) -> tuple[PushMode, str]:
+    """Return (push_mode, session_title) for a job."""
+    factory = get_session_factory()
+    async with factory() as db:
+        job = await db.get(ScheduledJob, job_id)
+        if job is None:
+            return "job_session", "定时任务"
+        return normalize_push_mode(getattr(job, "push_mode", None)), (job.name or "定时任务")[:80]
+
+
 async def publish_proactive(
     *,
     job_id: str,
@@ -77,9 +103,15 @@ async def publish_proactive(
     role_id: str = "strategy_manager",
     tool_results: list[ToolResult] | None = None,
     evidence_card_ids: list[str] | None = None,
-    create_session: bool = True,
+    push_mode: str | None = None,
+    create_session: bool | None = None,
 ) -> dict[str, Any]:
-    """Risk-gate then create session + proactive_messages + WS broadcast."""
+    """Risk-gate then route by push_mode:
+
+    - new_session: create a fresh chat session each push
+    - job_session: idempotent ensure_session(job-{job_id}), append messages
+    - timeline_only: ProactiveMessage only (no chat session)
+    """
     gate = gate_job_output(
         body,
         tool_results=tool_results,
@@ -92,7 +124,6 @@ async def publish_proactive(
             message=gate.reason,
             detail={"title": title},
         )
-        # Persist blocked record for audit (not shown as unread push)
         factory = get_session_factory()
         mid = uuid4().hex
         async with factory() as db:
@@ -125,17 +156,30 @@ async def publish_proactive(
         return {"ok": False, "blocked": True, "reason": gate.reason, "message_id": mid}
 
     text = gate.sanitized_text or body
-    session_id = None
-    if create_session:
+    job_mode, job_title = await _load_job_push_context(job_id)
+    mode = normalize_push_mode(push_mode) if push_mode else job_mode
+    # Legacy override: create_session=False → timeline_only
+    if create_session is False:
+        mode = "timeline_only"
+    elif create_session is True and push_mode is None:
+        # Explicit True without push_mode keeps resolved job mode (do not force new_session)
+        pass
+
+    session_id: str | None = None
+    if mode == "new_session":
         session_id = new_session_id()
-        await ensure_session(session_id, title=title[:80])
-        await add_message(
-            session_id,
-            role="assistant",
-            content=text,
-            agent_role=role_id,
-        )
+        await ensure_session(session_id, title=(title or job_title)[:80])
+        await add_message(session_id, role="assistant", content=text, agent_role=role_id)
         await update_summary(session_id, text[:240])
+    elif mode == "job_session":
+        session_id = job_session_id(job_id)
+        # Idempotent: first call creates with job name; later calls reuse
+        await ensure_session(session_id, title=job_title, refresh_title=True)
+        await add_message(session_id, role="assistant", content=text, agent_role=role_id)
+        await update_summary(session_id, text[:240])
+    else:
+        # timeline_only — no chat session
+        session_id = None
 
     mid = uuid4().hex
     now = datetime.now(timezone.utc)
@@ -166,10 +210,22 @@ async def publish_proactive(
             "body": text,
             "role_id": role_id,
             "read": False,
+            "push_mode": mode,
             "created_at": now.isoformat(),
         },
     }
     await notifier.broadcast(event)
     mark_notifier_activity()
-    await append_run_log(job_id, status="pushed", message=title, detail={"message_id": mid})
-    return {"ok": True, "blocked": False, "message_id": mid, "session_id": session_id}
+    await append_run_log(
+        job_id,
+        status="pushed",
+        message=title,
+        detail={"message_id": mid, "session_id": session_id, "push_mode": mode},
+    )
+    return {
+        "ok": True,
+        "blocked": False,
+        "message_id": mid,
+        "session_id": session_id,
+        "push_mode": mode,
+    }

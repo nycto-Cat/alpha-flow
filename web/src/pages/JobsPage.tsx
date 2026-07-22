@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import { Badge, Banner, Button, Drawer } from "../components/ui";
 import { Table, TBody, TD, TH, THead, TR } from "../components/ui/Table";
 
+type PushMode = "new_session" | "job_session" | "timeline_only";
+
 type JobItem = {
   id: string;
   name: string;
@@ -10,6 +12,7 @@ type JobItem = {
   prompt: string;
   enabled: boolean;
   builtin: boolean;
+  push_mode: PushMode;
   last_status: string | null;
   last_run_at: string | null;
   next_run_at: string | null;
@@ -24,18 +27,54 @@ const CRON_PRESETS = [
   { label: "每日 18:00", value: "0 18 * * *" },
 ];
 
+const PUSH_MODE_OPTIONS: { value: PushMode; label: string; hint: string }[] = [
+  {
+    value: "job_session",
+    label: "专属会话追加（推荐高频）",
+    hint: "同一任务固定一个会话，推送消息追加进去，避免刷爆会话列表",
+  },
+  {
+    value: "new_session",
+    label: "每次新建会话",
+    hint: "每次推送新建独立会话——适合开盘前简报、收盘复盘等低频高价值任务",
+  },
+  {
+    value: "timeline_only",
+    label: "仅时间线通知",
+    hint: "只发 ProactiveMessage，不建聊天会话——适合新鲜度巡检、新闻抓取等状态类任务",
+  },
+];
+
+const PUSH_BADGE: Record<PushMode, string> = {
+  job_session: "专属会话",
+  new_session: "新建会话",
+  timeline_only: "仅时间线",
+};
+
+type FormState = {
+  name: string;
+  cron: string;
+  role_id: string;
+  prompt: string;
+  push_mode: PushMode;
+};
+
+const emptyForm = (): FormState => ({
+  name: "",
+  cron: "*/1 * * * *",
+  role_id: "strategy_manager",
+  prompt: "每分钟测试推送：研究辅助心跳。",
+  push_mode: "job_session",
+});
+
 export function JobsPage() {
   const [items, setItems] = useState<JobItem[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [logs, setLogs] = useState<any[]>([]);
   const [logJob, setLogJob] = useState<string | null>(null);
   const [drawer, setDrawer] = useState(false);
-  const [form, setForm] = useState({
-    name: "",
-    cron: "*/1 * * * *",
-    role_id: "strategy_manager",
-    prompt: "每分钟测试推送：研究辅助心跳。",
-  });
+  const [editing, setEditing] = useState<JobItem | null>(null);
+  const [form, setForm] = useState<FormState>(emptyForm);
 
   const load = useCallback(async () => {
     const res = await fetch("/api/jobs");
@@ -71,16 +110,52 @@ export function JobsPage() {
     setLogs((await res.json()).items || []);
   };
 
-  const create = async () => {
-    const res = await fetch("/api/jobs", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(form),
+  const openCreate = () => {
+    setEditing(null);
+    setForm(emptyForm());
+    setDrawer(true);
+  };
+
+  const openEdit = (job: JobItem) => {
+    setEditing(job);
+    setForm({
+      name: job.name,
+      cron: job.cron,
+      role_id: job.role_id,
+      prompt: job.prompt,
+      push_mode: job.push_mode || "job_session",
     });
-    if (!res.ok) throw new Error(await res.text());
+    setDrawer(true);
+  };
+
+  const save = async () => {
+    if (editing) {
+      const res = await fetch(`/api/jobs/${editing.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: editing.builtin ? undefined : form.name,
+          cron: editing.builtin ? undefined : form.cron,
+          role_id: editing.builtin ? undefined : form.role_id,
+          prompt: editing.builtin ? undefined : form.prompt,
+          push_mode: form.push_mode,
+        }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+    } else {
+      const res = await fetch("/api/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(form),
+      });
+      if (!res.ok) throw new Error(await res.text());
+    }
     setDrawer(false);
+    setEditing(null);
     await load();
   };
+
+  const pushHint = PUSH_MODE_OPTIONS.find((o) => o.value === form.push_mode)?.hint;
 
   return (
     <div className="mx-auto max-w-6xl space-y-4">
@@ -88,10 +163,10 @@ export function JobsPage() {
         <div>
           <h1 className="text-page font-semibold text-ink">任务</h1>
           <p className="mt-1 text-[13px] text-muted">
-            APScheduler + PostgreSQL jobstore；产出经风控门禁后主动推送。
+            APScheduler + PostgreSQL jobstore；产出经风控门禁后按推送方式路由。
           </p>
         </div>
-        <Button onClick={() => setDrawer(true)}>新建任务</Button>
+        <Button onClick={openCreate}>新建任务</Button>
       </div>
 
       {error ? (
@@ -106,6 +181,7 @@ export function JobsPage() {
             <TR>
               <TH>任务</TH>
               <TH>Cron</TH>
+              <TH>推送</TH>
               <TH>下次执行</TH>
               <TH>上次状态</TH>
               <TH>启用</TH>
@@ -124,6 +200,9 @@ export function JobsPage() {
                 </TD>
                 <TD mono className="text-[12px]">
                   {j.cron}
+                </TD>
+                <TD>
+                  <Badge tone="muted">{PUSH_BADGE[j.push_mode] || j.push_mode}</Badge>
                 </TD>
                 <TD className="text-[12px] text-muted">
                   {j.next_run_at ? String(j.next_run_at).slice(0, 19) : "—"}
@@ -164,6 +243,9 @@ export function JobsPage() {
                     >
                       立即执行
                     </Button>
+                    <Button size="sm" variant="ghost" onClick={() => openEdit(j)}>
+                      编辑
+                    </Button>
                     <Button
                       size="sm"
                       variant="ghost"
@@ -179,41 +261,53 @@ export function JobsPage() {
         </Table>
       </div>
 
-      <Drawer open={drawer} onClose={() => setDrawer(false)} title="新建任务">
+      <Drawer
+        open={drawer}
+        onClose={() => {
+          setDrawer(false);
+          setEditing(null);
+        }}
+        title={editing ? `编辑任务 · ${editing.name}` : "新建任务"}
+      >
         <div className="space-y-3 p-1">
           <label className="block text-[12px] text-muted">
             名称
             <input
-              className="mt-1 w-full rounded-[6px] border border-line bg-base px-2 py-1.5 text-ink"
+              className="mt-1 w-full rounded-[6px] border border-line bg-base px-2 py-1.5 text-ink disabled:opacity-60"
               value={form.name}
+              disabled={!!editing?.builtin}
               onChange={(e) => setForm({ ...form, name: e.target.value })}
             />
           </label>
           <label className="block text-[12px] text-muted">
             Cron 表达式
             <input
-              className="mt-1 w-full rounded-[6px] border border-line bg-base px-2 py-1.5 font-mono text-ink"
+              className="mt-1 w-full rounded-[6px] border border-line bg-base px-2 py-1.5 font-mono text-ink disabled:opacity-60"
               value={form.cron}
+              disabled={!!editing?.builtin}
               onChange={(e) => setForm({ ...form, cron: e.target.value })}
             />
           </label>
-          <div className="flex flex-wrap gap-1">
-            {CRON_PRESETS.map((p) => (
-              <button
-                key={p.value}
-                type="button"
-                className="rounded-[4px] border border-line px-2 py-0.5 text-[11px] text-muted hover:text-ink"
-                onClick={() => setForm({ ...form, cron: p.value })}
-              >
-                {p.label}
-              </button>
-            ))}
-          </div>
+          {!editing?.builtin ? (
+            <div className="flex flex-wrap gap-1">
+              {CRON_PRESETS.map((p) => (
+                <button
+                  key={p.value}
+                  type="button"
+                  className="rounded-[4px] border border-line px-2 py-0.5 text-[11px] text-muted hover:text-ink"
+                  onClick={() => setForm({ ...form, cron: p.value })}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          ) : null}
           <label className="block text-[12px] text-muted">
             绑定角色
             <select
-              className="mt-1 w-full rounded-[6px] border border-line bg-base px-2 py-1.5 text-ink"
+              className="mt-1 w-full rounded-[6px] border border-line bg-base px-2 py-1.5 text-ink disabled:opacity-60"
               value={form.role_id}
+              disabled={!!editing?.builtin}
               onChange={(e) => setForm({ ...form, role_id: e.target.value })}
             >
               {[
@@ -230,18 +324,36 @@ export function JobsPage() {
             </select>
           </label>
           <label className="block text-[12px] text-muted">
+            推送方式
+            <select
+              className="mt-1 w-full rounded-[6px] border border-line bg-base px-2 py-1.5 text-ink"
+              value={form.push_mode}
+              onChange={(e) =>
+                setForm({ ...form, push_mode: e.target.value as PushMode })
+              }
+            >
+              {PUSH_MODE_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          {pushHint ? <p className="text-[11px] leading-relaxed text-muted">{pushHint}</p> : null}
+          <label className="block text-[12px] text-muted">
             提示词
             <textarea
-              className="mt-1 min-h-[100px] w-full rounded-[6px] border border-line bg-base px-2 py-1.5 text-ink"
+              className="mt-1 min-h-[100px] w-full rounded-[6px] border border-line bg-base px-2 py-1.5 text-ink disabled:opacity-60"
               value={form.prompt}
+              disabled={!!editing?.builtin}
               onChange={(e) => setForm({ ...form, prompt: e.target.value })}
             />
           </label>
           <Button
-            onClick={() => void create().catch((e: Error) => setError(e.message))}
+            onClick={() => void save().catch((e: Error) => setError(e.message))}
             disabled={!form.name.trim()}
           >
-            创建并调度
+            {editing ? "保存" : "创建并调度"}
           </Button>
         </div>
       </Drawer>

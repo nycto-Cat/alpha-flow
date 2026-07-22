@@ -25,10 +25,20 @@ class JobCreateBody(BaseModel):
     role_id: str = "strategy_manager"
     prompt: str = ""
     enabled: bool = True
+    push_mode: str = "job_session"
 
 
 class JobEnableBody(BaseModel):
     enabled: bool
+
+
+class JobUpdateBody(BaseModel):
+    name: str | None = None
+    cron: str | None = None
+    role_id: str | None = None
+    prompt: str | None = None
+    push_mode: str | None = None
+    enabled: bool | None = None
 
 
 @router.get("/api/jobs")
@@ -53,9 +63,29 @@ async def api_create_job(body: JobCreateBody) -> dict[str, Any]:
             role_id=body.role_id,
             prompt=body.prompt,
             enabled=body.enabled,
+            push_mode=body.push_mode,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    return item
+
+
+@router.patch("/api/jobs/{job_id}")
+async def api_update_job(job_id: str, body: JobUpdateBody) -> dict[str, Any]:
+    try:
+        item = await sched_mgr.update_job(
+            job_id,
+            name=body.name,
+            cron=body.cron,
+            role_id=body.role_id,
+            prompt=body.prompt,
+            push_mode=body.push_mode,
+            enabled=body.enabled,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if item is None:
+        raise HTTPException(404, "job not found")
     return item
 
 

@@ -229,6 +229,7 @@ class ScheduledJob(Base):
     handler: Mapped[str] = mapped_column(String(128), nullable=False, default="custom")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     builtin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    push_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="job_session")
     last_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -349,6 +349,7 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "strategy_manager",
         "handler": "premarket_brief",
         "prompt": "汇总隔夜要闻与自选股异动",
+        "push_mode": "new_session",
     },
     {
         "id": "builtin_close_review",
@@ -357,6 +358,7 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "strategy_manager",
         "handler": "close_review",
         "prompt": "对自选股逐一复盘并生成卡片",
+        "push_mode": "new_session",
     },
     {
         "id": "builtin_intraday_alert",
@@ -365,6 +367,7 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "sentiment_monitor",
         "handler": "intraday_alert",
         "prompt": "交易时段异动告警",
+        "push_mode": "job_session",
     },
     {
         "id": "builtin_card_review",
@@ -373,6 +376,7 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "risk_officer",
         "handler": "card_review",
         "prompt": "到期卡片回检更新命中率",
+        "push_mode": "job_session",
     },
     {
         "id": "builtin_news_ingest",
@@ -381,6 +385,7 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "data_analyst",
         "handler": "news_ingest",
         "prompt": "RSS/公告自动入库",
+        "push_mode": "timeline_only",
     },
     {
         "id": "builtin_freshness_scan",
@@ -389,6 +394,7 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "data_analyst",
         "handler": "freshness_scan",
         "prompt": "更新各数据源新鲜度状态",
+        "push_mode": "timeline_only",
     },
     {
         "id": "builtin_factor_eval",
@@ -397,6 +403,7 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "quant_researcher",
         "handler": "factor_eval",
         "prompt": "重算 IC/ICIR/分层（经 qlib_bridge 数据集）",
+        "push_mode": "job_session",
     },
     {
         "id": "builtin_qlib_data_update",
@@ -405,6 +412,7 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "quant_researcher",
         "handler": "qlib_data_update",
         "prompt": "研究数据集日终增量更新（非实时行情）",
+        "push_mode": "timeline_only",
     },
     {
         "id": "builtin_macro_ingest",
@@ -413,6 +421,7 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "data_analyst",
         "handler": "macro_ingest",
         "prompt": "抓取中国宏观指标并自动入库",
+        "push_mode": "timeline_only",
     },
     {
         "id": "builtin_weekly_evolution",
@@ -421,5 +430,6 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "strategy_manager",
         "handler": "weekly_evolution",
         "prompt": "汇总角色命中率生成进化报告",
+        "push_mode": "new_session",
     },
 ]
