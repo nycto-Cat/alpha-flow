@@ -190,6 +190,17 @@ _DEMO_SCHEMAS: list[dict[str, Any]] = [
 
 _CORE_SCHEMAS: list[dict[str, Any]] = []
 
+
+def register_core_market_tools() -> None:
+    """Register always-on market tools (lazy import avoids circular deps)."""
+    from server.market.screen_tool import SCREEN_STOCKS_SCHEMA, screen_stocks
+
+    _CORE_HANDLERS["screen_stocks"] = screen_stocks
+    names = {(s.get("function") or {}).get("name") for s in _CORE_SCHEMAS}
+    if "screen_stocks" not in names:
+        _CORE_SCHEMAS.append(SCREEN_STOCKS_SCHEMA)
+
+
 # Mutable registries — sync_demo_tools() applies ALPHAFLOW_DEMO_TOOLS
 TOOL_HANDLERS: dict[str, ToolHandler] = dict(_CORE_HANDLERS)
 OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = list(_CORE_SCHEMAS)
@@ -210,6 +221,11 @@ def sync_demo_tools() -> bool:
     Returns whether demo tools are enabled after sync.
     Plugin handlers/schemas always win on same tool names.
     """
+    try:
+        register_core_market_tools()
+    except Exception:  # noqa: BLE001
+        pass
+
     enabled = demo_tools_enabled()
 
     builtin_handler_ids = {id(h) for h in _DEMO_HANDLERS.values()} | {

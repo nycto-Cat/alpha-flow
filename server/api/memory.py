@@ -48,9 +48,27 @@ async def api_working() -> dict[str, Any]:
     return await working.snapshot()
 
 
+class WatchlistBatchBody(BaseModel):
+    symbols: list[str] = Field(default_factory=list, min_length=1)
+
+
 @router.post("/memory/watchlist")
 async def api_watchlist_upsert(body: WatchlistBody) -> dict[str, Any]:
     return await working.upsert_watchlist(body.symbol, name=body.name, notes=body.notes)
+
+
+@router.post("/memory/watchlist/batch")
+async def api_watchlist_batch(body: WatchlistBatchBody) -> dict[str, Any]:
+    added = 0
+    items = []
+    for raw in body.symbols[:200]:
+        sym = str(raw or "").strip()
+        if not sym:
+            continue
+        row = await working.upsert_watchlist(sym)
+        items.append(row)
+        added += 1
+    return {"ok": True, "added": added, "items": items}
 
 
 @router.delete("/memory/watchlist/{symbol}")

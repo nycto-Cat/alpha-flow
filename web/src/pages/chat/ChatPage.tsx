@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { useSessionChat } from "../../hooks/useSessionChat";
 import { EvidenceCaseDrawer, MessagePane, TracePane } from "./MessagePane";
 import { SessionList } from "./SessionList";
@@ -8,6 +9,8 @@ export function ChatPage() {
   const [traceOpen, setTraceOpen] = useState(true);
   const [evidenceCaseId, setEvidenceCaseId] = useState<string | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [params, setParams] = useSearchParams();
+  const prefired = useRef(false);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -15,6 +18,19 @@ export function ChatPage() {
     }, 250);
     return () => window.clearTimeout(t);
   }, [chat.query]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Prefill from /chat?q=... (行情中心 Agent 选股 / 行点击)
+  useEffect(() => {
+    const q = params.get("q") || params.get("message");
+    if (!q || prefired.current || chat.streaming) return;
+    if (!chat.connected) return;
+    prefired.current = true;
+    void (async () => {
+      await chat.newChat();
+      await chat.sendChat(q);
+      setParams({}, { replace: true });
+    })();
+  }, [params, chat.connected, chat.streaming]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div className="flex h-full min-h-0">

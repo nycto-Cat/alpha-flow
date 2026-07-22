@@ -287,6 +287,31 @@ class DataSourceStatus(Base):
     )
 
 
+class StockSnapshot(Base):
+    """Full A-share board snapshot (ak.stock_zh_a_spot_em)."""
+
+    __tablename__ = "stock_snapshots"
+
+    symbol: Mapped[str] = mapped_column(String(16), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    latest: Mapped[float | None] = mapped_column(Float, nullable=True)
+    change_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    volume: Mapped[float | None] = mapped_column(Float, nullable=True)
+    turnover: Mapped[float | None] = mapped_column(Float, nullable=True)
+    turnover_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    volume_ratio: Mapped[float | None] = mapped_column(Float, nullable=True)
+    pe: Mapped[float | None] = mapped_column(Float, nullable=True)
+    pb: Mapped[float | None] = mapped_column(Float, nullable=True)
+    total_market_cap: Mapped[float | None] = mapped_column(Float, nullable=True)
+    circ_market_cap: Mapped[float | None] = mapped_column(Float, nullable=True)
+    industry: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    snapshot_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    source: Mapped[str] = mapped_column(String(128), nullable=False, default="akshare.spot_em")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
 class SelectionCase(Base):
     __tablename__ = "selection_cases"
 
@@ -418,4 +443,5 @@ Index("ix_job_run_logs_created_at", JobRunLog.created_at.desc())
 Index("ix_selection_cases_created_at", SelectionCase.created_at.desc())
 Index("ix_factor_evaluations_created_at", FactorEvaluation.created_at.desc())
 Index("ix_backtests_created_at", Backtest.created_at.desc())
+Index("ix_stock_snapshots_snapshot_time", StockSnapshot.snapshot_time.desc())
 

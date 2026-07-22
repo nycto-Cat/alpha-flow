@@ -15,6 +15,7 @@ from server.api.memory import router as memory_router
 from server.api.jobs import router as jobs_router
 from server.api.plugins import router as plugins_router
 from server.api.research import router as research_router
+from server.api.stocks import router as stocks_router
 from server.config import ConfigError, get_settings, reload_settings
 from server.core.model_provider import ModelProvider
 from server.core.roles import load_roles
@@ -62,6 +63,7 @@ app.include_router(memory_router)
 app.include_router(jobs_router)
 app.include_router(plugins_router)
 app.include_router(research_router)
+app.include_router(stocks_router)
 
 
 @app.get("/api/health")

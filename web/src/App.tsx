@@ -11,6 +11,7 @@ import { ResearchPage } from "./pages/ResearchPage";
 import { RolesPage } from "./pages/RolesPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { StockPage } from "./pages/StockPage";
+import { StocksPage } from "./pages/StocksPage";
 
 export default function App() {
   return (
@@ -25,6 +26,7 @@ export default function App() {
           <Route path="plugins" element={<PluginsPage />} />
           <Route path="jobs" element={<JobsPage />} />
           <Route path="freshness" element={<FreshnessPage />} />
+          <Route path="stocks" element={<StocksPage />} />
           <Route path="stock/:symbol" element={<StockPage />} />
           <Route path="paper" element={<PaperPage />} />
           <Route path="settings" element={<SettingsPage />} />

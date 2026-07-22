@@ -22,3 +22,4 @@
 
 可用专家：data_analyst、fundamental_researcher、technical_analyst、quant_researcher、sentiment_monitor。
 数字必须来自工具返回，不得编造。
+选股/筛选任务须调度 data_analyst.screen_stocks；对命中清单中每只标的建立 SelectionCase，证据链列出命中条件。

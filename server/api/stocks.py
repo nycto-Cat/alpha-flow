@@ -1,0 +1,64 @@
+"""Stocks market center API."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Query
+
+from server.market import snapshots as snap
+
+router = APIRouter(prefix="/api", tags=["stocks"])
+
+
+@router.get("/stocks")
+async def api_list_stocks(
+    keyword: str | None = None,
+    industry: str | None = None,
+    change_pct_min: float | None = None,
+    change_pct_max: float | None = None,
+    turnover_rate_min: float | None = None,
+    turnover_rate_max: float | None = None,
+    market_cap_min: float | None = None,
+    market_cap_max: float | None = None,
+    pe_min: float | None = None,
+    pe_max: float | None = None,
+    pb_min: float | None = None,
+    pb_max: float | None = None,
+    volume_ratio_min: float | None = None,
+    volume_ratio_max: float | None = None,
+    sort: str = Query("change_pct"),
+    order: str = Query("desc"),
+    page: int = Query(1, ge=1),
+    size: int = Query(100, ge=1, le=500),
+) -> dict[str, Any]:
+    return await snap.list_stocks(
+        keyword=keyword,
+        industry=industry,
+        change_pct_min=change_pct_min,
+        change_pct_max=change_pct_max,
+        turnover_rate_min=turnover_rate_min,
+        turnover_rate_max=turnover_rate_max,
+        market_cap_min=market_cap_min,
+        market_cap_max=market_cap_max,
+        pe_min=pe_min,
+        pe_max=pe_max,
+        pb_min=pb_min,
+        pb_max=pb_max,
+        volume_ratio_min=volume_ratio_min,
+        volume_ratio_max=volume_ratio_max,
+        sort=sort,
+        order=order,
+        page=page,
+        size=size,
+    )
+
+
+@router.get("/stocks/industries")
+async def api_industries() -> dict[str, Any]:
+    return await snap.list_industries()
+
+
+@router.post("/stocks/refresh")
+async def api_refresh_stocks() -> dict[str, Any]:
+    return await snap.refresh_snapshots(force=True)

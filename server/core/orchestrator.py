@@ -34,6 +34,7 @@ DemoMode = Literal["fabricate_numbers", "missing_evidence"] | None
 PLAN_JSON_HINT = """只输出 JSON：
 {"steps":[{"id":1,"title":"...","role":"data_analyst","tool":"query_quote","arguments":{"symbol":"600519"}}]}
 约束：最多 6 步；role 必须是可调度专家；tool 可空。
+选股/筛选条件任务必须安排 data_analyst + tool=screen_stocks，arguments 填结构化区间。
 """
 
 
@@ -65,8 +66,83 @@ def _guess_symbol(task: str) -> str:
     return "600519"
 
 
+def _parse_screen_args(task: str) -> dict[str, Any]:
+    """Heuristic NL → screen_stocks arguments (亿元 / %)."""
+    args: dict[str, Any] = {"top_n": 15, "sort": "change_pct", "order": "desc"}
+    m = re.search(r"市值\s*(?:小于|低于|<|≤|不超过)?\s*(\d+(?:\.\d+)?)\s*亿", task)
+    if m:
+        args["market_cap_max"] = float(m.group(1))
+    m = re.search(r"市值\s*(\d+(?:\.\d+)?)\s*亿\s*以下", task)
+    if m:
+        args["market_cap_max"] = float(m.group(1))
+    m = re.search(r"市值\s*(?:大于|超过|>|≥|不低于)?\s*(\d+(?:\.\d+)?)\s*亿", task)
+    if m and "market_cap_max" not in args:
+        args["market_cap_min"] = float(m.group(1))
+    m = re.search(r"市值\s*(\d+(?:\.\d+)?)\s*亿\s*以上", task)
+    if m:
+        args["market_cap_min"] = float(m.group(1))
+
+    m = re.search(r"(?:涨幅|涨跌幅|上涨)\s*(?:大于|超过|>|≥)?\s*(\d+(?:\.\d+)?)\s*%?", task)
+    if m:
+        args["change_pct_min"] = float(m.group(1))
+    m = re.search(r"(?:跌幅|下跌)\s*(?:大于|超过|>|≥)?\s*(\d+(?:\.\d+)?)\s*%?", task)
+    if m:
+        args["change_pct_max"] = -abs(float(m.group(1)))
+
+    m = re.search(r"换手(?:率)?\s*(?:大于|超过|>|≥)?\s*(\d+(?:\.\d+)?)\s*%?", task)
+    if m:
+        args["turnover_rate_min"] = float(m.group(1))
+
+    m = re.search(r"(?:PE|pe|市盈率)\s*(?:小于|低于|<|≤)?\s*(\d+(?:\.\d+)?)", task)
+    if m:
+        args["pe_max"] = float(m.group(1))
+    m = re.search(r"(?:PE|pe|市盈率)\s*(?:大于|超过|>|≥)?\s*(\d+(?:\.\d+)?)", task)
+    if m and "pe_max" not in args:
+        args["pe_min"] = float(m.group(1))
+
+    m = re.search(r"(?:PB|pb|市净率)\s*(?:小于|低于|<|≤)?\s*(\d+(?:\.\d+)?)", task)
+    if m:
+        args["pb_max"] = float(m.group(1))
+
+    m = re.search(r"量比\s*(?:大于|超过|>|≥)?\s*(\d+(?:\.\d+)?)", task)
+    if m:
+        args["volume_ratio_min"] = float(m.group(1))
+    elif "放量" in task:
+        args["volume_ratio_min"] = 1.5
+        args.setdefault("turnover_rate_min", 3.0)
+
+    return args
+
+
 def _default_plan(task: str) -> list[OrchStep]:
     symbol = _guess_symbol(task)
+    # Stock screening / selection by criteria → screen_stocks
+    screen_hints = (
+        "选股",
+        "筛选",
+        "找票",
+        "找股票",
+        "帮我找",
+        "市值",
+        "涨幅",
+        "跌幅",
+        "换手",
+        "放量",
+        "量比",
+        "PE",
+        "pe",
+        "市盈率",
+        "PB",
+        "pb",
+        "screen",
+    )
+    if any(h in task for h in screen_hints) and any(
+        x in task for x in ("选", "找", "筛", "大于", "小于", "超过", "以下", "以上", "%", "亿")
+    ):
+        args = _parse_screen_args(task)
+        return [
+            OrchStep(1, "全市场条件筛选", "data_analyst", "screen_stocks", args),
+        ]
     # Macro questions → data_analyst.query_macro
     macro_hints = ("pmi", "cpi", "ppi", "社融", "m2", "失业率", "宏观", "进出口", "出口", "进口")
     if any(h in task.lower() for h in macro_hints) or any(h in task for h in macro_hints):
@@ -94,8 +170,6 @@ def _default_plan(task: str) -> list[OrchStep]:
     # Factor / strategy backtest → quant_researcher.run_factor_backtest
     backtest_hints = ("回测", "backtest", "topk", "TopkDropout", "因子回测", "n_drop", "每天换")
     if any(h in task for h in backtest_hints) or any(h in task.lower() for h in ("backtest", "topk")):
-        import re
-
         expr = "Ref($close,5)/$close"
         m = re.search(r"(Ref\(\$close\s*,\s*\d+\)/\$close(?:\s*-\s*1)?)", task)
         if m:
@@ -330,6 +404,10 @@ async def run_orchestrator(
             tool_results,
             demo=demo,
         )
+        if any(isinstance(tr.data, dict) and "hit_count" in (tr.data or {}) for tr in tool_results):
+            draft = _deterministic_draft(task, tool_results)
+            if not any(h in draft for h in SELECTION_HINTS):
+                draft = draft + "\n\n建议关注以上筛选命中标的（研究辅助，非投资建议）。"
         async for ev in _stream_text(sid, sm.id, draft, phase="answer"):
             if abort_event.is_set():
                 break
@@ -344,14 +422,22 @@ async def run_orchestrator(
         # ---- Analysis card (evidence) unless demo missing_evidence ----
         evidence_ids: list[str] = []
         card: dict[str, Any] | None = None
+        screen_cards: list[dict[str, Any]] = []
         backtest_id: str | None = None
         for tr in tool_results:
             if isinstance(tr.data, dict) and tr.data.get("backtest_id"):
                 backtest_id = str(tr.data["backtest_id"])
                 break
         if demo != "missing_evidence":
-            card = _build_card(task, tool_results, draft)
-            evidence_ids = [card["id"]]
+            screen_cards = _build_screen_cards(task, tool_results, draft)
+            if screen_cards:
+                evidence_ids = [c["id"] for c in screen_cards]
+                card = screen_cards[0]
+                if not any(h in draft for h in SELECTION_HINTS):
+                    draft = draft + "\n\n建议关注以上筛选命中标的（研究辅助，非投资建议）。"
+            else:
+                card = _build_card(task, tool_results, draft)
+                evidence_ids = [card["id"]]
         else:
             # Force selection language without cards
             if "建议关注" not in draft and "选股" not in draft:
@@ -448,7 +534,9 @@ async def run_orchestrator(
 
         # ---- Emit final answer as strategy_manager (clean pass text) ----
         # Already streamed draft; if sanitized differs, stream delta note
-        if card is not None:
+        for sc in screen_cards:
+            yield se.card_new_event(sid, card=sc)
+        if card is not None and not screen_cards:
             yield se.card_new_event(sid, card=card)
 
         # SelectionCase on successful stock research with evidence (plan §7.1)
@@ -463,7 +551,7 @@ async def run_orchestrator(
 
         is_selection = any(h in final_text for h in SELECTION_HINTS) or card is not None
         is_strategy = any(h in final_text for h in STRATEGY_HINTS)
-        if card is not None and demo != "missing_evidence" and is_selection:
+        if demo != "missing_evidence" and is_selection and (screen_cards or card is not None):
             asof = datetime.now(timezone.utc)
             if tool_results:
                 asof = min(
@@ -477,35 +565,58 @@ async def run_orchestrator(
             if data_stale:
                 risks.insert(0, "引用数据可能过期，请核对最新行情与资讯")
             try:
-                case_payload = await case_svc.create_selection_case(
-                    symbol=str(card.get("symbol") or _guess_symbol(task)),
-                    stance=str(card.get("view") or "关注"),
-                    thesis=(final_text[:800] if final_text else str(card.get("excerpt") or "")),
-                    evidence_card_ids=list(evidence_ids),
-                    factor_ids=[],
-                    backtest_id=backtest_id,
-                    risks=risks,
-                    data_asof=asof,
-                    created_by="strategy_manager",
-                    session_id=sid,
-                    meta={"task": task[:200], "data_stale": data_stale},
-                )
-                yield se.case_new_event(sid, case=case_payload)
+                if screen_cards:
+                    for sc in screen_cards:
+                        case_payload = await case_svc.create_selection_case(
+                            symbol=str(sc.get("symbol") or ""),
+                            stance=str(sc.get("view") or "关注"),
+                            thesis=str(sc.get("excerpt") or final_text[:800]),
+                            evidence_card_ids=[str(sc["id"])],
+                            factor_ids=[],
+                            backtest_id=None,
+                            risks=risks,
+                            data_asof=asof,
+                            created_by="strategy_manager",
+                            session_id=sid,
+                            meta={
+                                "task": task[:200],
+                                "data_stale": data_stale,
+                                "screen": True,
+                                "matched_rules": sc.get("matched_rules") or [],
+                            },
+                        )
+                        yield se.case_new_event(sid, case=case_payload)
+                elif card is not None:
+                    case_payload = await case_svc.create_selection_case(
+                        symbol=str(card.get("symbol") or _guess_symbol(task)),
+                        stance=str(card.get("view") or "关注"),
+                        thesis=(final_text[:800] if final_text else str(card.get("excerpt") or "")),
+                        evidence_card_ids=list(evidence_ids),
+                        factor_ids=[],
+                        backtest_id=backtest_id,
+                        risks=risks,
+                        data_asof=asof,
+                        created_by="strategy_manager",
+                        session_id=sid,
+                        meta={"task": task[:200], "data_stale": data_stale},
+                    )
+                    yield se.case_new_event(sid, case=case_payload)
             except Exception:  # noqa: BLE001
                 case_payload = None
 
         done_meta = {
             "selection_case_id": (case_payload or {}).get("id"),
-            "backtest_id": (case_payload or {}).get("backtest_id"),
+            "backtest_id": (case_payload or {}).get("backtest_id") if case_payload else backtest_id,
             "backtest_status": (
                 "tested"
-                if (case_payload or {}).get("backtest_id")
+                if ((case_payload or {}).get("backtest_id") if case_payload else backtest_id)
                 else ("untested" if (is_selection or is_strategy) else None)
             ),
             "data_stale": data_stale,
             "demo_data": is_demo_data_batch(tool_results),
             "is_selection": is_selection,
             "is_strategy": is_strategy,
+            "screen_hit_count": len(screen_cards) if screen_cards else None,
         }
         yield se.done_event(sid, status="ok", meta=done_meta)
 
@@ -644,6 +755,42 @@ async def _rewrite_draft(
 
 def _deterministic_draft(task: str, tool_results: list[ToolResult]) -> str:
     """Code-built answer that only cites ToolResult.summary numbers — always gate-safe."""
+    screen = next(
+        (
+            tr
+            for tr in tool_results
+            if isinstance(tr.data, dict) and tr.data.get("items") is not None and "screen" in str(tr.source)
+        ),
+        None,
+    )
+    if screen is None:
+        screen = next(
+            (tr for tr in tool_results if isinstance(tr.data, dict) and "hit_count" in (tr.data or {})),
+            None,
+        )
+    if screen is not None:
+        data = screen.data if isinstance(screen.data, dict) else {}
+        items = list(data.get("items") or [])[:10]
+        rules = list(data.get("matched_rules") or [])
+        lines = [
+            f"针对「{task}」的选股筛选结果（数字仅来自 screen_stocks）：",
+            f"命中条件：{'；'.join(rules) if rules else '见工具摘要'}",
+            f"[{screen.source}, {screen.data_asof.isoformat()}] {screen.summary}",
+            "建议关注清单：",
+        ]
+        for it in items:
+            lines.append(
+                f"- {it.get('symbol')} {it.get('name') or ''} "
+                f"最新价 {it.get('latest')} 涨跌幅 {it.get('change_pct')}% "
+                f"换手 {it.get('turnover_rate')}% 市值 {it.get('total_market_cap_yi')}亿 "
+                f"PE {it.get('pe')} PB {it.get('pb')} "
+                f"（数据截至 {it.get('snapshot_time') or screen.data_asof.isoformat()}）"
+            )
+        if not items:
+            lines.append("- 无命中标的。")
+        lines.append("以上为研究辅助材料，不构成投资建议。")
+        return "\n".join(lines)
+
     lines = [
         f"针对「{task}」的研究汇总（数字仅来自本轮工具返回）：",
     ]
@@ -654,6 +801,55 @@ def _deterministic_draft(task: str, tool_results: list[ToolResult]) -> str:
             lines.append(f"- [{tr.source}] {tr.summary}")
     lines.append("以上为研究辅助材料，不构成投资建议。")
     return "\n".join(lines)
+
+
+def _build_screen_cards(
+    task: str, tool_results: list[ToolResult], draft: str
+) -> list[dict[str, Any]]:
+    screen = next(
+        (tr for tr in tool_results if isinstance(tr.data, dict) and "hit_count" in (tr.data or {})),
+        None,
+    )
+    if screen is None:
+        return []
+    data = screen.data if isinstance(screen.data, dict) else {}
+    items = list(data.get("items") or [])[:8]
+    rules = list(data.get("matched_rules") or [])
+    asof = screen.data_asof.isoformat()
+    cards: list[dict[str, Any]] = []
+    for it in items:
+        sym = str(it.get("symbol") or "")
+        if not sym:
+            continue
+        evidence_lines = [
+            f"[{screen.source}, {asof}] 命中条件：{'；'.join(rules)}",
+            (
+                f"[{screen.source}, {asof}] {sym} {it.get('name') or ''} "
+                f"最新价 {it.get('latest')} 涨跌幅 {it.get('change_pct')}% "
+                f"换手率 {it.get('turnover_rate')}% 量比 {it.get('volume_ratio')} "
+                f"总市值 {it.get('total_market_cap_yi')}亿 PE {it.get('pe')} PB {it.get('pb')}"
+            ),
+        ]
+        for rule in rules:
+            evidence_lines.append(f"[{screen.source}, {asof}] 条件满足：{rule}")
+        cards.append(
+            {
+                "id": uuid4().hex,
+                "symbol": sym,
+                "title": f"{sym} 筛选命中",
+                "view": "关注",
+                "evidence": evidence_lines,
+                "confidence": 0.65,
+                "created_by": "strategy_manager",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "excerpt": (
+                    f"{sym} 命中筛选（{'; '.join(rules)}）；"
+                    f"涨跌幅 {it.get('change_pct')}%，市值 {it.get('total_market_cap_yi')}亿。"
+                ),
+                "matched_rules": rules,
+            }
+        )
+    return cards
 
 
 def _build_card(task: str, tool_results: list[ToolResult], draft: str) -> dict[str, Any]:

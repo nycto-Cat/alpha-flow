@@ -345,6 +345,35 @@ async def job_macro_ingest(job_id: str, **_kw: Any) -> dict[str, Any]:
     return {**pub, "ingest": ingested, "summary": result.summary}
 
 
+async def job_stock_snapshot_refresh(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """Refresh full A-share board into stock_snapshots (trading session only)."""
+    from server.market import snapshots as snap
+    from server.plugins.akshare_bridge import is_cn_a_session
+
+    if not is_cn_a_session():
+        meta = await snap.get_snapshot_meta()
+        return await publish_proactive(
+            job_id=job_id,
+            title="行情快照（跳过）",
+            body=f"非交易时段，保留最近收盘快照（{meta.get('count') or 0} 只）。",
+            role_id="data_analyst",
+        )
+    result = await snap.refresh_snapshots(force=True)
+    body = (
+        f"【全市场快照】写入 {result.get('count') or 0} 只；"
+        f"截至 {result.get('snapshot_time') or '—'}；"
+        f"source={result.get('source')}"
+    )
+    if not result.get("ok"):
+        body = f"【全市场快照失败】{result.get('error')}"
+    return await publish_proactive(
+        job_id=job_id,
+        title="行情快照刷新",
+        body=body,
+        role_id="data_analyst",
+    )
+
+
 HANDLERS: dict[str, Any] = {
     "premarket_brief": job_premarket_brief,
     "close_review": job_close_review,
@@ -356,6 +385,7 @@ HANDLERS: dict[str, Any] = {
     "qlib_data_update": job_qlib_data_update,
     "weekly_evolution": job_weekly_evolution,
     "macro_ingest": job_macro_ingest,
+    "stock_snapshot_refresh": job_stock_snapshot_refresh,
     "custom": job_custom,
 }
 
@@ -439,6 +469,15 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "data_analyst",
         "handler": "macro_ingest",
         "prompt": "抓取中国宏观指标并自动入库",
+        "push_mode": "timeline_only",
+    },
+    {
+        "id": "builtin_stock_snapshot_refresh",
+        "name": "全市场行情快照",
+        "cron": "* 9-11,13-14 * * mon-fri",
+        "role_id": "data_analyst",
+        "handler": "stock_snapshot_refresh",
+        "prompt": "交易时段每分钟刷新 akshare 全 A 快照",
         "push_mode": "timeline_only",
     },
     {
