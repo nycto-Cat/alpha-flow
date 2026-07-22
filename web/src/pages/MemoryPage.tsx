@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import ReactECharts from "echarts-for-react";
 import { Badge, Banner, Button, Card, CardHeader } from "../components/ui";
 import { Table, TBody, TD, TH, THead, TR } from "../components/ui/Table";
+import { useThemeTokens } from "../styles/tokens";
 
 type TabId = "cards" | "graph" | "knowledge" | "episodic" | "growth";
 
@@ -13,14 +14,6 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "episodic", label: "情景记忆" },
   { id: "growth", label: "成长面板" },
 ];
-
-const LABEL_COLOR: Record<string, string> = {
-  Company: "#c9a86a",
-  Industry: "#3e7a5e",
-  Person: "#5e7a8a",
-  Event: "#c98a2d",
-  Concept: "#8a8378",
-};
 
 export function MemoryPage() {
   const [tab, setTab] = useState<TabId>("cards");
@@ -144,6 +137,7 @@ function CardsTab({ onError }: { onError: (e: string | null) => void }) {
 }
 
 function GraphTab({ onError }: { onError: (e: string | null) => void }) {
+  const { tokens, themeId } = useThemeTokens();
   const [q, setQ] = useState("");
   const [rel, setRel] = useState("");
   const [pathA, setPathA] = useState("");
@@ -170,12 +164,23 @@ function GraphTab({ onError }: { onError: (e: string | null) => void }) {
 
   const option = useMemo(() => {
     const cats = ["Company", "Industry", "Person", "Event", "Concept"];
+    const labelColor: Record<string, string> = {
+      Company: tokens.accent,
+      Industry: tokens.down,
+      Person: tokens.info,
+      Event: tokens.warn,
+      Concept: tokens.text.muted,
+    };
     return {
       backgroundColor: "transparent",
-      tooltip: {},
+      tooltip: {
+        backgroundColor: tokens.bg.elevated,
+        borderColor: tokens.border.line,
+        textStyle: { color: tokens.text.primary },
+      },
       legend: {
         data: cats,
-        textStyle: { color: "#8a8378" },
+        textStyle: { color: tokens.text.muted },
         bottom: 0,
       },
       series: [
@@ -184,23 +189,23 @@ function GraphTab({ onError }: { onError: (e: string | null) => void }) {
           layout: "force",
           roam: true,
           draggable: true,
-          categories: cats.map((c) => ({ name: c, itemStyle: { color: LABEL_COLOR[c] } })),
+          categories: cats.map((c) => ({ name: c, itemStyle: { color: labelColor[c] } })),
           force: { repulsion: 180, edgeLength: [60, 140] },
-          label: { show: true, color: "#ede8df", fontSize: 11 },
+          label: { show: true, color: tokens.text.primary, fontSize: 11 },
           edgeLabel: {
             show: true,
             formatter: (p: any) => p.data.relType || p.data.name || "",
-            color: "#8a8378",
+            color: tokens.text.muted,
             fontSize: 10,
           },
-          lineStyle: { color: "#2e2a23", curveness: 0.12 },
+          lineStyle: { color: tokens.border.line, curveness: 0.12 },
           data: (graph.nodes || []).map((n) => ({
             id: n.id,
             name: n.name,
             category: Math.max(0, cats.indexOf(n.label)),
             symbolSize: highlight.has(n.id) ? 28 : 18,
             itemStyle: highlight.has(n.id)
-              ? { borderColor: "#c9a86a", borderWidth: 2 }
+              ? { borderColor: tokens.accent, borderWidth: 2 }
               : undefined,
           })),
           links: (graph.edges || []).map((e) => ({
@@ -209,13 +214,13 @@ function GraphTab({ onError }: { onError: (e: string | null) => void }) {
             relType: e.type,
             name: e.type,
             lineStyle: highlight.has(e.id)
-              ? { color: "#c9a86a", width: 2 }
+              ? { color: tokens.accent, width: 2 }
               : { width: 1 },
           })),
         },
       ],
     };
-  }, [graph, highlight]);
+  }, [graph, highlight, tokens, themeId]);
 
   const onChartClick = async (params: any) => {
     if (params.dataType !== "node" || !params.data?.id) return;

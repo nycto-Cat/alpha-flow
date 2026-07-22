@@ -28,9 +28,10 @@ def screen_stocks(
     sort: str = "change_pct",
     order: str = "desc",
     top_n: int = 20,
+    as_of: str | None = None,
     **_extra: Any,
 ) -> ToolResult:
-    """Filter latest full-market snapshot; returns candidates with key metrics."""
+    """Filter latest full-market snapshot (or stock_daily when as_of set)."""
     filters = {
         k: v
         for k, v in {
@@ -50,6 +51,7 @@ def screen_stocks(
             "keyword": keyword,
             "sort": sort,
             "order": order,
+            "as_of": as_of,
         }.items()
         if v is not None and v != ""
     }
@@ -70,11 +72,11 @@ def screen_stocks(
     asof_raw = data.get("snapshot_time")
     if asof_raw:
         try:
-            asof = datetime.fromisoformat(str(asof_raw).replace("Z", "+00:00"))
+            asof_dt = datetime.fromisoformat(str(asof_raw).replace("Z", "+00:00"))
         except ValueError:
-            asof = datetime.now(timezone.utc)
+            asof_dt = datetime.now(timezone.utc)
     else:
-        asof = datetime.now(timezone.utc)
+        asof_dt = datetime.now(timezone.utc)
 
     items = data.get("items") or []
     hit = int(data.get("hit_count") or 0)
@@ -95,7 +97,7 @@ def screen_stocks(
         data=data,
         summary=summary,
         source=str(data.get("source") or "akshare.spot_em.screen"),
-        data_asof=asof,
+        data_asof=asof_dt,
     )
 
 
@@ -104,9 +106,9 @@ SCREEN_STOCKS_SCHEMA: dict[str, Any] = {
     "function": {
         "name": "screen_stocks",
         "description": (
-            "基于全市场最新快照按结构化条件筛选股票。"
+            "基于全市场快照按结构化条件筛选股票。"
+            "默认用最新 stock_snapshots；传 as_of=YYYY-MM-DD 则查当日 stock_daily 收盘板。"
             "市值参数可用亿元（如 100 表示 100 亿）或元。"
-            "返回候选列表与命中条件，供选股结论引用数字。"
         ),
         "parameters": {
             "type": "object",
@@ -128,6 +130,10 @@ SCREEN_STOCKS_SCHEMA: dict[str, Any] = {
                 "sort": {"type": "string", "default": "change_pct"},
                 "order": {"type": "string", "default": "desc"},
                 "top_n": {"type": "integer", "default": 20},
+                "as_of": {
+                    "type": "string",
+                    "description": "历史交易日 YYYY-MM-DD；省略则用最新实时快照",
+                },
             },
         },
     },

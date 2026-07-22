@@ -12,14 +12,14 @@ type Tone =
   | "neutral";
 
 const toneClass: Record<Tone, string> = {
-  accent: "bg-accent/15 text-accent border-accent-dim/40",
-  muted: "bg-elevated text-muted border-line",
+  accent: "bg-accent/15 text-accent border-accent-dim/50",
+  muted: "bg-elevated text-ink/80 border-line",
   up: "bg-up/15 text-up border-up/30",
   down: "bg-down/15 text-down border-down/30",
-  warn: "bg-warn/15 text-warn border-warn/30",
-  info: "bg-info/15 text-info border-info/30",
-  fresh: "bg-fresh/15 text-fresh border-fresh/30",
-  stale: "bg-stale/15 text-stale border-stale/30",
+  warn: "bg-warn/15 text-warn border-warn/35",
+  info: "bg-info/15 text-info border-info/35",
+  fresh: "bg-fresh/15 text-fresh border-fresh/35",
+  stale: "bg-stale/15 text-stale border-stale/35",
   neutral: "bg-panel text-ink border-line",
 };
 

@@ -28,8 +28,8 @@ export function TR({
   return (
     <tr
       className={[
-        "h-10 border-b border-line/60 odd:bg-panel even:bg-base/40",
-        onClick ? "cursor-pointer hover:bg-elevated/50" : "",
+        "h-10 border-b border-line/70 odd:[background-color:var(--table-odd)] even:[background-color:var(--table-even)]",
+        onClick ? "cursor-pointer hover:[background-color:var(--table-hover)]" : "",
         className,
       ].join(" ")}
       onClick={onClick}

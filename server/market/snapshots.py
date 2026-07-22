@@ -4,27 +4,51 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete, func, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from server.storage.db import get_session_factory
-from server.storage.models import StockSnapshot
+from server.storage.models import StockDaily, StockSnapshot
 
 logger = logging.getLogger("alphaflow.market.snapshots")
+sched_log = logging.getLogger("alphaflow.scheduler")
 
 SOURCE = "akshare.spot_em"
+SOURCE_CLOSE = "akshare.spot_em.close"
 SNAPSHOT_TTL_S = 60.0
+CN_TZ = ZoneInfo("Asia/Shanghai")
 
 # In-process guard to avoid stampedes
 _refresh_lock_until = 0.0
 _last_refresh_mono = 0.0
+# Last failed refresh (API / ensure_fresh / job) — surfaces when table is empty
+_last_refresh_error: str | None = None
+_last_refresh_error_at: str | None = None
+_SNAPSHOT_JOB_ID = "builtin_stock_snapshot_refresh"
+_CLOSE_SNAPSHOT_JOB_ID = "builtin_close_snapshot"
+
+
+def _remember_refresh_error(message: str) -> None:
+    global _last_refresh_error, _last_refresh_error_at
+    text = (message or "").strip() or "unknown refresh error"
+    _last_refresh_error = text
+    _last_refresh_error_at = datetime.now(timezone.utc).isoformat()
+
+
+def _clear_refresh_error() -> None:
+    global _last_refresh_error, _last_refresh_error_at
+    _last_refresh_error = None
+    _last_refresh_error_at = None
 
 SORTABLE = {
     "symbol",
     "name",
     "latest",
+    "close",
     "change_pct",
     "volume",
     "turnover",
@@ -59,17 +83,21 @@ def _fetch_board_rows() -> tuple[list[dict[str, Any]], datetime]:
     """Pull ak.stock_zh_a_spot_em once; return row dicts + snapshot_time."""
     from server.plugins.akshare_bridge import (
         _get_spot_board,
+        clear_spot_board_cache,
         is_cn_a_session,
         last_session_close_asof,
         _now,
+        spot_board_source,
     )
 
+    clear_spot_board_cache()
     df = _get_spot_board()
     asof = _now() if is_cn_a_session() else last_session_close_asof()
     if asof.tzinfo is None:
         asof = asof.replace(tzinfo=timezone.utc)
 
     code_col = "代码" if "代码" in df.columns else df.columns[0]
+    board_source = spot_board_source() or SOURCE
     rows: list[dict[str, Any]] = []
     for _, row in df.iterrows():
         try:
@@ -102,14 +130,43 @@ def _fetch_board_rows() -> tuple[list[dict[str, Any]], datetime]:
                 "circ_market_cap": _row_float(row, "流通市值"),
                 "industry": industry,
                 "snapshot_time": asof,
-                "source": SOURCE,
+                "source": board_source,
             }
         )
     return rows, asof
 
 
-async def refresh_snapshots(*, force: bool = False) -> dict[str, Any]:
-    """Replace stock_snapshots with a fresh board. Safe to call frequently."""
+def _sched_event(level: str, msg: str, *args: Any) -> None:
+    """Log to alphaflow.scheduler and flush; also append-line for Windows multi-process safety."""
+    from server.logging_setup import LOG_DIR, setup_logging
+
+    setup_logging()
+    text = msg % args if args else msg
+    log_fn = getattr(sched_log, level.lower(), sched_log.info)
+    log_fn("%s", text)
+    for h in list(sched_log.handlers):
+        try:
+            h.flush()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        path = LOG_DIR / "scheduler.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(f"{stamp} [{level.upper()}] alphaflow.scheduler: {text}\n")
+            fh.flush()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def refresh_snapshots(
+    *,
+    force: bool = False,
+    archive_daily: bool = False,
+    trade_date: date | None = None,
+) -> dict[str, Any]:
+    """Replace stock_snapshots with a fresh board. Optionally archive to stock_daily."""
     global _refresh_lock_until, _last_refresh_mono
 
     now_m = time.monotonic()
@@ -120,13 +177,23 @@ async def refresh_snapshots(*, force: bool = False) -> dict[str, Any]:
         meta = await get_snapshot_meta()
         return {"ok": True, "skipped": "ttl", **meta}
 
-    _refresh_lock_until = now_m + 90.0
+    _refresh_lock_until = now_m + 180.0
+    t0 = time.monotonic()
+    _sched_event(
+        "INFO",
+        "snapshot refresh start force=%s archive_daily=%s",
+        force,
+        archive_daily,
+    )
     try:
         import asyncio
 
         rows, asof = await asyncio.to_thread(_fetch_board_rows)
         if not rows:
-            return {"ok": False, "error": "empty board", "count": 0}
+            msg = "empty board（东方财富全市场行情返回 0 行）"
+            _remember_refresh_error(msg)
+            _sched_event("ERROR", "snapshot refresh failed: %s (%.1fs)", msg, time.monotonic() - t0)
+            return {"ok": False, "error": msg, "count": 0}
 
         factory = get_session_factory()
         async with factory() as db:
@@ -134,21 +201,121 @@ async def refresh_snapshots(*, force: bool = False) -> dict[str, Any]:
             db.add_all([StockSnapshot(**r) for r in rows])
             await db.commit()
 
-        _last_refresh_mono = time.monotonic()
-        from server.plugins.akshare_bridge import is_cn_a_session
+        archived = 0
+        td = trade_date
+        if archive_daily:
+            if td is None:
+                # Prefer board asof in CN calendar; fall back to today CN
+                if asof.tzinfo is None:
+                    asof_cn = asof.replace(tzinfo=timezone.utc).astimezone(CN_TZ)
+                else:
+                    asof_cn = asof.astimezone(CN_TZ)
+                td = asof_cn.date()
+            archived = await archive_rows_to_daily(rows, trade_date=td)
 
+        _last_refresh_mono = time.monotonic()
+        _clear_refresh_error()
+        from server.plugins.akshare_bridge import is_cn_a_session, spot_board_source
+
+        board_source = spot_board_source() or (SOURCE_CLOSE if archive_daily else SOURCE)
+        elapsed = time.monotonic() - t0
+        _sched_event(
+            "INFO",
+            "snapshot refresh success count=%d archive=%d trade_date=%s source=%s elapsed=%.1fs",
+            len(rows),
+            archived,
+            td.isoformat() if td else None,
+            board_source,
+            elapsed,
+        )
         return {
             "ok": True,
             "count": len(rows),
+            "archived": archived,
+            "trade_date": td.isoformat() if td else None,
             "snapshot_time": asof.isoformat(),
-            "source": SOURCE,
+            "source": SOURCE_CLOSE if archive_daily else board_source,
             "session_active": is_cn_a_session(),
+            "elapsed_s": round(elapsed, 2),
         }
     except Exception as exc:  # noqa: BLE001
         logger.exception("snapshot refresh failed")
+        _remember_refresh_error(str(exc))
+        _sched_event(
+            "ERROR",
+            "snapshot refresh failed: %s (%.1fs)",
+            exc,
+            time.monotonic() - t0,
+        )
         return {"ok": False, "error": str(exc), "count": 0}
     finally:
         _refresh_lock_until = 0.0
+
+
+async def archive_rows_to_daily(rows: list[dict[str, Any]], *, trade_date: date) -> int:
+    """Upsert board rows into stock_daily for trade_date (idempotent)."""
+    if not rows:
+        return 0
+    values: list[dict[str, Any]] = []
+    for r in rows:
+        values.append(
+            {
+                "symbol": r["symbol"],
+                "trade_date": trade_date,
+                "name": r.get("name") or "",
+                "close": r.get("latest"),
+                "change_pct": r.get("change_pct"),
+                "volume": r.get("volume"),
+                "turnover": r.get("turnover"),
+                "turnover_rate": r.get("turnover_rate"),
+                "volume_ratio": r.get("volume_ratio"),
+                "pe": r.get("pe"),
+                "pb": r.get("pb"),
+                "total_market_cap": r.get("total_market_cap"),
+                "circ_market_cap": r.get("circ_market_cap"),
+                "industry": r.get("industry") or "",
+                "source": SOURCE_CLOSE,
+            }
+        )
+    # Chunk to avoid oversized statements
+    factory = get_session_factory()
+    written = 0
+    chunk = 800
+    async with factory() as db:
+        for i in range(0, len(values), chunk):
+            part = values[i : i + chunk]
+            stmt = pg_insert(StockDaily).values(part)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["symbol", "trade_date"],
+                set_={
+                    "name": stmt.excluded.name,
+                    "close": stmt.excluded.close,
+                    "change_pct": stmt.excluded.change_pct,
+                    "volume": stmt.excluded.volume,
+                    "turnover": stmt.excluded.turnover,
+                    "turnover_rate": stmt.excluded.turnover_rate,
+                    "volume_ratio": stmt.excluded.volume_ratio,
+                    "pe": stmt.excluded.pe,
+                    "pb": stmt.excluded.pb,
+                    "total_market_cap": stmt.excluded.total_market_cap,
+                    "circ_market_cap": stmt.excluded.circ_market_cap,
+                    "industry": stmt.excluded.industry,
+                    "source": stmt.excluded.source,
+                },
+            )
+            await db.execute(stmt)
+            written += len(part)
+        await db.commit()
+    return written
+
+
+def _parse_as_of(as_of: str | date | None) -> date | None:
+    if as_of is None or as_of == "" or as_of == "latest":
+        return None
+    if isinstance(as_of, date) and not isinstance(as_of, datetime):
+        return as_of
+    s = str(as_of).strip()[:10]
+    return date.fromisoformat(s)
 
 
 async def get_snapshot_meta() -> dict[str, Any]:
@@ -163,16 +330,56 @@ async def get_snapshot_meta() -> dict[str, Any]:
         source = (
             await db.execute(select(StockSnapshot.source).limit(1))
         ).scalar_one_or_none()
-    from server.plugins.akshare_bridge import is_cn_a_session
+    from server.plugins.akshare_bridge import is_cn_a_session, spot_failover_status
 
     session_active = is_cn_a_session()
+    fo = spot_failover_status()
     return {
         "count": int(count or 0),
         "snapshot_time": ts.isoformat() if ts else None,
         "source": source or SOURCE,
         "session_active": session_active,
         "data_label": "交易时段实时" if session_active else "最近收盘数据",
+        "failover": fo,
     }
+
+
+async def resolve_last_refresh_error() -> dict[str, Any] | None:
+    """Prefer in-memory refresh failure; fall back to JobRunLog for snapshot job."""
+    if _last_refresh_error:
+        return {
+            "message": _last_refresh_error,
+            "at": _last_refresh_error_at,
+            "source": "snapshot.refresh",
+        }
+
+    from server.storage.models import JobRunLog
+
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(JobRunLog)
+                .where(JobRunLog.job_id.in_([_SNAPSHOT_JOB_ID, _CLOSE_SNAPSHOT_JOB_ID]))
+                .order_by(JobRunLog.created_at.desc())
+                .limit(40)
+            )
+        ).scalars().all()
+        for r in rows:
+            msg = (r.message or "").strip()
+            detail_err = ""
+            if isinstance(r.detail, dict):
+                detail_err = str(r.detail.get("error") or r.detail.get("message") or "").strip()
+            candidate = detail_err or msg
+            if r.status == "error" or "失败" in msg or "error" in msg.lower():
+                if not candidate:
+                    continue
+                return {
+                    "message": candidate,
+                    "at": r.created_at.isoformat() if r.created_at else None,
+                    "source": f"job_run_logs.{r.job_id}",
+                }
+    return None
 
 
 async def ensure_fresh(*, max_age_s: float = SNAPSHOT_TTL_S) -> dict[str, Any]:
@@ -230,9 +437,36 @@ async def list_stocks(
     order: str = "desc",
     page: int = 1,
     size: int = 100,
+    as_of: str | date | None = None,
 ) -> dict[str, Any]:
-    await ensure_fresh()
-    sort_col = sort if sort in SORTABLE else "change_pct"
+    td = _parse_as_of(as_of)
+    if td is not None:
+        return await _list_daily(
+            trade_date=td,
+            keyword=keyword,
+            industry=industry,
+            change_pct_min=change_pct_min,
+            change_pct_max=change_pct_max,
+            turnover_rate_min=turnover_rate_min,
+            turnover_rate_max=turnover_rate_max,
+            market_cap_min=market_cap_min,
+            market_cap_max=market_cap_max,
+            pe_min=pe_min,
+            pe_max=pe_max,
+            pb_min=pb_min,
+            pb_max=pb_max,
+            volume_ratio_min=volume_ratio_min,
+            volume_ratio_max=volume_ratio_max,
+            sort=sort,
+            order=order,
+            page=page,
+            size=size,
+        )
+
+    refresh_info = await ensure_fresh()
+    sort_col = sort if sort in SORTABLE and sort != "close" else "change_pct"
+    if sort_col == "close":
+        sort_col = "latest"
     desc = (order or "desc").lower() != "asc"
     page = max(1, page)
     size = max(1, min(size, 500))
@@ -244,40 +478,24 @@ async def list_stocks(
         count_stmt = select(func.count()).select_from(StockSnapshot)
 
         def _apply(s):  # noqa: ANN001
-            if keyword:
-                kw = f"%{keyword.strip()}%"
-                s = s.where(
-                    or_(StockSnapshot.symbol.ilike(kw), StockSnapshot.name.ilike(kw))
-                )
-            if industry:
-                s = s.where(StockSnapshot.industry == industry.strip())
-            if change_pct_min is not None:
-                s = s.where(StockSnapshot.change_pct >= change_pct_min)
-            if change_pct_max is not None:
-                s = s.where(StockSnapshot.change_pct <= change_pct_max)
-            if turnover_rate_min is not None:
-                s = s.where(StockSnapshot.turnover_rate >= turnover_rate_min)
-            if turnover_rate_max is not None:
-                s = s.where(StockSnapshot.turnover_rate <= turnover_rate_max)
-            cap_min = _cap_to_yuan(market_cap_min)
-            cap_max = _cap_to_yuan(market_cap_max)
-            if cap_min is not None:
-                s = s.where(StockSnapshot.total_market_cap >= cap_min)
-            if cap_max is not None:
-                s = s.where(StockSnapshot.total_market_cap <= cap_max)
-            if pe_min is not None:
-                s = s.where(StockSnapshot.pe >= pe_min)
-            if pe_max is not None:
-                s = s.where(StockSnapshot.pe <= pe_max)
-            if pb_min is not None:
-                s = s.where(StockSnapshot.pb >= pb_min)
-            if pb_max is not None:
-                s = s.where(StockSnapshot.pb <= pb_max)
-            if volume_ratio_min is not None:
-                s = s.where(StockSnapshot.volume_ratio >= volume_ratio_min)
-            if volume_ratio_max is not None:
-                s = s.where(StockSnapshot.volume_ratio <= volume_ratio_max)
-            return s
+            return _apply_board_filters(
+                s,
+                Model=StockSnapshot,
+                keyword=keyword,
+                industry=industry,
+                change_pct_min=change_pct_min,
+                change_pct_max=change_pct_max,
+                turnover_rate_min=turnover_rate_min,
+                turnover_rate_max=turnover_rate_max,
+                market_cap_min=market_cap_min,
+                market_cap_max=market_cap_max,
+                pe_min=pe_min,
+                pe_max=pe_max,
+                pb_min=pb_min,
+                pb_max=pb_max,
+                volume_ratio_min=volume_ratio_min,
+                volume_ratio_max=volume_ratio_max,
+            )
 
         stmt = _apply(stmt)
         count_stmt = _apply(count_stmt)
@@ -287,7 +505,7 @@ async def list_stocks(
         rows = (await db.execute(stmt)).scalars().all()
 
     meta = await get_snapshot_meta()
-    return {
+    payload: dict[str, Any] = {
         "items": [snapshot_to_dict(r) for r in rows],
         "total": total,
         "page": page,
@@ -297,9 +515,199 @@ async def list_stocks(
         "snapshot_time": meta.get("snapshot_time"),
         "source": meta.get("source"),
         "session_active": meta.get("session_active"),
-        "data_label": meta.get("data_label"),
+        "data_label": "实时快照" if meta.get("session_active") else "实时快照（最近收盘）",
+        "view_mode": "live",
+        "as_of": None,
+        "snapshot_count": meta.get("count"),
+        "failover": meta.get("failover"),
     }
 
+    if int(meta.get("count") or 0) == 0:
+        err_msg: str | None = None
+        err_at: str | None = None
+        err_src: str | None = None
+        if isinstance(refresh_info, dict) and refresh_info.get("ok") is False:
+            err_msg = str(refresh_info.get("error") or "").strip() or None
+            err_src = "snapshot.refresh"
+            err_at = _last_refresh_error_at
+        if not err_msg:
+            resolved = await resolve_last_refresh_error()
+            if resolved:
+                err_msg = resolved.get("message")
+                err_at = resolved.get("at")
+                err_src = resolved.get("source")
+        payload["last_refresh_error"] = (
+            err_msg
+            or "stock_snapshots 为空，且未找到最近一次刷新失败记录（可点「手动刷新」重试）"
+        )
+        if err_at:
+            payload["last_refresh_error_at"] = err_at
+        if err_src:
+            payload["last_refresh_error_source"] = err_src
+    else:
+        payload["last_refresh_error"] = None
+
+    return payload
+
+
+def _apply_board_filters(  # noqa: ANN001, N803
+    s,
+    *,
+    Model,
+    keyword: str | None,
+    industry: str | None,
+    change_pct_min: float | None,
+    change_pct_max: float | None,
+    turnover_rate_min: float | None,
+    turnover_rate_max: float | None,
+    market_cap_min: float | None,
+    market_cap_max: float | None,
+    pe_min: float | None,
+    pe_max: float | None,
+    pb_min: float | None,
+    pb_max: float | None,
+    volume_ratio_min: float | None,
+    volume_ratio_max: float | None,
+):
+    if keyword:
+        kw = f"%{keyword.strip()}%"
+        s = s.where(or_(Model.symbol.ilike(kw), Model.name.ilike(kw)))
+    if industry:
+        s = s.where(Model.industry == industry.strip())
+    if change_pct_min is not None:
+        s = s.where(Model.change_pct >= change_pct_min)
+    if change_pct_max is not None:
+        s = s.where(Model.change_pct <= change_pct_max)
+    if turnover_rate_min is not None:
+        s = s.where(Model.turnover_rate >= turnover_rate_min)
+    if turnover_rate_max is not None:
+        s = s.where(Model.turnover_rate <= turnover_rate_max)
+    cap_min = _cap_to_yuan(market_cap_min)
+    cap_max = _cap_to_yuan(market_cap_max)
+    if cap_min is not None:
+        s = s.where(Model.total_market_cap >= cap_min)
+    if cap_max is not None:
+        s = s.where(Model.total_market_cap <= cap_max)
+    if pe_min is not None:
+        s = s.where(Model.pe >= pe_min)
+    if pe_max is not None:
+        s = s.where(Model.pe <= pe_max)
+    if pb_min is not None:
+        s = s.where(Model.pb >= pb_min)
+    if pb_max is not None:
+        s = s.where(Model.pb <= pb_max)
+    if volume_ratio_min is not None:
+        s = s.where(Model.volume_ratio >= volume_ratio_min)
+    if volume_ratio_max is not None:
+        s = s.where(Model.volume_ratio <= volume_ratio_max)
+    return s
+
+
+async def _list_daily(
+    *,
+    trade_date: date,
+    keyword: str | None = None,
+    industry: str | None = None,
+    change_pct_min: float | None = None,
+    change_pct_max: float | None = None,
+    turnover_rate_min: float | None = None,
+    turnover_rate_max: float | None = None,
+    market_cap_min: float | None = None,
+    market_cap_max: float | None = None,
+    pe_min: float | None = None,
+    pe_max: float | None = None,
+    pb_min: float | None = None,
+    pb_max: float | None = None,
+    volume_ratio_min: float | None = None,
+    volume_ratio_max: float | None = None,
+    sort: str = "change_pct",
+    order: str = "desc",
+    page: int = 1,
+    size: int = 100,
+) -> dict[str, Any]:
+    sort_col = sort if sort in SORTABLE else "change_pct"
+    if sort_col == "latest":
+        sort_col = "close"
+    if sort_col == "snapshot_time":
+        sort_col = "trade_date"
+    if not hasattr(StockDaily, sort_col):
+        sort_col = "change_pct"
+    desc = (order or "desc").lower() != "asc"
+    page = max(1, page)
+    size = max(1, min(size, 500))
+    col = getattr(StockDaily, sort_col)
+
+    factory = get_session_factory()
+    async with factory() as db:
+        base = StockDaily.trade_date == trade_date
+        stmt = select(StockDaily).where(base)
+        count_stmt = select(func.count()).select_from(StockDaily).where(base)
+
+        def _apply(s):  # noqa: ANN001
+            return _apply_board_filters(
+                s,
+                Model=StockDaily,
+                keyword=keyword,
+                industry=industry,
+                change_pct_min=change_pct_min,
+                change_pct_max=change_pct_max,
+                turnover_rate_min=turnover_rate_min,
+                turnover_rate_max=turnover_rate_max,
+                market_cap_min=market_cap_min,
+                market_cap_max=market_cap_max,
+                pe_min=pe_min,
+                pe_max=pe_max,
+                pb_min=pb_min,
+                pb_max=pb_max,
+                volume_ratio_min=volume_ratio_min,
+                volume_ratio_max=volume_ratio_max,
+            )
+
+        stmt = _apply(stmt)
+        count_stmt = _apply(count_stmt)
+        total = int((await db.execute(count_stmt)).scalar_one() or 0)
+        stmt = stmt.order_by(col.desc().nullslast() if desc else col.asc().nullslast())
+        stmt = stmt.offset((page - 1) * size).limit(size)
+        rows = (await db.execute(stmt)).scalars().all()
+
+    label = f"{trade_date.isoformat()} 收盘"
+    return {
+        "items": [daily_to_dict(r) for r in rows],
+        "total": total,
+        "page": page,
+        "size": size,
+        "sort": sort_col,
+        "order": "desc" if desc else "asc",
+        "snapshot_time": f"{trade_date.isoformat()}T15:00:00+08:00",
+        "source": SOURCE_CLOSE,
+        "session_active": False,
+        "data_label": label,
+        "view_mode": "eod",
+        "as_of": trade_date.isoformat(),
+        "snapshot_count": total,
+        "last_refresh_error": None
+        if total > 0
+        else f"stock_daily 无 {trade_date.isoformat()} 收盘数据（需收盘快照任务写入）",
+    }
+
+
+async def list_trade_dates(*, limit: int = 60) -> dict[str, Any]:
+    limit = max(1, min(limit, 365))
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(StockDaily.trade_date, func.count())
+                .group_by(StockDaily.trade_date)
+                .order_by(StockDaily.trade_date.desc())
+                .limit(limit)
+            )
+        ).all()
+    return {
+        "items": [
+            {"trade_date": d.isoformat(), "count": int(c)} for d, c in rows if d is not None
+        ]
+    }
 
 def snapshot_to_dict(r: StockSnapshot) -> dict[str, Any]:
     return {
@@ -325,6 +733,31 @@ def snapshot_to_dict(r: StockSnapshot) -> dict[str, Any]:
     }
 
 
+def daily_to_dict(r: StockDaily) -> dict[str, Any]:
+    return {
+        "symbol": r.symbol,
+        "name": r.name,
+        "latest": r.close,
+        "close": r.close,
+        "change_pct": r.change_pct,
+        "volume": r.volume,
+        "turnover": r.turnover,
+        "turnover_rate": r.turnover_rate,
+        "volume_ratio": r.volume_ratio,
+        "pe": r.pe,
+        "pb": r.pb,
+        "total_market_cap": r.total_market_cap,
+        "circ_market_cap": r.circ_market_cap,
+        "industry": r.industry,
+        "trade_date": r.trade_date.isoformat() if r.trade_date else None,
+        "snapshot_time": f"{r.trade_date.isoformat()}T15:00:00+08:00" if r.trade_date else None,
+        "source": r.source,
+        "total_market_cap_yi": round(r.total_market_cap / 1e8, 2)
+        if r.total_market_cap is not None
+        else None,
+    }
+
+
 async def get_snapshot(symbol: str) -> dict[str, Any] | None:
     """Single-symbol lookup from stock_snapshots (no refresh stampede)."""
     code = "".join(c for c in (symbol or "") if c.isdigit())
@@ -342,28 +775,49 @@ async def get_snapshot(symbol: str) -> dict[str, Any] | None:
         return snapshot_to_dict(row) if row else None
 
 
-async def list_industries() -> dict[str, Any]:
-    await ensure_fresh()
+async def list_industries(*, as_of: str | date | None = None) -> dict[str, Any]:
+    td = _parse_as_of(as_of)
     factory = get_session_factory()
+    if td is None:
+        await ensure_fresh()
+        async with factory() as db:
+            rows = (
+                await db.execute(
+                    select(StockSnapshot.industry, func.count())
+                    .where(StockSnapshot.industry != "")
+                    .group_by(StockSnapshot.industry)
+                    .order_by(func.count().desc())
+                )
+            ).all()
+        meta = await get_snapshot_meta()
+        return {
+            "items": [{"industry": ind, "count": int(c)} for ind, c in rows if ind],
+            "snapshot_time": meta.get("snapshot_time"),
+            "source": meta.get("source"),
+            "as_of": None,
+            "view_mode": "live",
+        }
+
     async with factory() as db:
         rows = (
             await db.execute(
-                select(StockSnapshot.industry, func.count())
-                .where(StockSnapshot.industry != "")
-                .group_by(StockSnapshot.industry)
+                select(StockDaily.industry, func.count())
+                .where(StockDaily.trade_date == td, StockDaily.industry != "")
+                .group_by(StockDaily.industry)
                 .order_by(func.count().desc())
             )
         ).all()
-    meta = await get_snapshot_meta()
     return {
         "items": [{"industry": ind, "count": int(c)} for ind, c in rows if ind],
-        "snapshot_time": meta.get("snapshot_time"),
-        "source": meta.get("source"),
+        "snapshot_time": f"{td.isoformat()}T15:00:00+08:00",
+        "source": SOURCE_CLOSE,
+        "as_of": td.isoformat(),
+        "view_mode": "eod",
     }
 
 
 async def screen_async(filters: dict[str, Any], *, top_n: int = 20) -> dict[str, Any]:
-    """Filter latest snapshot; used by screen_stocks tool + API."""
+    """Filter latest snapshot or stock_daily (as_of); used by screen_stocks tool + API."""
     top_n = max(1, min(int(top_n or 20), 50))
     result = await list_stocks(
         keyword=filters.get("keyword"),
@@ -384,6 +838,7 @@ async def screen_async(filters: dict[str, Any], *, top_n: int = 20) -> dict[str,
         order=str(filters.get("order") or "desc"),
         page=1,
         size=top_n,
+        as_of=filters.get("as_of"),
     )
     items = result["items"]
     rules = _describe_rules(filters)
@@ -399,6 +854,8 @@ async def screen_async(filters: dict[str, Any], *, top_n: int = 20) -> dict[str,
         "source": result.get("source"),
         "session_active": result.get("session_active"),
         "data_label": result.get("data_label"),
+        "view_mode": result.get("view_mode"),
+        "as_of": result.get("as_of"),
     }
 
 

@@ -104,16 +104,24 @@ export function getChartTheme(t: DesignTokens = getTokens()) {
   return {
     backgroundColor: "transparent",
     textStyle: { color: t.text.primary, fontFamily: "IBM Plex Mono, monospace" },
+    legend: { textStyle: { color: t.text.muted } },
+    tooltip: {
+      backgroundColor: t.bg.elevated,
+      borderColor: t.border.line,
+      textStyle: { color: t.text.primary },
+    },
     grid: { borderColor: t.border.line },
     categoryAxis: {
       axisLine: { lineStyle: { color: t.border.line } },
+      axisTick: { lineStyle: { color: t.border.line } },
       axisLabel: { color: t.text.muted },
-      splitLine: { lineStyle: { color: t.border.line } },
+      splitLine: { show: false },
     },
     valueAxis: {
       axisLine: { lineStyle: { color: t.border.line } },
+      axisTick: { lineStyle: { color: t.border.line } },
       axisLabel: { color: t.text.muted },
-      splitLine: { lineStyle: { color: t.border.line } },
+      splitLine: { lineStyle: { color: t.border.line, opacity: 0.55 } },
     },
     color: [t.accent, t.info, t.up, t.down, t.warn],
   };

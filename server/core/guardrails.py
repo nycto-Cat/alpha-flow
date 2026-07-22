@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -10,6 +11,8 @@ from typing import Any, Literal
 from server.config import Settings, get_settings
 from server.core.model_provider import ModelProvider, ModelProviderError
 from server.core.tools import ToolResult
+
+logger = logging.getLogger("alphaflow.risk.gate")
 
 # Phrases that must never reach the user as investment solicitation
 BANNED_PHRASES = [
@@ -394,6 +397,10 @@ async def run_risk_gate(
 
     hard = [i for i in issues if i.severity == "veto"]
     if hard:
+        logger.warning(
+            "risk_gate veto: %s",
+            "; ".join(f"{x.code}:{x.message}" for x in hard[:5]),
+        )
         return GateResult(decision="veto", issues=issues, sanitized_text=sanitized)
 
     officer: dict[str, Any] = {"decision": "PASS", "reason": "skipped"}

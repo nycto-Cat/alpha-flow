@@ -16,9 +16,11 @@ from server.api.jobs import router as jobs_router
 from server.api.plugins import router as plugins_router
 from server.api.research import router as research_router
 from server.api.stocks import router as stocks_router
+from server.api.logs import router as logs_router
 from server.config import ConfigError, get_settings, reload_settings
 from server.core.model_provider import ModelProvider
 from server.core.roles import load_roles
+from server.logging_setup import setup_logging
 from server.plugins.registry import get_plugins
 from server.scheduler.manager import start_scheduler, stop_scheduler
 from server.storage.health import check_all_dependencies, init_all_storage, verify_dependencies_or_raise
@@ -26,6 +28,7 @@ from server.storage.health import check_all_dependencies, init_all_storage, veri
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    setup_logging()
     settings = reload_settings()
     try:
         await verify_dependencies_or_raise(settings)
@@ -64,6 +67,7 @@ app.include_router(jobs_router)
 app.include_router(plugins_router)
 app.include_router(research_router)
 app.include_router(stocks_router)
+app.include_router(logs_router)
 
 
 @app.get("/api/health")

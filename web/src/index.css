@@ -1,12 +1,11 @@
 @import "tailwindcss";
 
 /*
- * AlphaFlow design tokens — plan §8.1
- * 金融终端气质：深色、低饱和。多套深色变体，经 html[data-theme] 切换。
- * 预设：gold(暗金) | slate(石墨蓝灰) | moss(墨绿) | umber(暖棕)
+ * AlphaFlow design tokens — 6 dark + 4 light via html[data-theme]
+ * 涨跌红绿 / warn / info / fresh / stale 全主题固定语义色，不随主题漂移。
  */
 
-/* Shared structural tokens (not theme-tinted) */
+/* Shared structural tokens */
 @theme {
   --font-sans: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", "Segoe UI",
     system-ui, sans-serif;
@@ -22,7 +21,7 @@
   --sidebar-collapsed: 64px;
   --topbar-height: 56px;
 
-  /* Defaults = gold; overridden by [data-theme] below */
+  /* Defaults = gold */
   --color-base: #121110;
   --color-panel: #1a1815;
   --color-elevated: #232019;
@@ -31,6 +30,7 @@
   --color-muted: #8a8378;
   --color-accent: #c9a86a;
   --color-accent-dim: #6b5b3e;
+  /* Fixed financial semantics */
   --color-up: #c2453a;
   --color-down: #3e7a5e;
   --color-warn: #c98a2d;
@@ -40,7 +40,22 @@
   --color-down-source: #c2453a;
 }
 
-/* ── gold（暗金，默认） ── */
+/* Fixed semantic colors — never overridden per theme */
+:root {
+  --color-up: #c2453a;
+  --color-down: #3e7a5e;
+  --color-warn: #c98a2d;
+  --color-info: #5e7a8a;
+  --color-fresh: #3e7a5e;
+  --color-stale: #c98a2d;
+  --color-down-source: #c2453a;
+  --grain-opacity: 0.035;
+  --table-odd: var(--color-panel);
+  --table-even: color-mix(in srgb, var(--color-base) 55%, transparent);
+  --table-hover: color-mix(in srgb, var(--color-elevated) 70%, transparent);
+}
+
+/* ── 1. gold 暗金 Alpha Gold ── */
 :root,
 html[data-theme="gold"] {
   color-scheme: dark;
@@ -52,70 +67,145 @@ html[data-theme="gold"] {
   --color-muted: #8a8378;
   --color-accent: #c9a86a;
   --color-accent-dim: #6b5b3e;
-  --color-up: #c2453a;
-  --color-down: #3e7a5e;
-  --color-warn: #c98a2d;
-  --color-info: #5e7a8a;
-  --color-fresh: #3e7a5e;
-  --color-stale: #c98a2d;
-  --color-down-source: #c2453a;
 }
 
-/* ── slate（石墨蓝灰） ── */
+/* ── 2. slate 石墨蓝 ── */
 html[data-theme="slate"] {
-  --color-base: #0e1216;
-  --color-panel: #151a20;
-  --color-elevated: #1c232c;
-  --color-line: #2a3340;
-  --color-ink: #e4e8ed;
-  --color-muted: #7a8494;
-  --color-accent: #7a9bb8;
-  --color-accent-dim: #3d5166;
-  --color-up: #b84a42;
-  --color-down: #3d7a68;
-  --color-warn: #b8903a;
-  --color-info: #5a7a92;
-  --color-fresh: #3d7a68;
-  --color-stale: #b8903a;
-  --color-down-source: #b84a42;
+  color-scheme: dark;
+  --color-base: #0f141a;
+  --color-panel: #161d26;
+  --color-elevated: #1e2833;
+  --color-line: #2a3644;
+  --color-ink: #e6edf3;
+  --color-muted: #7d8da1;
+  --color-accent: #6e9fc4;
+  --color-accent-dim: #3d5a78;
 }
 
-/* ── moss（墨绿） ── */
+/* ── 3. evergreen 墨绿（兼容旧 moss） ── */
+html[data-theme="evergreen"],
 html[data-theme="moss"] {
-  --color-base: #0f1411;
-  --color-panel: #161c18;
-  --color-elevated: #1e2620;
-  --color-line: #2a332c;
-  --color-ink: #e6ebe6;
-  --color-muted: #7a8a7e;
-  --color-accent: #7a9e78;
-  --color-accent-dim: #3f5640;
-  --color-up: #b85048;
-  --color-down: #3e7a5e;
-  --color-warn: #b8903a;
-  --color-info: #5e7a6e;
-  --color-fresh: #3e7a5e;
-  --color-stale: #b8903a;
-  --color-down-source: #b85048;
+  color-scheme: dark;
+  --color-base: #101512;
+  --color-panel: #171e1a;
+  --color-elevated: #1f2823;
+  --color-line: #2b3831;
+  --color-ink: #e4ede7;
+  --color-muted: #7f938a;
+  --color-accent: #7fa88b;
+  --color-accent-dim: #456352;
 }
 
-/* ── umber（暖棕） ── */
+/* ── 4. umber 暖棕 ── */
 html[data-theme="umber"] {
-  --color-base: #14110e;
-  --color-panel: #1c1713;
-  --color-elevated: #262019;
-  --color-line: #3a3026;
-  --color-ink: #f0e8dc;
-  --color-muted: #9a8b78;
-  --color-accent: #c4895a;
-  --color-accent-dim: #6b4e35;
-  --color-up: #c2453a;
-  --color-down: #4a7a58;
-  --color-warn: #c98a2d;
-  --color-info: #7a6e5e;
-  --color-fresh: #4a7a58;
-  --color-stale: #c98a2d;
-  --color-down-source: #c2453a;
+  color-scheme: dark;
+  --color-base: #16110d;
+  --color-panel: #1f1813;
+  --color-elevated: #292018;
+  --color-line: #3a2c1f;
+  --color-ink: #f0e6d8;
+  --color-muted: #9a8670;
+  --color-accent: #c98a2d;
+  --color-accent-dim: #7a5418;
+}
+
+/* ── 5. nord 极光 ── */
+html[data-theme="nord"] {
+  color-scheme: dark;
+  --color-base: #1b222c;
+  --color-panel: #232b37;
+  --color-elevated: #2b3542;
+  --color-line: #3b4656;
+  --color-ink: #eceff4;
+  --color-muted: #8a97a8;
+  --color-accent: #88c0d0;
+  --color-accent-dim: #4a7080;
+}
+
+/* ── 6. tokyo 东京夜 ── */
+html[data-theme="tokyo"] {
+  color-scheme: dark;
+  --color-base: #14151f;
+  --color-panel: #1a1b27;
+  --color-elevated: #24263a;
+  --color-line: #343852;
+  --color-ink: #c0caf5;
+  --color-muted: #7a82b0;
+  --color-accent: #7aa2f7;
+  --color-accent-dim: #3d5a9e;
+}
+
+/* ── 7. daybreak 暖阳米白 ── */
+html[data-theme="daybreak"] {
+  color-scheme: light;
+  --color-base: #f7f4ee;
+  --color-panel: #ffffff;
+  --color-elevated: #f0ebe1;
+  --color-line: #e2dacb;
+  --color-ink: #3a352c;
+  --color-muted: #6f675c;
+  --color-accent: #a67c2e;
+  --color-accent-dim: #7a5c22;
+  --grain-opacity: 0.02;
+  --table-odd: #ffffff;
+  --table-even: #f0ebe1;
+  --table-hover: #e8e0d2;
+}
+
+/* ── 8. mist 青瓷 ── */
+html[data-theme="mist"] {
+  color-scheme: light;
+  --color-base: #f3f6f4;
+  --color-panel: #ffffff;
+  --color-elevated: #e9efeb;
+  --color-line: #d5e0d8;
+  --color-ink: #2e3a33;
+  --color-muted: #5a6b63;
+  --color-accent: #3e7a5e;
+  --color-accent-dim: #2a5540;
+  --grain-opacity: 0.02;
+  --table-odd: #ffffff;
+  --table-even: #e9efeb;
+  --table-hover: #dce6df;
+}
+
+/* ── 9. glacier 冷白 ── */
+html[data-theme="glacier"] {
+  color-scheme: light;
+  --color-base: #f5f7fa;
+  --color-panel: #ffffff;
+  --color-elevated: #ebeff4;
+  --color-line: #d8dfe8;
+  --color-ink: #2a3340;
+  --color-muted: #556575;
+  --color-accent: #4a6fa5;
+  --color-accent-dim: #2f4a70;
+  --grain-opacity: 0.02;
+  --table-odd: #ffffff;
+  --table-even: #ebeff4;
+  --table-hover: #dde4ee;
+}
+
+/* ── 10. peach 蜜桃 ── */
+html[data-theme="peach"] {
+  color-scheme: light;
+  --color-base: #faf3ef;
+  --color-panel: #ffffff;
+  --color-elevated: #f3e8e0;
+  --color-line: #e8d5c8;
+  --color-ink: #43332b;
+  --color-muted: #7a6156;
+  --color-accent: #c26e4a;
+  --color-accent-dim: #8a4a32;
+  --grain-opacity: 0.02;
+  --table-odd: #ffffff;
+  --table-even: #f3e8e0;
+  --table-hover: #ead9cd;
+}
+
+/* Light scheme: slightly stronger muted text for badges / banners */
+html[data-scheme="light"] {
+  --grain-opacity: 0.02;
 }
 
 @layer base {
@@ -136,14 +226,13 @@ html[data-theme="umber"] {
     -moz-osx-font-smoothing: grayscale;
   }
 
-  /* Subtle grain — atmosphere without purple glow */
   body::before {
     content: "";
     pointer-events: none;
     position: fixed;
     inset: 0;
     z-index: 0;
-    opacity: 0.035;
+    opacity: var(--grain-opacity, 0.035);
     background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
   }
 

@@ -365,10 +365,48 @@ async def job_stock_snapshot_refresh(job_id: str, **_kw: Any) -> dict[str, Any]:
         f"source={result.get('source')}"
     )
     if not result.get("ok"):
-        body = f"【全市场快照失败】{result.get('error')}"
+        err = str(result.get("error") or "refresh failed")
+        body = f"【全市场快照失败】{err}"
+        await append_run_log(
+            job_id,
+            status="error",
+            message=err[:4000],
+            detail={"error": err, "count": result.get("count") or 0},
+        )
     return await publish_proactive(
         job_id=job_id,
         title="行情快照刷新",
+        body=body,
+        role_id="data_analyst",
+    )
+
+
+async def job_close_snapshot(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """15:35 close board: force refresh + archive stock_daily (bypass session check)."""
+    from server.market import snapshots as snap
+
+    result = await snap.refresh_snapshots(force=True, archive_daily=True)
+    n = int(result.get("count") or 0)
+    archived = int(result.get("archived") or 0)
+    td = result.get("trade_date") or "—"
+    if not result.get("ok"):
+        err = str(result.get("error") or "close snapshot failed")
+        await append_run_log(
+            job_id,
+            status="error",
+            message=err[:4000],
+            detail=result,
+        )
+        return await publish_proactive(
+            job_id=job_id,
+            title="收盘快照失败",
+            body=f"【收盘快照失败】{err}",
+            role_id="data_analyst",
+        )
+    body = f"今日收盘快照 {n} 只（归档 stock_daily {archived} 行，交易日 {td}）"
+    return await publish_proactive(
+        job_id=job_id,
+        title="收盘快照",
         body=body,
         role_id="data_analyst",
     )
@@ -386,6 +424,7 @@ HANDLERS: dict[str, Any] = {
     "weekly_evolution": job_weekly_evolution,
     "macro_ingest": job_macro_ingest,
     "stock_snapshot_refresh": job_stock_snapshot_refresh,
+    "close_snapshot": job_close_snapshot,
     "custom": job_custom,
 }
 
@@ -478,6 +517,15 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "data_analyst",
         "handler": "stock_snapshot_refresh",
         "prompt": "交易时段每分钟刷新 akshare 全 A 快照",
+        "push_mode": "timeline_only",
+    },
+    {
+        "id": "builtin_close_snapshot",
+        "name": "收盘快照",
+        "cron": "35 15 * * mon-fri",
+        "role_id": "data_analyst",
+        "handler": "close_snapshot",
+        "prompt": "15:35 强制拉取全市场收盘快照并归档 stock_daily",
         "push_mode": "timeline_only",
     },
     {

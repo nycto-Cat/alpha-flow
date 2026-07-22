@@ -4,6 +4,7 @@ import { ChatPage } from "./pages/chat/ChatPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { FreshnessPage } from "./pages/FreshnessPage";
 import { JobsPage } from "./pages/JobsPage";
+import { LogsPage } from "./pages/LogsPage";
 import { MemoryPage } from "./pages/MemoryPage";
 import { PaperPage } from "./pages/PaperPage";
 import { PluginsPage } from "./pages/PluginsPage";
@@ -25,6 +26,7 @@ export default function App() {
           <Route path="research" element={<ResearchPage />} />
           <Route path="plugins" element={<PluginsPage />} />
           <Route path="jobs" element={<JobsPage />} />
+          <Route path="logs" element={<LogsPage />} />
           <Route path="freshness" element={<FreshnessPage />} />
           <Route path="stocks" element={<StocksPage />} />
           <Route path="stock/:symbol" element={<StockPage />} />

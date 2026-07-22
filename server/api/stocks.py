@@ -32,6 +32,7 @@ async def api_list_stocks(
     order: str = Query("desc"),
     page: int = Query(1, ge=1),
     size: int = Query(100, ge=1, le=500),
+    as_of: str | None = Query(None, description="YYYY-MM-DD for stock_daily EOD; omit for live snapshot"),
 ) -> dict[str, Any]:
     return await snap.list_stocks(
         keyword=keyword,
@@ -52,23 +53,29 @@ async def api_list_stocks(
         order=order,
         page=page,
         size=size,
+        as_of=as_of,
     )
 
 
+@router.get("/stocks/trade-dates")
+async def api_trade_dates(limit: int = Query(60, ge=1, le=365)) -> dict[str, Any]:
+    return await snap.list_trade_dates(limit=limit)
+
+
 @router.get("/stocks/industries")
-async def api_industries() -> dict[str, Any]:
-    return await snap.list_industries()
+async def api_industries(as_of: str | None = None) -> dict[str, Any]:
+    return await snap.list_industries(as_of=as_of)
 
 
 @router.post("/stocks/refresh")
-async def api_refresh_stocks() -> dict[str, Any]:
-    return await snap.refresh_snapshots(force=True)
+async def api_refresh_stocks(archive: bool = Query(False)) -> dict[str, Any]:
+    return await snap.refresh_snapshots(force=True, archive_daily=archive)
 
 
 @router.get("/stocks/{symbol}/overview")
 async def api_stock_overview(symbol: str) -> dict[str, Any]:
     """Aggregate quote / kline / indicators / financials / cards / cases / graph / news."""
-    if not symbol or symbol in ("industries", "refresh"):
+    if not symbol or symbol in ("industries", "refresh", "trade-dates"):
         raise HTTPException(404, "not found")
     try:
         return await overview_svc.build_overview(symbol)

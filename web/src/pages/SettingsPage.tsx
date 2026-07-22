@@ -2,11 +2,54 @@ import { useEffect, useState } from "react";
 import { Badge, Button, Card, CardHeader } from "../components/ui";
 import {
   applyTheme,
+  DARK_THEME_IDS,
   getStoredTheme,
-  THEME_IDS,
+  LIGHT_THEME_IDS,
   THEME_PRESETS,
   type ThemeId,
 } from "../styles/theme";
+
+function ThemeCard({
+  id,
+  active,
+  onSelect,
+}: {
+  id: ThemeId;
+  active: boolean;
+  onSelect: (id: ThemeId) => void;
+}) {
+  const preset = THEME_PRESETS[id];
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(id)}
+      className={[
+        "rounded-[8px] border p-3 text-left transition-colors duration-150",
+        active ? "border-accent bg-elevated" : "border-line bg-panel hover:border-accent-dim",
+      ].join(" ")}
+    >
+      <div className="mb-2 flex h-7 overflow-hidden rounded-[4px] border border-line">
+        {preset.palette.map((c) => (
+          <span key={c} className="flex-1" style={{ backgroundColor: c }} aria-hidden />
+        ))}
+      </div>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[13px] font-medium text-ink">{preset.label}</span>
+        <span
+          className="h-2.5 w-2.5 shrink-0 rounded-sm border border-line"
+          style={{ backgroundColor: preset.swatch }}
+          aria-hidden
+        />
+      </div>
+      <p className="mt-1 text-[11px] text-muted">{preset.description}</p>
+      {active ? (
+        <p className="mt-1.5 text-[11px] text-accent">当前使用</p>
+      ) : (
+        <p className="mt-1.5 text-[11px] text-muted">点击切换</p>
+      )}
+    </button>
+  );
+}
 
 export function SettingsPage() {
   const [theme, setTheme] = useState<ThemeId>(() => getStoredTheme());
@@ -36,55 +79,41 @@ export function SettingsPage() {
   };
 
   return (
-    <div className="mx-auto max-w-3xl space-y-6">
+    <div className="mx-auto max-w-4xl space-y-6">
       <div>
         <h1 className="text-page font-semibold text-ink">设置</h1>
         <p className="mt-1 text-[13px] text-muted">外观与本地偏好；主题即时生效并写入本机。</p>
       </div>
 
       <section className="space-y-3">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-[13px] font-semibold uppercase tracking-[0.05em] text-muted">
             外观
           </h2>
-          <Badge tone="muted">深色系</Badge>
+          <Badge tone="muted">10 套</Badge>
         </div>
         <p className="text-[13px] text-muted">
-          四套金融终端深色变体。不提供亮色主题，避免行情屏眩光。
+          6 深色 + 4 浅色。涨跌红绿全主题固定；切换后图表立即跟随。
         </p>
-        <div className="grid gap-3 sm:grid-cols-2">
-          {THEME_IDS.map((id) => {
-            const preset = THEME_PRESETS[id];
-            const active = theme === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => selectTheme(id)}
-                className={[
-                  "rounded-[8px] border p-4 text-left transition-colors duration-150",
-                  active
-                    ? "border-accent bg-elevated"
-                    : "border-line bg-panel hover:border-accent-dim",
-                ].join(" ")}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[14px] font-medium text-ink">{preset.label}</span>
-                  <span
-                    className="h-3 w-3 rounded-sm"
-                    style={{ backgroundColor: preset.swatch }}
-                    aria-hidden
-                  />
-                </div>
-                <p className="mt-1 text-[12px] text-muted">{preset.description}</p>
-                {active ? (
-                  <p className="mt-2 text-[11px] text-accent">当前使用</p>
-                ) : (
-                  <p className="mt-2 text-[11px] text-muted">点击切换</p>
-                )}
-              </button>
-            );
-          })}
+
+        <div className="flex items-center gap-2 pt-1">
+          <h3 className="text-[12px] font-semibold text-ink">深色</h3>
+          <Badge tone="info">Dark</Badge>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {DARK_THEME_IDS.map((id) => (
+            <ThemeCard key={id} id={id} active={theme === id} onSelect={selectTheme} />
+          ))}
+        </div>
+
+        <div className="flex items-center gap-2 pt-3">
+          <h3 className="text-[12px] font-semibold text-ink">浅色</h3>
+          <Badge tone="fresh">Light</Badge>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {LIGHT_THEME_IDS.map((id) => (
+            <ThemeCard key={id} id={id} active={theme === id} onSelect={selectTheme} />
+          ))}
         </div>
       </section>
 
@@ -113,7 +142,7 @@ export function SettingsPage() {
             )}
           </div>
           <p className="text-[12px] text-muted">
-            修改请编辑服务端 <code className="text-accent">.env</code> 后重启 API。当前关闭时界面不显示「演示数据」Banner（除非本轮仍命中 demo 源）。
+            修改请编辑服务端 <code className="text-accent">.env</code> 后重启 API。
           </p>
         </div>
       </Card>
@@ -121,7 +150,7 @@ export function SettingsPage() {
       <Card>
         <CardHeader title="其它" />
         <p className="px-4 pb-4 text-[13px] text-muted">
-          模型密钥、插件环境变量等请通过服务端 `.env` 与「插件」页管理。
+          模型密钥、插件环境变量等请通过服务端 <code className="text-accent">.env</code> 与「插件」页管理。
         </p>
         <div className="border-t border-line px-4 py-3">
           <Button

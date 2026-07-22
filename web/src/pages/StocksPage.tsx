@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   Badge,
+  Banner,
   Button,
   DemoDataBanner,
   Table,
@@ -84,9 +85,17 @@ export function StocksPage() {
     source: string;
     session_active?: boolean;
     data_label?: string;
+    snapshot_count?: number;
+    view_mode?: string;
+    as_of?: string | null;
   }>({ snapshot_time: null, source: "" });
+  const [asOf, setAsOf] = useState<string>(""); // "" = live
+  const [tradeDates, setTradeDates] = useState<{ trade_date: string; count: number }[]>([]);
   const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastRefreshError, setLastRefreshError] = useState<string | null>(null);
+  const [showTips, setShowTips] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [agentPrompt, setAgentPrompt] = useState(
     "帮我找市值100亿以下、今天涨幅大于5%、PE小于30的股票",
@@ -102,10 +111,18 @@ export function StocksPage() {
   }, [activeChips]);
 
   const loadIndustries = useCallback(async () => {
-    const res = await fetch("/api/stocks/industries");
+    const qs = asOf ? `?as_of=${encodeURIComponent(asOf)}` : "";
+    const res = await fetch(`/api/stocks/industries${qs}`);
     if (!res.ok) return;
     const data = await res.json();
     setIndustries(data.items || []);
+  }, [asOf]);
+
+  const loadTradeDates = useCallback(async () => {
+    const res = await fetch("/api/stocks/trade-dates?limit=60");
+    if (!res.ok) return;
+    const data = await res.json();
+    setTradeDates(data.items || []);
   }, []);
 
   const load = useCallback(async () => {
@@ -119,6 +136,7 @@ export function StocksPage() {
       qs.set("order", order);
       if (keyword.trim()) qs.set("keyword", keyword.trim());
       if (industry) qs.set("industry", industry);
+      if (asOf) qs.set("as_of", asOf);
       for (const [k, v] of Object.entries(chipFilters)) {
         qs.set(k, String(v));
       }
@@ -132,18 +150,54 @@ export function StocksPage() {
         source: data.source,
         session_active: data.session_active,
         data_label: data.data_label,
+        snapshot_count: data.snapshot_count,
+        view_mode: data.view_mode,
+        as_of: data.as_of,
       });
+      setLastRefreshError(
+        typeof data.last_refresh_error === "string" && data.last_refresh_error
+          ? data.last_refresh_error
+          : null,
+      );
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setItems([]);
+      setLastRefreshError(null);
     } finally {
       setLoading(false);
     }
-  }, [page, size, sort, order, keyword, industry, chipFilters]);
+  }, [page, size, sort, order, keyword, industry, chipFilters, asOf]);
+
+  const manualRefresh = useCallback(async () => {
+    setRefreshing(true);
+    setShowTips(false);
+    try {
+      const res = await fetch("/api/stocks/refresh", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) {
+        const reason =
+          (typeof data.error === "string" && data.error) ||
+          (typeof data.detail === "string" && data.detail) ||
+          `HTTP ${res.status}`;
+        setLastRefreshError(reason);
+        setError(null);
+      }
+      await load();
+      await loadTradeDates();
+    } catch (e) {
+      setLastRefreshError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRefreshing(false);
+    }
+  }, [load, loadTradeDates]);
 
   useEffect(() => {
     void loadIndustries();
   }, [loadIndustries]);
+
+  useEffect(() => {
+    void loadTradeDates();
+  }, [loadTradeDates]);
 
   useEffect(() => {
     void load();
@@ -213,15 +267,23 @@ export function StocksPage() {
   };
 
   const pages = Math.max(1, Math.ceil(total / size));
-    const asofBadge = (() => {
-      if (!meta.snapshot_time) return "数据截至 —";
-      const d = new Date(meta.snapshot_time);
-      if (Number.isNaN(d.getTime())) return formatDataAsOf(meta.snapshot_time);
-      const hh = String(d.getHours()).padStart(2, "0");
-      const mi = String(d.getMinutes()).padStart(2, "0");
-      const ss = String(d.getSeconds()).padStart(2, "0");
-      return `数据截至 ${hh}:${mi}:${ss}`;
-    })();
+  const asofBadge = (() => {
+    if (!meta.snapshot_time) return "数据截至 —";
+    const d = new Date(meta.snapshot_time);
+    if (Number.isNaN(d.getTime())) return formatDataAsOf(meta.snapshot_time);
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mi = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    return `数据截至 ${hh}:${mi}:${ss}`;
+  })();
+  const sourceBadge = (() => {
+    const s = meta.source || "";
+    if (!s || asOf) return null;
+    if (s.includes("sina")) return { label: "来源·新浪", tone: "warn" as const };
+    if (s.includes("spot_em")) return { label: "来源·东财", tone: "info" as const };
+    if (s.startsWith("alphaflow.demo")) return { label: "来源·演示", tone: "muted" as const };
+    return { label: `来源·${s}`, tone: "muted" as const };
+  })();
 
   return (
     <div className="mx-auto flex max-w-[1400px] flex-col gap-4 lg:flex-row">
@@ -234,19 +296,125 @@ export function StocksPage() {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Badge tone={meta.session_active ? "fresh" : "warn"}>
-              {meta.data_label || (meta.session_active ? "交易时段实时" : "最近收盘数据")}
+            <Badge tone={asOf || meta.view_mode === "eod" ? "warn" : meta.session_active ? "fresh" : "info"}>
+              {asOf
+                ? `${asOf} 收盘`
+                : meta.data_label || "实时快照"}
             </Badge>
-            <Badge tone="muted">{asofBadge}</Badge>
-            <Button variant="secondary" size="sm" onClick={() => void load()} disabled={loading}>
-              {loading ? "加载中…" : "刷新"}
+            <select
+              value={asOf}
+              onChange={(e) => {
+                setAsOf(e.target.value);
+                setPage(1);
+              }}
+              className="rounded-[8px] border border-line bg-elevated px-2 py-1 text-[12px] text-ink"
+              title="日期回看"
+            >
+              <option value="">实时快照（最新）</option>
+              {tradeDates.map((d) => (
+                <option key={d.trade_date} value={d.trade_date}>
+                  {d.trade_date} 收盘（{d.count}）
+                </option>
+              ))}
+            </select>
+            {!asOf ? <Badge tone="muted">{asofBadge}</Badge> : null}
+            {sourceBadge ? (
+              <Badge tone={sourceBadge.tone} title={meta.source}>
+                {sourceBadge.label}
+              </Badge>
+            ) : null}
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => void manualRefresh()}
+              disabled={loading || refreshing || !!asOf}
+              title={asOf ? "历史收盘不可刷新；请切回实时快照" : undefined}
+            >
+              {refreshing ? "刷新中…" : loading ? "加载中…" : "手动刷新"}
             </Button>
           </div>
         </div>
 
-        {!meta.session_active && meta.snapshot_time ? (
+        {asOf ? (
+          <p className="rounded-[8px] border border-accent-dim/40 bg-elevated px-3 py-2 text-[12px] text-ink">
+            当前查看：<span className="font-num text-accent">{asOf} 收盘</span>
+            （stock_daily 全市场归档）。切换下拉框可回「实时快照」。
+          </p>
+        ) : !meta.session_active && meta.snapshot_time ? (
           <p className="rounded-[8px] border border-warn/30 bg-warn/10 px-3 py-2 text-[12px] text-warn">
-            当前为非交易时段，展示最近收盘快照（{asofBadge}）。
+            当前为非交易时段，展示<strong className="mx-1">实时快照</strong>
+            （内容为最近收盘板，{asofBadge}）。
+          </p>
+        ) : null}
+
+        {loading && items.length === 0 && !refreshing ? (
+          <p className="rounded-[8px] border border-info/30 bg-info/10 px-3 py-2 text-[13px] text-info">
+            正在加载行情快照（首次可能触发全市场刷新）…
+          </p>
+        ) : null}
+
+        {error || (items.length === 0 && lastRefreshError && !loading && !refreshing) ? (
+          <Banner
+            tone="up"
+            action={
+              <div className="flex shrink-0 flex-col items-end gap-1.5 sm:flex-row">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={refreshing || loading}
+                  onClick={() => void manualRefresh()}
+                >
+                  {refreshing ? "刷新中…" : "手动刷新"}
+                </Button>
+                <Link
+                  to="/logs?file=scheduler.log"
+                  className="inline-flex items-center rounded-[8px] border border-line px-2.5 py-1 text-[12px] text-accent hover:border-accent-dim"
+                >
+                  查看快照日志
+                </Link>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setShowTips((v) => !v)}
+                >
+                  {showTips ? "收起排查建议" : "查看排查建议"}
+                </Button>
+              </div>
+            }
+          >
+            <p className="font-medium text-up">
+              行情数据加载失败：{error || lastRefreshError}
+            </p>
+            {showTips ? (
+              <ul className="mt-2 list-disc space-y-1 pl-4 text-[12px] text-ink/90">
+                <li>
+                  优先检查本机能否访问东方财富 <code className="font-num">push2*.eastmoney.com</code>
+                  （出现 RemoteDisconnected / ProxyError 时，多半是代理工具 TUN
+                  模式劫持：请关闭 TUN 或给行情域名配直连；系统会自动降级新浪源）
+                </li>
+                <li>确认 PostgreSQL 可用，且 <code className="font-num">stock_snapshots</code> 表存在</li>
+                <li>
+                  表结构异常时执行{" "}
+                  <code className="font-num text-accent">uv run --no-sync alembic upgrade head</code>
+                </li>
+                <li>
+                  依赖损坏时执行 <code className="font-num text-accent">uv sync --link-mode=copy</code>
+                  ，再用 <code className="font-num text-accent">uv run --no-sync alphaflow restart</code>
+                </li>
+              </ul>
+            ) : null}
+          </Banner>
+        ) : null}
+
+        {!loading && !refreshing && items.length === 0 && !error && !lastRefreshError ? (
+          <p className="rounded-[8px] border border-line bg-panel py-12 text-center text-[13px] text-muted">
+            无匹配结果。放宽筛选条件，或等待快照首次入库。
+          </p>
+        ) : null}
+
+        {refreshing ? (
+          <p className="rounded-[8px] border border-info/30 bg-info/10 px-3 py-2 text-[13px] text-info">
+            正在强制刷新全市场快照，完成后将自动重载列表…
           </p>
         ) : null}
 
@@ -304,24 +472,7 @@ export function StocksPage() {
           </div>
         </div>
 
-        {error ? (
-          <p className="rounded-[8px] border border-up/30 bg-up/10 px-3 py-2 text-[13px] text-up">
-            数据未接入或加载失败：{error}
-            <button
-              type="button"
-              className="ml-2 text-accent underline"
-              onClick={() => void fetch("/api/stocks/refresh", { method: "POST" }).then(() => load())}
-            >
-              强制刷新快照
-            </button>
-          </p>
-        ) : null}
-
-        {!loading && items.length === 0 && !error ? (
-          <p className="rounded-[8px] border border-line bg-panel py-12 text-center text-[13px] text-muted">
-            无匹配结果。放宽筛选条件，或等待快照首次入库。
-          </p>
-        ) : null}
+        {meta.source?.startsWith("alphaflow.demo") ? <DemoDataBanner /> : null}
 
         <div className="overflow-x-auto rounded-[8px] border border-line bg-panel">
           <Table>

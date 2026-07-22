@@ -11,6 +11,7 @@ const NAV: { to: string; label: string; end?: boolean }[] = [
   { to: "/paper", label: "模拟盘" },
   { to: "/plugins", label: "插件" },
   { to: "/jobs", label: "任务" },
+  { to: "/logs", label: "日志" },
   { to: "/settings", label: "设置" },
 ];
 
