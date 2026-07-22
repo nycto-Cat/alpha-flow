@@ -36,18 +36,19 @@ _LAST_ERROR: dict[str, str] = {}
 # Spot board cache: {key: (fetched_at_monotonic, dataframe)}
 _SPOT_CACHE: dict[str, tuple[float, pd.DataFrame]] = {}
 
-# Multi-source failover — EM primary → Sina backup
+# Multi-source failover — EM → Tencent → Sina
 SOURCE_SPOT_EM = "akshare.spot_em"
+SOURCE_SPOT_TX = "akshare.spot_tx"
 SOURCE_SPOT_SINA = "akshare.spot_sina"
 _SPOT_SOURCE: str = SOURCE_SPOT_EM
+_SPOT_FAILOVER_KEY = "spot_board"
 
 _PRIMARY_TIMEOUT_S = 15.0
+_TX_TIMEOUT_S = 45.0
 _BACKUP_TIMEOUT_S = 60.0
 _PRIMARY_FAIL_THRESHOLD = 3
 _PRIMARY_COOLDOWN_S = 30 * 60
 
-_primary_fail_count = 0
-_primary_skip_until_mono = 0.0
 _source_last_error: dict[str, str] = {}
 
 MONTHS = 24
@@ -65,16 +66,25 @@ def clear_spot_board_cache() -> None:
 
 def spot_failover_status() -> dict[str, Any]:
     """In-memory failover counters (for logs / diagnostics)."""
-    now_m = time.monotonic()
-    skip_left = max(0.0, _primary_skip_until_mono - now_m)
+    from server.market.failover import failover_status
+
+    fo = failover_status(_SPOT_FAILOVER_KEY)
+    sources = fo.get("sources") or {}
+    em = sources.get("em") or {}
     return {
         "source": _SPOT_SOURCE,
         "primary": SOURCE_SPOT_EM,
-        "backup": SOURCE_SPOT_SINA,
-        "primary_fail_count": _primary_fail_count,
-        "primary_cooldown_remaining_s": round(skip_left, 1),
-        "primary_skipped": skip_left > 0,
+        "chain": [SOURCE_SPOT_EM, SOURCE_SPOT_TX, SOURCE_SPOT_SINA],
+        "backup": SOURCE_SPOT_TX,
+        "tertiary": SOURCE_SPOT_SINA,
+        "primary_fail_count": em.get("fail_count", fo.get("fail_count", 0)),
+        "primary_cooldown_remaining_s": em.get(
+            "cooldown_remaining_s", fo.get("cooldown_remaining_s", 0)
+        ),
+        "primary_skipped": bool(em.get("skipped", fo.get("skipped"))),
+        "sources": sources,
         "last_errors": dict(_source_last_error),
+        "last_source": fo.get("last_source") or _SPOT_SOURCE,
     }
 
 
@@ -509,34 +519,6 @@ def _record_source_error(source: str, exc: BaseException) -> None:
     logger.warning("spot source %s failed: %s", source, msg)
 
 
-def _note_primary_failure() -> None:
-    global _primary_fail_count, _primary_skip_until_mono
-    _primary_fail_count += 1
-    if _primary_fail_count >= _PRIMARY_FAIL_THRESHOLD:
-        _primary_skip_until_mono = time.monotonic() + _PRIMARY_COOLDOWN_S
-        logger.warning(
-            "primary spot source %s failed %d times — skip for %.0fs, use backup",
-            SOURCE_SPOT_EM,
-            _primary_fail_count,
-            _PRIMARY_COOLDOWN_S,
-        )
-
-
-def _note_primary_success(*, recovered_from_degraded: bool = False) -> None:
-    global _primary_fail_count, _primary_skip_until_mono
-    _primary_fail_count = 0
-    _primary_skip_until_mono = 0.0
-    _source_last_error.pop(SOURCE_SPOT_EM, None)
-    if recovered_from_degraded:
-        msg = f"已恢复首选源 {SOURCE_SPOT_EM}"
-        logger.info("%s", msg)
-        logging.getLogger("alphaflow.scheduler").info("%s", msg)
-
-
-def _primary_in_cooldown() -> bool:
-    return time.monotonic() < _primary_skip_until_mono
-
-
 def _compose_all_sources_failed(errors: dict[str, str]) -> str:
     parts = [f"{src}: {err}" for src, err in errors.items()]
     detail = "；".join(parts) if parts else "unknown"
@@ -544,115 +526,67 @@ def _compose_all_sources_failed(errors: dict[str, str]) -> str:
     if any(_looks_like_proxy_tun(e) for e in errors.values()):
         hint = (
             "。疑似代理 TUN 模式劫持，请关闭代理工具 TUN 模式或配置直连规则"
-            "（push2*.eastmoney.com / 新浪行情域名）"
+            "（push2*.eastmoney.com / qt.gtimg.cn / 新浪行情域名）"
         )
     return f"全 A 快照全部数据源失败：{detail}{hint}"
 
 
+def _fetch_spot_tx() -> pd.DataFrame:
+    from server.market.spot_tencent import fetch_spot_tencent_board
+
+    return fetch_spot_tencent_board()
+
+
 def _pull_spot_board_failover() -> tuple[pd.DataFrame, str]:
     """
-    EM (15s) → Sina (60s). After 3 consecutive EM failures, skip EM for 30min
-    then auto-probe EM again.
+    EM (15s) → Tencent (45s) → Sina (60s).
+    Each source: independent fail count + 30min cooldown / probe.
     """
     global _SPOT_SOURCE
 
-    errors: dict[str, str] = {}
-    skip_primary = _primary_in_cooldown()
-    prev_source = _SPOT_SOURCE
-    was_degraded = (
-        skip_primary
-        or prev_source == SOURCE_SPOT_SINA
-        or _primary_fail_count > 0
-    )
+    from server.market.failover import SourceSpec, run_chain
+    from server.market.spot_tencent import remember_universe_codes
 
-    if skip_primary:
-        logger.info(
-            "spot primary in cooldown (%.0fs left) — try backup %s first",
-            max(0.0, _primary_skip_until_mono - time.monotonic()),
-            SOURCE_SPOT_SINA,
-        )
-    else:
-        t_em = time.monotonic()
-        try:
-            df = _run_with_timeout(
-                _fetch_spot_em,
-                _PRIMARY_TIMEOUT_S,
-                label=SOURCE_SPOT_EM,
-            )
-            _note_primary_success(recovered_from_degraded=was_degraded)
-            _SPOT_SOURCE = SOURCE_SPOT_EM
-            elapsed_em = time.monotonic() - t_em
-            logger.info("spot board via %s rows=%d", SOURCE_SPOT_EM, len(df))
-            logging.getLogger("alphaflow.scheduler").info(
-                "spot source %s success rows=%d elapsed=%.1fs",
-                SOURCE_SPOT_EM,
-                len(df),
-                elapsed_em,
-            )
-            return df, SOURCE_SPOT_EM
-        except Exception as exc:  # noqa: BLE001
-            _record_source_error(SOURCE_SPOT_EM, exc)
-            errors[SOURCE_SPOT_EM] = _source_last_error[SOURCE_SPOT_EM]
-            _note_primary_failure()
-            logging.getLogger("alphaflow.scheduler").info(
-                "spot source %s failed elapsed=%.1fs error=%s",
-                SOURCE_SPOT_EM,
-                time.monotonic() - t_em,
-                _source_last_error.get(SOURCE_SPOT_EM, str(exc))[:200],
-            )
-
-    t_sina = time.monotonic()
+    t0 = time.monotonic()
     try:
-        df = _run_with_timeout(
-            _fetch_spot_sina,
-            _BACKUP_TIMEOUT_S,
-            label=SOURCE_SPOT_SINA,
+        df, tag = run_chain(
+            _SPOT_FAILOVER_KEY,
+            [
+                SourceSpec("em", SOURCE_SPOT_EM, _PRIMARY_TIMEOUT_S, _fetch_spot_em),
+                SourceSpec("tx", SOURCE_SPOT_TX, _TX_TIMEOUT_S, _fetch_spot_tx),
+                SourceSpec("sina", SOURCE_SPOT_SINA, _BACKUP_TIMEOUT_S, _fetch_spot_sina),
+            ],
+            fail_threshold=_PRIMARY_FAIL_THRESHOLD,
+            cooldown_s=_PRIMARY_COOLDOWN_S,
+            per_source_cooldown=True,
         )
-        _source_last_error.pop(SOURCE_SPOT_SINA, None)
-        _SPOT_SOURCE = SOURCE_SPOT_SINA
-        logger.info(
-            "spot board via %s rows=%d (primary_fails=%d cooldown=%s)",
-            SOURCE_SPOT_SINA,
-            len(df),
-            _primary_fail_count,
-            _primary_in_cooldown(),
-        )
-        # detailed success already logged inside _fetch_spot_sina; reinforce failover timing
-        logging.getLogger("alphaflow.scheduler").info(
-            "spot failover chose %s rows=%d elapsed=%.1fs",
-            SOURCE_SPOT_SINA,
-            len(df),
-            time.monotonic() - t_sina,
-        )
-        return df, SOURCE_SPOT_SINA
-    except Exception as exc:  # noqa: BLE001
-        _record_source_error(SOURCE_SPOT_SINA, exc)
-        errors[SOURCE_SPOT_SINA] = _source_last_error[SOURCE_SPOT_SINA]
-        logging.getLogger("alphaflow.scheduler").info(
-            "spot source %s failed elapsed=%.1fs error=%s",
-            SOURCE_SPOT_SINA,
-            time.monotonic() - t_sina,
-            _source_last_error.get(SOURCE_SPOT_SINA, str(exc))[:200],
-        )
+    except RuntimeError as exc:
+        # Mirror errors into _source_last_error for diagnostics
+        text = str(exc)
+        for src in (SOURCE_SPOT_EM, SOURCE_SPOT_TX, SOURCE_SPOT_SINA):
+            if src in text and src not in _source_last_error:
+                _source_last_error[src] = text[:300]
+        raise RuntimeError(
+            _compose_all_sources_failed(dict(_source_last_error) or {"all": text})
+        ) from exc
 
-    # If we skipped primary due to cooldown and backup also failed, still try a
-    # last-ditch primary probe so a total outage surfaces both errors.
-    if skip_primary and SOURCE_SPOT_EM not in errors:
-        try:
-            df = _run_with_timeout(
-                _fetch_spot_em,
-                _PRIMARY_TIMEOUT_S,
-                label=SOURCE_SPOT_EM,
-            )
-            _note_primary_success(recovered_from_degraded=True)
-            _SPOT_SOURCE = SOURCE_SPOT_EM
-            return df, SOURCE_SPOT_EM
-        except Exception as exc:  # noqa: BLE001
-            _record_source_error(SOURCE_SPOT_EM, exc)
-            errors[SOURCE_SPOT_EM] = _source_last_error[SOURCE_SPOT_EM]
-            _note_primary_failure()
-
-    raise RuntimeError(_compose_all_sources_failed(errors or dict(_source_last_error)))
+    _SPOT_SOURCE = tag
+    _source_last_error.pop(tag, None)
+    if "代码" in df.columns:
+        remember_universe_codes(df["代码"].astype(str).tolist())
+    logger.info(
+        "spot board via %s rows=%d elapsed=%.1fs",
+        tag,
+        len(df),
+        time.monotonic() - t0,
+    )
+    logging.getLogger("alphaflow.scheduler").info(
+        "spot failover chose %s rows=%d elapsed=%.1fs",
+        tag,
+        len(df),
+        time.monotonic() - t0,
+    )
+    return df, tag
 
 
 def _get_spot_board() -> pd.DataFrame:

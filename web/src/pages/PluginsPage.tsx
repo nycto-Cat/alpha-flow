@@ -123,10 +123,17 @@ export function PluginsPage() {
                       <p className="mt-1 text-[12px] text-ink">
                         状态 {p.freshness?.status || "—"}
                         {p.freshness?.last_data_asof
-                          ? ` · 截至 ${String(p.freshness.last_data_asof).slice(0, 19)}`
+                          ? ` · 截至 ${String(p.freshness.last_data_asof).slice(0, 10)}`
                           : ""}
                       </p>
-                      <p className="text-[11px] text-muted">{p.freshness?.detail}</p>
+                      <p
+                        className={[
+                          "text-[11px]",
+                          p.name === "qlib_bridge" ? "text-accent" : "text-muted",
+                        ].join(" ")}
+                      >
+                        {p.freshness?.detail}
+                      </p>
                     </div>
                     <div className="flex items-center gap-2 pt-1">
                       <Button

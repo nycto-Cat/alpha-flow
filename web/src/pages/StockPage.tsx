@@ -95,6 +95,7 @@ function sourceLabel(src?: string | null): string | null {
   if (!src) return null;
   const s = src.toLowerCase();
   if (s.includes("timeout")) return "超时";
+  if (s.includes("qlib") || s.includes("local")) return "qlib本地";
   if (s.includes("tencent") || s.includes("gtimg") || s.includes("kline.tx") || s.includes(".tx")) {
     return "腾讯";
   }
@@ -157,13 +158,17 @@ export function StockPage() {
   const [ov, setOv] = useState<Overview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [klineSource, setKlineSource] = useState<"live" | "qlib">("live");
 
   const load = useCallback(async () => {
     if (!symbol) return;
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/stocks/${encodeURIComponent(symbol)}/overview`);
+      const qs = new URLSearchParams({ kline_source: klineSource });
+      const res = await fetch(
+        `/api/stocks/${encodeURIComponent(symbol)}/overview?${qs.toString()}`,
+      );
       if (!res.ok) throw new Error(await res.text());
       setOv(await res.json());
     } catch (e) {
@@ -171,7 +176,7 @@ export function StockPage() {
     } finally {
       setLoading(false);
     }
-  }, [symbol]);
+  }, [symbol, klineSource]);
 
   useEffect(() => {
     void load();
@@ -504,6 +509,29 @@ export function StockPage() {
               subtitle={ov?.kline?.source || "query_kline"}
               action={
                 <div className="flex items-center gap-1.5">
+                  <div className="flex overflow-hidden rounded-[6px] border border-line text-[11px]">
+                    <button
+                      type="button"
+                      className={[
+                        "px-2 py-0.5",
+                        klineSource === "live" ? "bg-elevated text-accent" : "text-muted",
+                      ].join(" ")}
+                      onClick={() => setKlineSource("live")}
+                    >
+                      实时源
+                    </button>
+                    <button
+                      type="button"
+                      className={[
+                        "border-l border-line px-2 py-0.5",
+                        klineSource === "qlib" ? "bg-elevated text-accent" : "text-muted",
+                      ].join(" ")}
+                      title="使用本地 Qlib 二进制（断网可用）"
+                      onClick={() => setKlineSource("qlib")}
+                    >
+                      qlib 本地
+                    </button>
+                  </div>
                   <SourceBadge source={ov?.kline?.source} />
                   <Badge tone="muted">{formatDataAsOf(ov?.kline?.data_asof)}</Badge>
                 </div>

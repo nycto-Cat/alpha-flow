@@ -1,0 +1,373 @@
+2026-07-22 19:00:37 [INFO] alphaflow.scheduler: logging configured → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 19:16:20 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 19:16:21 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 19:16:21 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 19:16:21 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 19:16:21 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 19:16:21 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 19:16:21 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 19:16:21 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 19:16:21 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 19:16:21 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 19:16:21 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 19:16:21 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 19:16:21 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 19:17:16 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 19:17:17 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 19:17:17 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:17:35 [ERROR] alphaflow.scheduler: snapshot refresh failed: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (17.3s)
+2026-07-22 19:18:04 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 19:18:05 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 19:18:05 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 19:18:05 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 19:18:05 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 19:18:05 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 19:18:05 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 19:18:05 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 19:18:05 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 19:18:05 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 19:18:05 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 19:18:05 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 19:18:05 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 19:21:38 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 19:21:38 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 19:21:39 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 19:21:39 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 19:21:39 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 19:21:39 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 19:21:39 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 19:21:39 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 19:21:39 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 19:21:39 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 19:21:39 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 19:21:39 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 19:21:39 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 19:21:44 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:22:02 [ERROR] alphaflow.scheduler: snapshot refresh failed: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (18.1s)
+2026-07-22 19:25:07 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:25:27 [ERROR] alphaflow.scheduler: snapshot refresh failed: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (19.6s)
+2026-07-22 19:25:27 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:25:46 [ERROR] alphaflow.scheduler: snapshot refresh failed: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (19.1s)
+2026-07-22 19:28:33 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 19:28:34 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 19:28:34 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 19:28:34 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 19:28:34 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 19:28:34 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 19:28:34 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 19:28:34 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 19:28:34 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 19:28:34 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 19:28:34 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 19:28:34 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 19:28:34 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 19:28:38 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:28:56 [ERROR] alphaflow.scheduler: snapshot refresh failed: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (18.0s)
+2026-07-22 19:29:02 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:29:02 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:29:18 [ERROR] alphaflow.scheduler: snapshot refresh failed: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (16.2s)
+2026-07-22 19:29:20 [ERROR] alphaflow.scheduler: snapshot refresh failed: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (17.8s)
+2026-07-22 19:29:54 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:29:54 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:30:00 [INFO] apscheduler.executors.default: Running job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-22 20:00:00 CST)" (scheduled at 2026-07-22 19:30:00+08:00)
+2026-07-22 19:30:00 [INFO] apscheduler.executors.default: Job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-22 20:00:00 CST)" executed successfully
+2026-07-22 19:30:11 [ERROR] alphaflow.scheduler: snapshot refresh failed: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (17.1s)
+2026-07-22 19:30:12 [ERROR] alphaflow.scheduler: snapshot refresh failed: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (18.0s)
+2026-07-22 19:30:17 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:30:17 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:30:34 [ERROR] alphaflow.scheduler: snapshot refresh failed: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (17.3s)
+2026-07-22 19:30:35 [ERROR] alphaflow.scheduler: snapshot refresh failed: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (17.4s)
+2026-07-22 19:32:33 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:32:51 [ERROR] alphaflow.scheduler: snapshot refresh failed: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (17.7s)
+2026-07-22 19:32:51 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:33:09 [ERROR] alphaflow.scheduler: snapshot refresh failed: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (18.0s)
+2026-07-22 19:41:26 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:41:28 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:41:28 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:41:43 [ERROR] alphaflow.scheduler: snapshot refresh failed: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (16.8s)
+2026-07-22 19:41:45 [ERROR] alphaflow.scheduler: snapshot refresh failed: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (16.9s)
+2026-07-22 19:41:47 [ERROR] alphaflow.scheduler: snapshot refresh failed: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (18.7s)
+2026-07-22 19:43:35 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 19:43:35 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 19:43:36 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 19:43:36 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 19:43:36 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 19:43:36 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 19:43:36 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 19:43:36 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 19:43:36 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 19:43:36 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 19:43:36 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 19:43:36 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 19:43:36 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 19:43:54 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:43:54 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:44:21 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 19:44:21 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 19:44:22 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 19:44:22 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 19:44:22 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 19:44:22 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 19:44:22 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 19:44:22 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 19:44:22 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 19:44:22 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 19:44:22 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 19:44:22 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 19:44:22 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 19:45:48 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 19:45:49 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 19:45:49 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 19:45:49 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 19:45:49 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 19:45:49 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 19:45:49 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 19:45:49 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 19:45:49 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 19:45:49 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 19:45:49 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 19:45:49 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 19:45:49 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 19:54:02 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 19:54:24 [INFO] alphaflow.scheduler: snapshot refresh success count=5880 archive=0 trade_date=None elapsed=21.8s
+2026-07-22 20:00:00 [INFO] apscheduler.executors.default: Running job "新闻抓取入库 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='0'], next run at: 2026-07-22 21:00:00 CST)" (scheduled at 2026-07-22 20:00:00+08:00)
+2026-07-22 20:00:00 [INFO] apscheduler.executors.default: Running job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-22 20:30:00 CST)" (scheduled at 2026-07-22 20:00:00+08:00)
+2026-07-22 20:00:00 [INFO] apscheduler.executors.default: Job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-22 20:30:00 CST)" executed successfully
+2026-07-22 20:00:00 [INFO] apscheduler.executors.default: Job "新闻抓取入库 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='0'], next run at: 2026-07-22 21:00:00 CST)" executed successfully
+2026-07-22 20:04:48 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 20:05:34 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 20:05:34 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 20:05:35 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 20:05:35 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 20:05:35 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 20:05:35 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 20:05:35 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 20:05:35 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 20:05:35 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 20:05:35 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 20:05:35 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 20:05:35 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 20:05:35 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 20:10:39 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 20:10:39 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 20:10:40 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 20:10:40 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 20:10:40 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 20:10:40 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 20:10:40 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 20:10:40 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 20:10:40 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 20:10:40 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 20:10:40 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 20:10:40 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 20:10:40 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 20:10:43 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 20:11:09 [INFO] alphaflow.scheduler: snapshot refresh success count=5529 archive=0 trade_date=None source=akshare.spot_sina elapsed=25.3s
+2026-07-22 20:11:45 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 20:11:46 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 20:11:46 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 20:11:46 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 20:11:46 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 20:11:46 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 20:11:46 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 20:11:46 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 20:11:46 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 20:11:46 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 20:11:46 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 20:11:46 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 20:11:46 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 20:12:09 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 20:12:29 [INFO] alphaflow.scheduler: snapshot refresh success count=5529 archive=0 trade_date=None source=akshare.spot_sina elapsed=19.9s
+2026-07-22 20:27:13 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 20:27:26 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 20:27:27 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 20:27:27 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 20:27:27 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 20:27:27 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 20:27:27 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 20:27:27 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 20:27:27 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 20:27:27 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 20:27:27 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 20:27:27 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 20:27:27 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 20:27:27 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 20:28:58 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 20:29:59 [INFO] alphaflow.scheduler: snapshot refresh success count=5529 archive=0 trade_date=None source=akshare.spot_sina elapsed=60.9s
+2026-07-22 20:30:00 [INFO] apscheduler.executors.default: Running job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-22 21:00:00 CST)" (scheduled at 2026-07-22 20:30:00+08:00)
+2026-07-22 20:30:00 [INFO] apscheduler.executors.default: Job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-22 21:00:00 CST)" executed successfully
+2026-07-22 20:42:18 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 20:42:19 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 20:42:19 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 20:42:19 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 20:42:19 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 20:42:19 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 20:42:19 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 20:42:19 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 20:42:19 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 20:42:19 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 20:42:19 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 20:42:19 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 20:42:19 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 21:00:00 [INFO] apscheduler.executors.default: Running job "新闻抓取入库 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='0'], next run at: 2026-07-22 22:00:00 CST)" (scheduled at 2026-07-22 21:00:00+08:00)
+2026-07-22 21:00:00 [INFO] apscheduler.executors.default: Running job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-22 21:30:00 CST)" (scheduled at 2026-07-22 21:00:00+08:00)
+2026-07-22 21:00:00 [INFO] apscheduler.executors.default: Job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-22 21:30:00 CST)" executed successfully
+2026-07-22 21:00:00 [INFO] apscheduler.executors.default: Job "新闻抓取入库 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='0'], next run at: 2026-07-22 22:00:00 CST)" executed successfully
+2026-07-22 21:15:30 [INFO] alphaflow.scheduler: 已恢复首选源 akshare.quote.em (quote:002396)
+2026-07-22 21:23:32 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 21:23:33 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 21:23:34 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 21:23:34 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 21:23:34 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 21:23:34 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 21:23:34 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 21:23:34 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 21:23:34 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 21:23:34 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 21:23:34 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 21:23:34 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 21:23:34 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 21:29:26 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 21:29:26 [INFO] apscheduler.scheduler: Added job "Qlib 数据增量更新" to job store "default"
+2026-07-22 21:29:26 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 21:29:26 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 21:29:26 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 21:29:26 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 21:29:26 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 21:29:26 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 21:29:26 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 21:29:26 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 21:29:26 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 21:29:26 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 21:30:00 [INFO] apscheduler.executors.default: Running job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-22 22:00:00 CST)" (scheduled at 2026-07-22 21:30:00+08:00)
+2026-07-22 21:30:00 [INFO] apscheduler.executors.default: Job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-22 22:00:00 CST)" executed successfully
+2026-07-22 21:41:50 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 21:41:50 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 21:41:50 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 21:41:57 [INFO] alphaflow.scheduler: spot source akshare.spot_em failed elapsed=6.8s error=ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))
+2026-07-22 21:42:18 [INFO] alphaflow.scheduler: spot source akshare.spot_sina success mode=parallel rows=5529 pages=70 workers=8 elapsed=21.2s errors=0
+2026-07-22 21:42:18 [INFO] alphaflow.scheduler: spot source akshare.spot_sina failed elapsed=21.3s error=AttributeError: 'DataFrame' object has no attribute 'str'
+2026-07-22 21:42:18 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 21:42:18 [ERROR] alphaflow.scheduler: snapshot refresh failed: 全 A 快照全部数据源失败：akshare.spot_em: ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))；akshare.spot_sina: AttributeError: 'DataFrame' object has no attribute 'str'。疑似代理 TUN 模式劫持，请关闭代理工具 TUN 模式或配置直连规则（push2*.eastmoney.com / 新浪行情域名） (28.2s)
+2026-07-22 21:42:18 [ERROR] alphaflow.scheduler: snapshot refresh failed: 全 A 快照全部数据源失败：akshare.spot_em: ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))；akshare.spot_sina: AttributeError: 'DataFrame' object has no attribute 'str'。疑似代理 TUN 模式劫持，请关闭代理工具 TUN 模式或配置直连规则（push2*.eastmoney.com / 新浪行情域名） (28.2s)
+2026-07-22 21:44:01 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 21:44:01 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 21:44:01 [INFO] alphaflow.scheduler: snapshot refresh start force=True archive_daily=False
+2026-07-22 21:44:09 [INFO] alphaflow.scheduler: spot source akshare.spot_em failed elapsed=8.5s error=ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))
+2026-07-22 21:44:14 [INFO] alphaflow.scheduler: spot source akshare.spot_sina success mode=parallel rows=5529 pages=70 workers=8 elapsed=5.0s errors=0
+2026-07-22 21:44:14 [INFO] alphaflow.scheduler: spot failover chose akshare.spot_sina rows=5529 elapsed=5.0s
+2026-07-22 21:44:15 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 21:44:15 [INFO] alphaflow.scheduler: snapshot refresh success count=5529 archive=0 trade_date=None source=akshare.spot_sina elapsed=14.6s
+2026-07-22 21:44:15 [INFO] alphaflow.scheduler: snapshot refresh success count=5529 archive=0 trade_date=None source=akshare.spot_sina elapsed=14.6s
+2026-07-22 22:00:00 [INFO] apscheduler.executors.default: Running job "新闻抓取入库 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='0'], next run at: 2026-07-22 23:00:00 CST)" (scheduled at 2026-07-22 22:00:00+08:00)
+2026-07-22 22:00:00 [INFO] apscheduler.executors.default: Running job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-22 22:30:00 CST)" (scheduled at 2026-07-22 22:00:00+08:00)
+2026-07-22 22:00:00 [INFO] apscheduler.executors.default: Job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-22 22:30:00 CST)" executed successfully
+2026-07-22 22:00:00 [INFO] apscheduler.executors.default: Job "新闻抓取入库 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='0'], next run at: 2026-07-22 23:00:00 CST)" executed successfully
+2026-07-22 22:06:01 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 22:06:01 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 22:06:02 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 22:06:04 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 22:06:07 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 22:06:10 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 22:06:13 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 22:30:00 [INFO] apscheduler.executors.default: Running job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-22 23:00:00 CST)" (scheduled at 2026-07-22 22:30:00+08:00)
+2026-07-22 22:30:00 [INFO] apscheduler.executors.default: Job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-22 23:00:00 CST)" executed successfully
+2026-07-22 22:31:30 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 22:31:32 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 22:31:32 [INFO] apscheduler.scheduler: Added job "Qlib 数据增量更新" to job store "default"
+2026-07-22 22:31:32 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 22:31:32 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 22:31:32 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 22:31:32 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 22:31:32 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 22:31:32 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 22:31:32 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 22:31:32 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 22:31:32 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 22:31:32 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 22:31:32 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 22:41:41 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 22:41:42 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 22:41:42 [INFO] apscheduler.scheduler: Added job "Qlib 数据增量更新" to job store "default"
+2026-07-22 22:41:42 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 22:41:42 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 22:41:42 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 22:41:42 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 22:41:42 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 22:41:42 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 22:41:42 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 22:41:42 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 22:41:42 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 22:41:42 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 22:41:42 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 22:50:51 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 22:50:52 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 22:50:52 [INFO] apscheduler.scheduler: Added job "Qlib 数据增量更新" to job store "default"
+2026-07-22 22:50:52 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 22:50:52 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 22:50:52 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 22:50:52 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 22:50:52 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 22:50:52 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 22:50:52 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 22:50:52 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 22:50:52 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 22:50:52 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 22:50:52 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 22:56:01 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 22:56:02 [INFO] alphaflow.scheduler: qlib full build start universe=csi300 symbols=300 start=2024-01-01 end=2026-07-22 stage=O:\qlib_data\cn_data.csv_staging
+2026-07-22 22:56:07 [INFO] alphaflow.scheduler: qlib stage progress ok=50 skipped=0 failed=0
+2026-07-22 22:56:11 [INFO] alphaflow.scheduler: qlib stage progress ok=100 skipped=0 failed=0
+2026-07-22 22:56:15 [INFO] alphaflow.scheduler: qlib stage progress ok=150 skipped=0 failed=0
+2026-07-22 22:56:19 [INFO] alphaflow.scheduler: qlib stage progress ok=200 skipped=0 failed=0
+2026-07-22 22:56:24 [INFO] alphaflow.scheduler: qlib stage progress ok=250 skipped=0 failed=0
+2026-07-22 22:56:28 [INFO] alphaflow.scheduler: qlib stage progress ok=300 skipped=0 failed=0
+2026-07-22 22:56:44 [INFO] alphaflow.scheduler: qlib full build ok 全量构建完成，覆盖至 2026-07-22，来源：东财
+2026-07-22 22:57:07 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 22:57:09 [INFO] alphaflow.scheduler: qlib update start symbols=300 window=2026-07-16→2026-07-22
+2026-07-22 22:57:11 [INFO] alphaflow.scheduler: qlib stage progress ok=50 skipped=0 failed=0
+2026-07-22 22:57:13 [INFO] alphaflow.scheduler: qlib stage progress ok=100 skipped=0 failed=0
+2026-07-22 22:57:15 [INFO] alphaflow.scheduler: qlib stage progress ok=150 skipped=0 failed=0
+2026-07-22 22:57:17 [INFO] alphaflow.scheduler: qlib stage progress ok=200 skipped=0 failed=0
+2026-07-22 22:57:20 [INFO] alphaflow.scheduler: qlib stage progress ok=250 skipped=0 failed=0
+2026-07-22 22:57:20 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 22:57:20 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 22:57:21 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 22:57:21 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 22:57:21 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 22:57:21 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 22:57:21 [INFO] apscheduler.scheduler: Added job "Qlib 数据增量更新" to job store "default"
+2026-07-22 22:57:21 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 22:57:21 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 22:57:21 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 22:57:21 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 22:57:21 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 22:57:21 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 22:57:21 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 22:57:22 [INFO] alphaflow.scheduler: qlib stage progress ok=300 skipped=0 failed=0
+2026-07-22 22:57:39 [INFO] alphaflow.scheduler: qlib update 增量更新成功，覆盖至 2026-07-22，来源：东财
+2026-07-22 22:58:51 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 22:58:51 [INFO] apscheduler.scheduler: Scheduler started
+2026-07-22 22:58:51 [INFO] apscheduler.scheduler: Added job "因子评估" to job store "default"
+2026-07-22 22:58:51 [INFO] apscheduler.scheduler: Added job "新闻抓取入库" to job store "default"
+2026-07-22 22:58:51 [INFO] apscheduler.scheduler: Added job "数据新鲜度巡检" to job store "default"
+2026-07-22 22:58:51 [INFO] apscheduler.scheduler: Added job "全市场行情快照" to job store "default"
+2026-07-22 22:58:51 [INFO] apscheduler.scheduler: Added job "Qlib 数据增量更新" to job store "default"
+2026-07-22 22:58:51 [INFO] apscheduler.scheduler: Added job "卡片回检" to job store "default"
+2026-07-22 22:58:52 [INFO] apscheduler.scheduler: Added job "宏观数据抓取入库" to job store "default"
+2026-07-22 22:58:52 [INFO] apscheduler.scheduler: Added job "收盘快照" to job store "default"
+2026-07-22 22:58:52 [INFO] apscheduler.scheduler: Added job "盯盘告警" to job store "default"
+2026-07-22 22:58:52 [INFO] apscheduler.scheduler: Added job "周度进化报告" to job store "default"
+2026-07-22 22:58:52 [INFO] apscheduler.scheduler: Added job "开盘前简报" to job store "default"
+2026-07-22 22:58:52 [INFO] apscheduler.scheduler: Added job "收盘复盘" to job store "default"
+2026-07-22 23:00:00 [INFO] apscheduler.executors.default: Running job "新闻抓取入库 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='0'], next run at: 2026-07-23 00:00:00 CST)" (scheduled at 2026-07-22 23:00:00+08:00)
+2026-07-22 23:00:00 [INFO] apscheduler.executors.default: Running job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-22 23:30:00 CST)" (scheduled at 2026-07-22 23:00:00+08:00)
+2026-07-22 23:00:01 [INFO] apscheduler.executors.default: Job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-22 23:30:00 CST)" executed successfully
+2026-07-22 23:00:01 [INFO] apscheduler.executors.default: Job "新闻抓取入库 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='0'], next run at: 2026-07-23 00:00:00 CST)" executed successfully
+2026-07-22 23:30:00 [INFO] apscheduler.executors.default: Running job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-23 00:00:00 CST)" (scheduled at 2026-07-22 23:30:00+08:00)
+2026-07-22 23:30:00 [INFO] apscheduler.executors.default: Job "数据新鲜度巡检 (trigger: cron[month='*', day='*', day_of_week='*', hour='*', minute='*/30'], next run at: 2026-07-23 00:00:00 CST)" executed successfully
+2026-07-22 23:58:47 [INFO] alphaflow.scheduler: logging ready → O:\AlphaFlow\data\logs (agent.log, api.log, risk_gate.log, scheduler.log, web.log)
+2026-07-22 23:58:48 [INFO] alphaflow.scheduler: qlib full build start universe=all symbols=5529 start=2008-01-01 end=2026-07-22 stage=O:\qlib_data\cn_data.csv_staging
+2026-07-22 23:59:10 [INFO] alphaflow.scheduler: qlib stage progress ok=50 skipped=9 failed=0
+2026-07-22 23:59:28 [INFO] alphaflow.scheduler: qlib stage progress ok=100 skipped=12 failed=0
+2026-07-22 23:59:54 [INFO] alphaflow.scheduler: qlib stage progress ok=150 skipped=14 failed=0

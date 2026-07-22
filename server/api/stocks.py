@@ -81,11 +81,17 @@ async def api_refresh_stocks(archive: bool = Query(False)) -> dict[str, Any]:
 
 
 @router.get("/stocks/{symbol}/overview")
-async def api_stock_overview(symbol: str) -> dict[str, Any]:
+async def api_stock_overview(
+    symbol: str,
+    kline_source: str = Query(
+        "live",
+        description="live=akshare 多源；qlib=本地 Qlib 二进制（可断网）",
+    ),
+) -> dict[str, Any]:
     """Aggregate quote / kline / indicators / financials / cards / cases / graph / news."""
     if not symbol or symbol in ("industries", "refresh", "trade-dates", "refresh-status"):
         raise HTTPException(404, "not found")
     try:
-        return await overview_svc.build_overview(symbol)
+        return await overview_svc.build_overview(symbol, kline_source=kline_source)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(500, f"overview failed: {exc}") from exc

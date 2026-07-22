@@ -410,15 +410,17 @@ def query_dataset_features(
 
 def data_coverage(**_extra: Any) -> ToolResult:
     """Report dataset coverage last trading day (calendars / features)."""
+    from server.market.qlib_pipeline import read_meta, source_display
+
     root = data_dir()
     last: date | None = None
     note = ""
     ok, msg = _init_qlib()
+    meta = read_meta(root) if root else {}
     if root and root.exists():
         last = _read_calendar_last(root)
     if last is None and ok:
         try:
-            # Probe via features on a liquid name
             tr = query_dataset_features(
                 instruments=["SH600519"],
                 fields=["$close"],
@@ -428,30 +430,48 @@ def data_coverage(**_extra: Any) -> ToolResult:
             last = _parse_date((tr.data or {}).get("coverage_end"))
         except Exception as exc:  # noqa: BLE001
             note = str(exc)
-    if last is None:
-        # Stub coverage = last weekday (synthetic always "current")
-        last = last_weekday_on_or_before(date.today())
-        note = note or msg or "使用 stub 覆盖日（配置 QLIB_DATA_DIR 后读真实日历）"
 
-    gap = trading_days_between(last, date.today())
-    asof = datetime.combine(last, datetime.min.time(), tzinfo=timezone.utc)
-    _touch(asof, coverage_end=last)
-    status = "stale" if gap > STALE_TRADING_DAYS else "fresh"
+    # Never fabricate "today" when real calendar is missing — expose gap honestly
+    stub = False
+    if last is None:
+        stub = True
+        note = note or msg or "无有效 calendars/day.txt；请运行 scripts/qlib_data_build.py --full"
+        # Keep last as None in data; summary explains
+
+    src_tag = meta.get("primary_source") or ""
+    src_label = meta.get("source_label") or (source_display(src_tag) if src_tag else None)
+    gap = trading_days_between(last, date.today()) if last else None
+    asof = (
+        datetime.combine(last, datetime.min.time(), tzinfo=timezone.utc) if last else None
+    )
+    if last:
+        _touch(asof, coverage_end=last)
+    status = "stale" if (gap is not None and gap > STALE_TRADING_DAYS) else ("fresh" if last else "down")
+    coverage_text = (
+        f"数据覆盖至 {last.isoformat()}（来源：{src_label or '未知'}）"
+        if last and src_label
+        else (f"数据覆盖至 {last.isoformat()}" if last else "数据覆盖未知")
+    )
     return ToolResult(
         data={
-            "last_trade_date": last.isoformat(),
+            "last_trade_date": last.isoformat() if last else None,
             "trading_days_behind": gap,
             "stale_threshold": STALE_TRADING_DAYS,
             "status": status,
             "qlib_data_dir": str(root) if root else None,
-            "qlib_ready": ok,
+            "qlib_ready": ok and not stub,
             "last_update_job_at": _LAST_UPDATE_AT.isoformat() if _LAST_UPDATE_AT else None,
             "last_update_job_msg": _LAST_UPDATE_MSG or None,
+            "primary_source": src_tag or None,
+            "source_label": src_label,
+            "coverage_text": coverage_text,
             "note": note or None,
+            "stub": stub,
         },
         summary=(
-            f"数据集覆盖至 {last.isoformat()}，落后 {gap} 个交易日"
-            f"（阈值 {STALE_TRADING_DAYS}）→ {status}"
+            f"{coverage_text}，落后 {gap} 个交易日（阈值 {STALE_TRADING_DAYS}）→ {status}"
+            if last is not None
+            else note or "数据集未就绪"
         ),
         source="plugin.qlib_bridge.data_coverage",
         data_asof=asof,
@@ -459,62 +479,48 @@ def data_coverage(**_extra: Any) -> ToolResult:
 
 
 def update_dataset_incremental() -> dict[str, Any]:
-    """Best-effort daily incremental refresh (invoked by 18:30 job)."""
+    """Daily incremental refresh — delegates to qlib_pipeline.run_update."""
     global _LAST_UPDATE_AT, _LAST_UPDATE_MSG
-    root = data_dir()
     _LAST_UPDATE_AT = _now()
+    root = data_dir()
     if root is None or not str(get_settings().qlib_data_dir or "").strip():
         _LAST_UPDATE_MSG = "跳过：QLIB_DATA_DIR 未配置"
         return {"ok": False, "skipped": True, "message": _LAST_UPDATE_MSG}
 
-    root.mkdir(parents=True, exist_ok=True)
-    # Marker + calendar touch so freshness can observe job activity
-    marker = root / ".alphaflow_qlib_update"
     try:
-        marker.write_text(_LAST_UPDATE_AT.isoformat(), encoding="utf-8")
-    except OSError as exc:
-        _LAST_UPDATE_MSG = f"写入更新标记失败: {exc}"
-        return {"ok": False, "message": _LAST_UPDATE_MSG}
+        from server.market.qlib_pipeline import run_update
 
-    # Try qlib dump/update helpers if present; never crash the scheduler
-    detail: dict[str, Any] = {"marker": str(marker)}
-    try:
-        ok, msg = _init_qlib()
-        detail["qlib_init"] = msg
-        if ok:
-            # Prefer reading calendar after external dump; optional collector hook
-            try:
-                from qlib.data import D  # noqa: F401
-
-                detail["qlib_import"] = True
-            except Exception as exc:  # noqa: BLE001
-                detail["qlib_import_error"] = str(exc)
-        # If user placed an update script, invoke it
-        script = root / "update_incremental.py"
-        if script.is_file():
-            import runpy
-
-            runpy.run_path(str(script), run_name="__alphaflow_qlib_update__")
-            detail["ran_script"] = str(script)
+        result = run_update(universe="all", lookback_days=5, workers=8)
+        _LAST_UPDATE_MSG = str(result.get("message") or "")
+        last = _parse_date(result.get("last_trade_date"))
+        if last:
+            _touch(
+                datetime.combine(last, datetime.min.time(), tzinfo=timezone.utc),
+                coverage_end=last,
+            )
+        # Marker for ops
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            (root / ".alphaflow_qlib_update").write_text(_LAST_UPDATE_AT.isoformat(), encoding="utf-8")
+        except OSError:
+            pass
+        return result
     except Exception as exc:  # noqa: BLE001
-        logger.warning("qlib incremental update soft-fail: %s", exc)
-        detail["error"] = str(exc)
-
-    last = _read_calendar_last(root) or last_weekday_on_or_before(date.today())
-    _touch(datetime.combine(last, datetime.min.time(), tzinfo=timezone.utc), coverage_end=last)
-    _LAST_UPDATE_MSG = f"增量更新完成（覆盖至 {last.isoformat()}）"
-    return {"ok": True, "last_trade_date": last.isoformat(), "detail": detail, "message": _LAST_UPDATE_MSG}
+        logger.exception("qlib incremental update failed")
+        _LAST_UPDATE_MSG = f"增量更新失败: {exc}"
+        return {"ok": False, "message": _LAST_UPDATE_MSG, "error": str(exc)}
 
 
 class QlibBridgePlugin(AlphaFlowPlugin):
     spec = PluginSpec(
         name="qlib_bridge",
-        version="0.2.0",
+        version="0.3.0",
         category="compute",
         description="研究数据集（Qlib）：因子挖掘/回测数据基础；实时行情由 akshare_bridge 负责",
         env_keys=["QLIB_DATA_DIR"],
-        status="stub",
+        status="active",
     )
+
 
     def tools(self) -> list[Tool]:
         return [
@@ -573,17 +579,14 @@ class QlibBridgePlugin(AlphaFlowPlugin):
 
     def freshness(self) -> FreshnessReport:
         """Dataset snapshot freshness: stale if >5 trading days behind."""
+        from server.market.qlib_pipeline import read_meta, source_display
+
         root = data_dir()
         last = _LAST_COVERAGE_END
         if root and root.exists():
             last = _read_calendar_last(root) or last
-        if last is None:
-            # Attempt lightweight coverage
-            try:
-                cov = data_coverage()
-                last = _parse_date((cov.data or {}).get("last_trade_date"))
-            except Exception:  # noqa: BLE001
-                last = None
+        meta = read_meta(root) if root else {}
+        src_label = meta.get("source_label") or source_display(meta.get("primary_source"))
 
         if last is None:
             return FreshnessReport(
@@ -592,16 +595,19 @@ class QlibBridgePlugin(AlphaFlowPlugin):
                 last_success_at=_LAST_SUCCESS,
                 last_data_asof=_LAST_ASOF,
                 status="down" if not (root and str(get_settings().qlib_data_dir or "").strip()) else "n/a",
-                detail="无数据集覆盖日；请配置 QLIB_DATA_DIR 并跑 18:30 增量更新 job",
+                detail="无数据集覆盖日；请配置 QLIB_DATA_DIR 并运行 qlib_data_build.py --full / 18:35 增量 job",
             )
 
         gap = trading_days_between(last, date.today())
         if gap > STALE_TRADING_DAYS:
             status: str = "stale"
-            detail = f"数据集快照落后 {gap} 个交易日（>{STALE_TRADING_DAYS}）— 请跑 qlib 数据更新 job"
+            detail = (
+                f"数据覆盖至 {last.isoformat()}（来源：{src_label}）；"
+                f"落后 {gap} 个交易日（>{STALE_TRADING_DAYS}）— 请跑 qlib 数据更新"
+            )
         else:
             status = "fresh"
-            detail = f"数据集快照截至 {last.isoformat()}，落后 {gap} 个交易日"
+            detail = f"数据覆盖至 {last.isoformat()}（来源：{src_label}）"
 
         asof = datetime.combine(last, datetime.min.time(), tzinfo=timezone.utc)
         return FreshnessReport(

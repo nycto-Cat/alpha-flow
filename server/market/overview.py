@@ -206,13 +206,18 @@ def _point_from_series(
     }
 
 
-async def build_overview(symbol: str) -> dict[str, Any]:
+async def build_overview(symbol: str, *, kline_source: str = "live") -> dict[str, Any]:
     sym = (symbol or "").strip().upper()
     digits = "".join(c for c in sym if c.isdigit())
     if len(digits) >= 6:
         sym = digits[-6:].zfill(6)
 
     t0 = time.monotonic()
+    kline_mode = (kline_source or "live").strip().lower()
+    if kline_mode in {"qlib", "local", "qlib_local"}:
+        kline_mode = "qlib"
+    else:
+        kline_mode = "live"
 
     async def _t(name: str, args: dict[str, Any]) -> ToolResult:
         try:
@@ -232,9 +237,37 @@ async def build_overview(symbol: str) -> dict[str, Any]:
 
     # Quote / kline / financials / news in parallel — indicators derived from kline
     quote_f = asyncio.create_task(_t("query_quote", {"symbol": sym}))
-    kline_f = asyncio.create_task(_t("query_kline", {"symbol": sym}))
     fin_f = asyncio.create_task(_t("query_financials", {"symbol": sym}))
     news_f = asyncio.create_task(_t("query_news", {"symbol": sym, "limit": 15, "skip_ingest": True}))
+
+    kline_tr: ToolResult
+    if kline_mode == "qlib":
+
+        def _qlib_kline() -> ToolResult:
+            from server.market.qlib_pipeline import query_kline_from_qlib
+
+            try:
+                payload = query_kline_from_qlib(sym)
+                bars = payload.get("bars") or []
+                return ToolResult(
+                    data={"bars": bars, "symbol": sym, "mode": "qlib"},
+                    summary=f"{sym} qlib 本地 K 线 {len(bars)} 根（{payload.get('source_label') or '本地'}）",
+                    source=str(payload.get("source") or "plugin.qlib_bridge.local"),
+                    data_asof=payload.get("data_asof"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                return ToolResult(
+                    data={"error": str(exc), "ok": False, "bars": []},
+                    summary=f"qlib 本地 K 线失败: {exc}",
+                    source="plugin.qlib_bridge.local",
+                    data_asof=None,
+                )
+
+        kline_f = asyncio.create_task(
+            asyncio.wait_for(asyncio.to_thread(_qlib_kline), timeout=TOOL_TIMEOUT_S)
+        )
+    else:
+        kline_f = asyncio.create_task(_t("query_kline", {"symbol": sym}))
 
     remaining = max(0.5, TOTAL_BUDGET_S - (time.monotonic() - t0))
     done, pending = await asyncio.wait(
@@ -245,10 +278,10 @@ async def build_overview(symbol: str) -> dict[str, Any]:
         p.cancel()
         try:
             await p
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
             pass
 
-    def _take(task: asyncio.Task[ToolResult], name: str) -> ToolResult:
+    def _take(task: asyncio.Task, name: str) -> ToolResult:
         if task in done and not task.cancelled():
             try:
                 return task.result()
@@ -262,12 +295,24 @@ async def build_overview(symbol: str) -> dict[str, Any]:
         return _timeout_result(name)
 
     quote_tr = _take(quote_f, "query_quote")
-    kline_tr = _take(kline_f, "query_kline")
+    try:
+        if kline_mode == "qlib" and kline_f in done and not kline_f.cancelled():
+            kline_tr = kline_f.result()
+        else:
+            kline_tr = _take(kline_f, "query_kline")
+    except Exception as exc:  # noqa: BLE001
+        kline_tr = ToolResult(
+            data={"error": str(exc), "bars": []},
+            summary=str(exc),
+            source="plugin.qlib_bridge.local",
+            data_asof=None,
+        )
     fin_tr = _take(fin_f, "query_financials")
     news_tr = _take(news_f, "query_news")
 
     quote = _wrap(quote_tr, fallback_source="akshare.quote")
     kline = _enrich_kline(kline_tr)
+    kline["kline_source"] = kline_mode
     financials = _wrap(fin_tr, fallback_source="akshare.financials")
     news = _wrap(news_tr, fallback_source="akshare.news.em")
     series = kline.get("indicators") if isinstance(kline.get("indicators"), dict) else None

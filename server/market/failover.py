@@ -1,11 +1,11 @@
-"""Generic multi-source failover — per-key timeout, fail counts, 30min probe."""
+"""Generic multi-source failover — per-source timeout, fail counts, 30min probe."""
 
 from __future__ import annotations
 
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Generic, TypeVar
 
 logger = logging.getLogger(__name__)
@@ -28,11 +28,19 @@ class SourceSpec(Generic[T]):
 
 
 @dataclass
-class _KeyState:
+class _SourceCoolState:
     fail_count: int = 0
     skip_until_mono: float = 0.0
     last_error: str = ""
+
+
+@dataclass
+class _KeyState:
+    fail_count: int = 0  # primary alias (compat)
+    skip_until_mono: float = 0.0  # primary alias (compat)
+    last_error: str = ""
     last_source: str = ""
+    by_id: dict[str, _SourceCoolState] = field(default_factory=dict)
 
 
 _STATE: dict[str, _KeyState] = {}
@@ -46,10 +54,26 @@ def _state(key: str) -> _KeyState:
     return st
 
 
+def _src(st: _KeyState, source_id: str) -> _SourceCoolState:
+    s = st.by_id.get(source_id)
+    if s is None:
+        s = _SourceCoolState()
+        st.by_id[source_id] = s
+    return s
+
+
 def failover_status(key: str) -> dict[str, Any]:
     st = _state(key)
     now = time.monotonic()
     left = max(0.0, st.skip_until_mono - now)
+    per: dict[str, Any] = {}
+    for sid, ss in st.by_id.items():
+        per[sid] = {
+            "fail_count": ss.fail_count,
+            "cooldown_remaining_s": round(max(0.0, ss.skip_until_mono - now), 1),
+            "skipped": now < ss.skip_until_mono,
+            "last_error": ss.last_error,
+        }
     return {
         "key": key,
         "fail_count": st.fail_count,
@@ -57,6 +81,7 @@ def failover_status(key: str) -> dict[str, Any]:
         "skipped": left > 0,
         "last_error": st.last_error,
         "last_source": st.last_source,
+        "sources": per,
     }
 
 
@@ -75,9 +100,13 @@ def run_chain(
     *,
     fail_threshold: int = DEFAULT_FAIL_THRESHOLD,
     cooldown_s: float = DEFAULT_COOLDOWN_S,
+    per_source_cooldown: bool = False,
 ) -> tuple[T, str]:
     """
-    Try sources in order. Primary (index 0) uses fail-count + cooldown skip.
+    Try sources in order.
+
+    Default: primary (index 0) uses fail-count + cooldown skip.
+    ``per_source_cooldown=True``: every source has independent fail count / 30min probe.
     Returns (result, source_tag). Raises RuntimeError listing all failures.
     """
     if not sources:
@@ -86,14 +115,29 @@ def run_chain(
     st = _state(key)
     now = time.monotonic()
     primary = sources[0]
-    skip_primary = now < st.skip_until_mono
+    errors: dict[str, str] = {}
+
+    def _cooling(spec: SourceSpec[T]) -> bool:
+        if per_source_cooldown:
+            return now < _src(st, spec.id).skip_until_mono
+        return spec.id == primary.id and now < st.skip_until_mono
+
+    skip_primary = _cooling(primary)
     was_degraded = skip_primary or st.fail_count > 0 or (
         st.last_source and st.last_source != primary.source_tag
     )
-    errors: dict[str, str] = {}
 
-    ordered = sources[1:] + ([] if skip_primary else [])
-    if skip_primary:
+    if per_source_cooldown:
+        active = [s for s in sources if not _cooling(s)]
+        attempt_list = active if active else list(sources)
+        if skip_primary and active:
+            logger.info(
+                "failover %s: primary %s in cooldown — try %s first",
+                key,
+                primary.id,
+                [s.id for s in attempt_list],
+            )
+    elif skip_primary:
         logger.info(
             "failover %s: primary %s in cooldown (%.0fs) — try backups first",
             key,
@@ -101,15 +145,52 @@ def run_chain(
             st.skip_until_mono - now,
         )
         attempt_list = list(sources[1:])
-        # After backups, optional last-ditch primary if all backups fail — handled below
     else:
         attempt_list = list(sources)
 
-    def _try(spec: SourceSpec[T]) -> T | None:
-        try:
-            val = _run_timed(spec.run, spec.timeout_s, label=spec.source_tag)
+    def _note_fail(spec: SourceSpec[T], msg: str) -> None:
+        errors[spec.source_tag] = msg[:280]
+        st.last_error = msg[:280]
+        if per_source_cooldown:
+            ss = _src(st, spec.id)
+            ss.fail_count += 1
+            ss.last_error = msg[:280]
+            if ss.fail_count >= fail_threshold:
+                ss.skip_until_mono = time.monotonic() + cooldown_s
+                logger.warning(
+                    "failover %s: %s failed %d× — skip %.0fs",
+                    key,
+                    spec.source_tag,
+                    ss.fail_count,
+                    cooldown_s,
+                )
             if spec.id == primary.id:
-                recovered = was_degraded or st.fail_count > 0
+                st.fail_count = ss.fail_count
+                st.skip_until_mono = ss.skip_until_mono
+            return
+        if spec.id == primary.id:
+            st.fail_count += 1
+            if st.fail_count >= fail_threshold:
+                st.skip_until_mono = time.monotonic() + cooldown_s
+                logger.warning(
+                    "failover %s: primary failed %d× — skip %.0fs",
+                    key,
+                    st.fail_count,
+                    cooldown_s,
+                )
+
+    def _note_ok(spec: SourceSpec[T]) -> None:
+        if per_source_cooldown:
+            ss = _src(st, spec.id)
+            recovered = (
+                (spec.id == primary.id and was_degraded)
+                or ss.fail_count > 0
+                or ss.skip_until_mono > 0
+            )
+            ss.fail_count = 0
+            ss.skip_until_mono = 0.0
+            ss.last_error = ""
+            if spec.id == primary.id:
                 st.fail_count = 0
                 st.skip_until_mono = 0.0
                 st.last_error = ""
@@ -117,24 +198,27 @@ def run_chain(
                     msg = f"已恢复首选源 {spec.source_tag} ({key})"
                     logger.info("%s", msg)
                     sched_log.info("%s", msg)
-            st.last_source = spec.source_tag
-            logger.info("failover %s ok via %s", key, spec.source_tag)
+        elif spec.id == primary.id:
+            recovered = was_degraded or st.fail_count > 0
+            st.fail_count = 0
+            st.skip_until_mono = 0.0
+            st.last_error = ""
+            if recovered:
+                msg = f"已恢复首选源 {spec.source_tag} ({key})"
+                logger.info("%s", msg)
+                sched_log.info("%s", msg)
+        st.last_source = spec.source_tag
+        logger.info("failover %s ok via %s", key, spec.source_tag)
+
+    def _try(spec: SourceSpec[T]) -> T | None:
+        try:
+            val = _run_timed(spec.run, spec.timeout_s, label=spec.source_tag)
+            _note_ok(spec)
             return val
         except Exception as exc:  # noqa: BLE001
             msg = f"{type(exc).__name__}: {exc}"
-            errors[spec.source_tag] = msg[:280]
-            st.last_error = msg[:280]
             logger.warning("failover %s %s failed: %s", key, spec.source_tag, msg)
-            if spec.id == primary.id:
-                st.fail_count += 1
-                if st.fail_count >= fail_threshold:
-                    st.skip_until_mono = time.monotonic() + cooldown_s
-                    logger.warning(
-                        "failover %s: primary failed %d× — skip %.0fs",
-                        key,
-                        st.fail_count,
-                        cooldown_s,
-                    )
+            _note_fail(spec, msg)
             return None
 
     for spec in attempt_list:
@@ -142,8 +226,8 @@ def run_chain(
         if val is not None:
             return val, spec.source_tag
 
-    # Cooldown path: backups failed → probe primary once
-    if skip_primary:
+    # Cooldown path: backups failed → probe primary once (if not already tried)
+    if skip_primary and primary not in attempt_list:
         val = _try(primary)
         if val is not None:
             return val, primary.source_tag

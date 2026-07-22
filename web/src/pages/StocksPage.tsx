@@ -24,6 +24,9 @@ type StockRow = {
   turnover_rate: number | null;
   pe: number | null;
   pb: number | null;
+  pb_note?: string | null;
+  pb_label?: string | null;
+  industry_note?: string | null;
   total_market_cap: number | null;
   total_market_cap_yi: number | null;
   industry: string;
@@ -77,6 +80,7 @@ type SourceCapabilities = {
   unsupported_fields?: string[];
   unsupported_labels?: string[];
   banner?: string | null;
+  field_notes?: Record<string, string>;
 };
 
 /** Exactly one UI phase at a time for the status strip. */
@@ -135,6 +139,8 @@ export function StocksPage() {
   const strippedCapsKeyRef = useRef<string>("");
   const pollTimerRef = useRef<number | null>(null);
   const hasLoadedOnceRef = useRef(false);
+  const pbEnrichPollRef = useRef<number | null>(null);
+  const pbEnrichTriesRef = useRef(0);
 
   const chipFilters = useMemo(() => {
     const f: Record<string, number | string> = {};
@@ -324,21 +330,66 @@ export function StocksPage() {
 
   useEffect(() => () => stopPolling(), [stopPolling]);
 
+  const needsPbEnrichPoll = useMemo(() => {
+    const src = meta.source || "";
+    const limitedSrc =
+      src.includes("spot_tx") ||
+      src.includes("tencent") ||
+      src.includes("sina");
+    return Boolean(limitedSrc && !asOf && items.some((r) => r.pb == null));
+  }, [meta.source, asOf, items]);
+
+  // Quietly reload while TX/Sina PB enrichment fills visible rows
+  useEffect(() => {
+    if (pbEnrichPollRef.current != null) {
+      window.clearInterval(pbEnrichPollRef.current);
+      pbEnrichPollRef.current = null;
+    }
+    if (!needsPbEnrichPoll || phase === "refreshing") {
+      pbEnrichTriesRef.current = 0;
+      return;
+    }
+    pbEnrichTriesRef.current = 0;
+    pbEnrichPollRef.current = window.setInterval(() => {
+      pbEnrichTriesRef.current += 1;
+      if (pbEnrichTriesRef.current > 6) {
+        if (pbEnrichPollRef.current != null) {
+          window.clearInterval(pbEnrichPollRef.current);
+          pbEnrichPollRef.current = null;
+        }
+        return;
+      }
+      void load({ quiet: true });
+    }, 8000);
+    return () => {
+      if (pbEnrichPollRef.current != null) {
+        window.clearInterval(pbEnrichPollRef.current);
+        pbEnrichPollRef.current = null;
+      }
+    };
+  }, [needsPbEnrichPoll, phase, load]);
+
   const unsupportedFields = useMemo(() => {
     const fromCaps = meta.capabilities?.unsupported_fields;
-    if (fromCaps?.length) return new Set(fromCaps);
-    // Fallback when API older / capabilities missing
-    if ((meta.source || "").includes("sina")) {
+    if (fromCaps != null) return new Set(fromCaps);
+    const src = meta.source || "";
+    if (src.includes("sina")) {
       return new Set(["turnover_rate", "pe", "pb", "total_market_cap", "industry"]);
+    }
+    if (src.includes("spot_tx") || src.includes("tencent")) {
+      return new Set(["pb", "industry"]);
     }
     return new Set<string>();
   }, [meta.capabilities, meta.source]);
 
-  const sourceLimited = unsupportedFields.size > 0;
+  const sourceLimited =
+    unsupportedFields.size > 0 || Boolean(meta.capabilities?.limited);
   const capabilityBanner =
     meta.capabilities?.banner ||
     (sourceLimited
-      ? `当前来源为${meta.capabilities?.source_label || "新浪"}，该源不提供换手率/PE/PB/市值/行业数据；恢复东财连接后自动补全`
+      ? meta.source?.includes("spot_tx") || meta.source?.includes("tencent")
+        ? "当前来源为腾讯，PB/行业数据为补充计算/映射，东财恢复后为官方口径"
+        : `当前来源为${meta.capabilities?.source_label || "新浪"}，该源不提供换手率/PE/PB/市值/行业数据；恢复东财连接后自动补全`
       : null);
 
   const toggleChip = (id: string) => {
@@ -728,11 +779,28 @@ export function StocksPage() {
                     <TD
                       className={[
                         "text-right font-num",
-                        unsupportedFields.has("pb") ? "text-muted/50" : "",
+                        unsupportedFields.has("pb") && row.pb == null ? "text-muted/50" : "",
                       ].join(" ")}
-                      title={unsupportedFields.has("pb") ? "当前数据源不提供 PB" : undefined}
+                      title={
+                        row.pb_note === "computed" || row.pb_label === "PB(computed)"
+                          ? "PB(computed)：最新价÷每股净资产"
+                          : unsupportedFields.has("pb") && row.pb == null
+                            ? "当前数据源不提供 PB，补充计算中"
+                            : undefined
+                      }
                     >
-                      {unsupportedFields.has("pb") ? "—" : fmtNum(row.pb)}
+                      {row.pb != null ? (
+                        <>
+                          {fmtNum(row.pb)}
+                          {row.pb_note === "computed" || row.pb_label === "PB(computed)" ? (
+                            <span className="ml-0.5 text-[10px] text-muted">*</span>
+                          ) : null}
+                        </>
+                      ) : unsupportedFields.has("pb") ? (
+                        "—"
+                      ) : (
+                        "—"
+                      )}
                     </TD>
                     <TD
                       className={[
@@ -750,14 +818,24 @@ export function StocksPage() {
                         : fmtNum(row.total_market_cap_yi)}
                     </TD>
                     <TD
-                      className="text-muted/50"
-                      title={
-                        unsupportedFields.has("industry")
-                          ? "当前数据源不提供行业"
+                      className={
+                        unsupportedFields.has("industry") && !row.industry
+                          ? "text-muted/50"
                           : undefined
                       }
+                      title={
+                        row.industry_note === "mapped"
+                          ? "行业为映射补充（非东财官方口径）"
+                          : unsupportedFields.has("industry") && !row.industry
+                            ? "当前数据源不提供行业"
+                            : undefined
+                      }
                     >
-                      {unsupportedFields.has("industry") ? "—" : row.industry || "—"}
+                      {row.industry
+                        ? row.industry
+                        : unsupportedFields.has("industry")
+                          ? "—"
+                          : "—"}
                     </TD>
                   </TR>
                 );

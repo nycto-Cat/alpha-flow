@@ -255,20 +255,50 @@ async def job_factor_eval(job_id: str, **_kw: Any) -> dict[str, Any]:
 
 
 async def job_qlib_data_update(job_id: str, **_kw: Any) -> dict[str, Any]:
-    """Daily 18:30 research-dataset incremental update (not realtime quotes)."""
+    """Daily 18:35 research-dataset incremental update (akshare → qlib binary)."""
+    import asyncio
+
     from server.plugins.qlib_bridge import update_dataset_incremental
     from server.plugins.registry import get_plugins
 
     get_plugins(force=False)
-    result = update_dataset_incremental()
+    result = await asyncio.to_thread(update_dataset_incremental)
     msg = result.get("message") or ("ok" if result.get("ok") else "failed")
     if result.get("skipped"):
         await append_run_log(job_id, status="skipped", message=msg, detail=result)
         return {"ok": True, "skipped": True, **result}
+
+    ok = bool(result.get("ok"))
+    src = ""
+    try:
+        src = (
+            (result.get("validation") or {}).get("source_label")
+            or (result.get("stage") or {}).get("primary_source")
+            or ""
+        )
+    except Exception:  # noqa: BLE001
+        src = ""
+    body = f"【Qlib 数据集增量更新】{msg}"
+    if src:
+        body += f"\n来源：{src}"
+    if not ok:
+        errs = (result.get("validation") or {}).get("errors") or []
+        if errs:
+            body += "\n校验问题：" + "；".join(str(e) for e in errs[:5])
+        await append_run_log(job_id, status="error", message=msg, detail=result)
+        pub = await publish_proactive(
+            job_id=job_id,
+            title="告警：Qlib 数据更新失败",
+            body=body,
+            role_id="quant_researcher",
+        )
+        return {**pub, **result, "ok": False}
+
+    await append_run_log(job_id, status="ok", message=msg, detail=result)
     pub = await publish_proactive(
         job_id=job_id,
         title="Qlib 数据增量更新",
-        body=f"【Qlib 数据集增量更新】{msg}",
+        body=body,
         role_id="quant_researcher",
     )
     return {**pub, **result}
@@ -504,10 +534,10 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
     {
         "id": "builtin_qlib_data_update",
         "name": "Qlib 数据增量更新",
-        "cron": "30 18 * * mon-fri",
+        "cron": "35 18 * * mon-fri",
         "role_id": "quant_researcher",
         "handler": "qlib_data_update",
-        "prompt": "研究数据集日终增量更新（非实时行情）",
+        "prompt": "研究数据集日终增量更新（akshare→qlib 二进制，非实时行情）",
         "push_mode": "timeline_only",
     },
     {

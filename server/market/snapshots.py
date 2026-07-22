@@ -110,7 +110,7 @@ def _row_float(row: Any, *keys: str) -> float | None:
 
 
 def _fetch_board_rows() -> tuple[list[dict[str, Any]], datetime]:
-    """Pull ak.stock_zh_a_spot_em once; return row dicts + snapshot_time."""
+    """Pull full A board via failover chain; return row dicts + snapshot_time."""
     from server.plugins.akshare_bridge import (
         _get_spot_board,
         clear_spot_board_cache,
@@ -119,6 +119,10 @@ def _fetch_board_rows() -> tuple[list[dict[str, Any]], datetime]:
         _now,
         spot_board_source,
     )
+    from server.market.industry_map import apply_industry_map, remember_industries
+    from server.market.source_capabilities import classify_source
+    from server.market.snapshot_enrich import clear_computed_pb
+    from server.market.spot_tencent import remember_universe_codes
 
     clear_spot_board_cache()
     df = _get_spot_board()
@@ -128,6 +132,7 @@ def _fetch_board_rows() -> tuple[list[dict[str, Any]], datetime]:
 
     code_col = "代码" if "代码" in df.columns else df.columns[0]
     board_source = spot_board_source() or SOURCE
+    kind = classify_source(board_source)
     rows: list[dict[str, Any]] = []
     for _, row in df.iterrows():
         try:
@@ -163,6 +168,20 @@ def _fetch_board_rows() -> tuple[list[dict[str, Any]], datetime]:
                 "source": board_source,
             }
         )
+
+    remember_universe_codes([r["symbol"] for r in rows])
+    if kind == "em":
+        remember_industries(rows, persist=True)
+        clear_computed_pb()
+    elif kind in {"tx", "sina"}:
+        from server.market.industry_map import load_industry_map, try_fetch_sina_industry_map
+
+        if not load_industry_map():
+            try_fetch_sina_industry_map()
+        filled = apply_industry_map(rows)
+        if filled:
+            logger.info("industry map filled %d rows for source=%s", filled, board_source)
+
     return rows, asof
 
 
@@ -425,10 +444,17 @@ async def get_snapshot_meta() -> dict[str, Any]:
             await db.execute(select(StockSnapshot.source).limit(1))
         ).scalar_one_or_none()
     from server.plugins.akshare_bridge import is_cn_a_session, spot_failover_status
+    from server.market.source_capabilities import classify_source
+    from server.market.snapshot_enrich import coverage_stats
 
     session_active = is_cn_a_session()
     fo = spot_failover_status()
     src = source or SOURCE
+    pb_cov = ind_cov = None
+    if classify_source(src) in {"tx", "sina"}:
+        cov = await coverage_stats()
+        pb_cov = cov.get("pb")
+        ind_cov = cov.get("industry")
     return {
         "count": int(count or 0),
         "snapshot_time": ts.isoformat() if ts else None,
@@ -436,7 +462,9 @@ async def get_snapshot_meta() -> dict[str, Any]:
         "session_active": session_active,
         "data_label": "交易时段实时" if session_active else "最近收盘数据",
         "failover": fo,
-        "capabilities": capabilities_for(src),
+        "capabilities": capabilities_for(
+            src, pb_coverage=pb_cov, industry_coverage=ind_cov
+        ),
     }
 
 
@@ -605,6 +633,9 @@ async def list_stocks(
     effective_req, ignored_filters = strip_unsupported_filters(
         {k: v for k, v in requested.items() if v is not None and v != ""},
         source=str(meta_early.get("source") or ""),
+        capabilities=meta_early.get("capabilities")
+        if isinstance(meta_early.get("capabilities"), dict)
+        else None,
     )
     industry = effective_req.get("industry")
     turnover_rate_min = effective_req.get("turnover_rate_min")
@@ -657,8 +688,37 @@ async def list_stocks(
         rows = (await db.execute(stmt)).scalars().all()
 
     meta = meta_early
+    items = [snapshot_to_dict(r) for r in rows]
+    from server.market.source_capabilities import classify_source, is_limited_source
+    from server.market.snapshot_enrich import (
+        annotate_items,
+        kick_pb_enrich,
+        watchlist_symbols,
+    )
+
+    src = str(meta.get("source") or "")
+    if is_limited_source(src):
+        page_syms = [str(it.get("symbol") or "") for it in items]
+        # Kick async PB for visible page + watchlist (non-blocking)
+        async def _kick() -> None:
+            wl = await watchlist_symbols()
+            kick_pb_enrich(page_syms + wl)
+
+        try:
+            import asyncio
+
+            asyncio.get_running_loop().create_task(_kick())
+        except RuntimeError:
+            kick_pb_enrich(page_syms)
+        items = annotate_items(items)
+        # Industry mapped rows: annotate note when source is tx/sina and industry present
+        if classify_source(src) in {"tx", "sina"}:
+            for it in items:
+                if it.get("industry"):
+                    it.setdefault("industry_note", "mapped")
+
     payload: dict[str, Any] = {
-        "items": [snapshot_to_dict(r) for r in rows],
+        "items": items,
         "total": total,
         "page": page,
         "size": size,
@@ -990,7 +1050,13 @@ async def screen_async(filters: dict[str, Any], *, top_n: int = 20) -> dict[str,
         effective = dict(filters)
         ignored: list[dict[str, str]] = []
     else:
-        effective, ignored = strip_unsupported_filters(dict(filters), source=source_hint)
+        effective, ignored = strip_unsupported_filters(
+            dict(filters),
+            source=source_hint,
+            capabilities=meta_peek.get("capabilities")
+            if isinstance((meta_peek or {}).get("capabilities"), dict)
+            else None,
+        )
 
     result = await list_stocks(
         keyword=effective.get("keyword"),
