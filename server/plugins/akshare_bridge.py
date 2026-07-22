@@ -372,11 +372,15 @@ def _note_primary_failure() -> None:
         )
 
 
-def _note_primary_success() -> None:
+def _note_primary_success(*, recovered_from_degraded: bool = False) -> None:
     global _primary_fail_count, _primary_skip_until_mono
     _primary_fail_count = 0
     _primary_skip_until_mono = 0.0
     _source_last_error.pop(SOURCE_SPOT_EM, None)
+    if recovered_from_degraded:
+        msg = f"已恢复首选源 {SOURCE_SPOT_EM}"
+        logger.info("%s", msg)
+        logging.getLogger("alphaflow.scheduler").info("%s", msg)
 
 
 def _primary_in_cooldown() -> bool:
@@ -404,6 +408,12 @@ def _pull_spot_board_failover() -> tuple[pd.DataFrame, str]:
 
     errors: dict[str, str] = {}
     skip_primary = _primary_in_cooldown()
+    prev_source = _SPOT_SOURCE
+    was_degraded = (
+        skip_primary
+        or prev_source == SOURCE_SPOT_SINA
+        or _primary_fail_count > 0
+    )
 
     if skip_primary:
         logger.info(
@@ -418,7 +428,7 @@ def _pull_spot_board_failover() -> tuple[pd.DataFrame, str]:
                 _PRIMARY_TIMEOUT_S,
                 label=SOURCE_SPOT_EM,
             )
-            _note_primary_success()
+            _note_primary_success(recovered_from_degraded=was_degraded)
             _SPOT_SOURCE = SOURCE_SPOT_EM
             logger.info("spot board via %s rows=%d", SOURCE_SPOT_EM, len(df))
             return df, SOURCE_SPOT_EM
@@ -456,7 +466,7 @@ def _pull_spot_board_failover() -> tuple[pd.DataFrame, str]:
                 _PRIMARY_TIMEOUT_S,
                 label=SOURCE_SPOT_EM,
             )
-            _note_primary_success()
+            _note_primary_success(recovered_from_degraded=True)
             _SPOT_SOURCE = SOURCE_SPOT_EM
             return df, SOURCE_SPOT_EM
         except Exception as exc:  # noqa: BLE001
@@ -501,58 +511,31 @@ def _row_float(row: Any, *keys: str, default: float | None = None) -> float | No
 
 
 def query_quote(symbol: str = "600519", **_extra: Any) -> ToolResult:
-    """Realtime A-share snapshot via stock_zh_a_spot_em (replaces demo query_quote)."""
+    """Realtime quote: EM push2 → Sina hq → Tencent gtimg."""
+    from server.market.failover import SourceSpec, run_chain
+    from server.market import symbol_sources as ss
+
     code = normalize_symbol(symbol)
-    prefixed = to_prefixed(code)
-    source = f"akshare.quote.{code}"
     try:
-        df = _get_spot_board()
-        col = "代码" if "代码" in df.columns else df.columns[0]
-        matched = df[df[col].astype(str).str.zfill(6) == code]
-        if matched.empty:
-            raise LookupError(f"标的 {code} 不在实时行情表中")
-        row = matched.iloc[0]
-        last = _row_float(row, "最新价", "现价")
-        chg = _row_float(row, "涨跌幅")
-        open_p = _row_float(row, "今开", "开盘")
-        high = _row_float(row, "最高")
-        low = _row_float(row, "最低")
-        vol = _row_float(row, "成交量")
-        amount = _row_float(row, "成交额")
-        name = str(row["名称"]) if "名称" in row.index else code
-        # 买卖盘（若有）
-        bid_ask = {
-            "买一": _row_float(row, "买一"),
-            "卖一": _row_float(row, "卖一"),
-            "买一量": _row_float(row, "买一量"),
-            "卖一量": _row_float(row, "卖一量"),
-        }
+        data, tag = run_chain(
+            f"quote:{code}",
+            [
+                SourceSpec("em", "akshare.quote.em", 8.0, lambda: ss.fetch_quote_em(code)),
+                SourceSpec("sina", "sina.hq", 8.0, lambda: ss.fetch_quote_sina(code)),
+                SourceSpec("tencent", "tencent.gtimg", 8.0, lambda: ss.fetch_quote_tencent(code)),
+            ],
+        )
         asof = _now() if is_cn_a_session() else last_session_close_asof()
         _touch("quote", asof)
-        data = {
-            "symbol": code,
-            "prefixed": prefixed,
-            "name": name,
-            "last": last,
-            "change_pct": chg,
-            "open": open_p,
-            "high": high,
-            "low": low,
-            "volume": vol,
-            "amount": amount,
-            "bid_ask": {k: v for k, v in bid_ask.items() if v is not None},
-            "pe": _row_float(row, "市盈率-动态", "市盈率"),
-            "pb": _row_float(row, "市净率"),
-        }
+        name = data.get("name") or code
         summary = (
-            f"{name}({code}) 最新价 {last}，涨跌幅 {chg}%；"
-            f"今开 {open_p} 最高 {high} 最低 {low}；"
-            f"成交量 {vol} 成交额 {amount} "
-            f"[akshare {asof.astimezone(CN_TZ).strftime('%Y-%m-%d %H:%M')}]"
+            f"{name}({code}) 最新价 {data.get('last')}，涨跌幅 {data.get('change_pct')}%；"
+            f"今开 {data.get('open')} 最高 {data.get('high')} 最低 {data.get('low')} "
+            f"[{tag} {asof.astimezone(CN_TZ).strftime('%Y-%m-%d %H:%M')}]"
         )
-        return ToolResult(data=data, summary=summary, source=source, data_asof=asof)
+        return ToolResult(data=data, summary=summary, source=tag, data_asof=asof)
     except Exception as exc:  # noqa: BLE001
-        return _err_result("quote", source, exc, symbol=code)
+        return _err_result("quote", f"akshare.quote.{code}", exc, symbol=code)
 
 
 def query_kline(
@@ -562,65 +545,54 @@ def query_kline(
     adjust: str = "qfq",
     **_extra: Any,
 ) -> ToolResult:
-    """Daily OHLCV via stock_zh_a_hist."""
-    import akshare as ak
+    """Daily OHLCV: EM hist → Tencent hist_tx → Sina daily."""
+    from server.market.failover import SourceSpec, run_chain
+    from server.market import symbol_sources as ss
 
     code = normalize_symbol(symbol)
-    source = f"akshare.kline.{code}"
-    today = date.today()
-    if not end:
-        end = today.isoformat()
-    if not start:
-        start = (today - timedelta(days=120)).isoformat()
-    start_s = start.replace("-", "")[:8]
-    end_s = end.replace("-", "")[:8]
     adjust = adjust or "qfq"
+    if start and end:
+        start_s = start.replace("-", "")[:8]
+        end_s = end.replace("-", "")[:8]
+    else:
+        start_s, end_s = ss.default_kline_range()
+        if start:
+            start_s = start.replace("-", "")[:8]
+        if end:
+            end_s = end.replace("-", "")[:8]
     try:
-        df = _ak_call(
-            ak.stock_zh_a_hist,
-            symbol=code,
-            period="daily",
-            start_date=start_s,
-            end_date=end_s,
-            adjust=adjust,
+        bars, tag = run_chain(
+            f"kline:{code}",
+            [
+                SourceSpec(
+                    "em",
+                    "akshare.kline.em",
+                    12.0,
+                    lambda: ss.fetch_kline_em(code, start_s, end_s, adjust),
+                ),
+                SourceSpec(
+                    "tencent",
+                    "akshare.kline.tx",
+                    12.0,
+                    lambda: ss.fetch_kline_tx(code, start_s, end_s, adjust),
+                ),
+                SourceSpec(
+                    "sina",
+                    "akshare.kline.sina",
+                    15.0,
+                    lambda: ss.fetch_kline_sina(code, start_s, end_s, adjust),
+                ),
+            ],
         )
-        if df is None or df.empty:
-            raise RuntimeError("empty kline")
-        # Normalize columns
-        rename = {}
-        for a, b in (
-            ("日期", "date"),
-            ("开盘", "open"),
-            ("收盘", "close"),
-            ("最高", "high"),
-            ("最低", "low"),
-            ("成交量", "volume"),
-            ("成交额", "amount"),
-        ):
-            if a in df.columns:
-                rename[a] = b
-        df = df.rename(columns=rename)
-        bars = []
-        for _, r in df.iterrows():
-            bars.append(
-                {
-                    "date": str(r.get("date"))[:10],
-                    "open": float(r["open"]),
-                    "high": float(r["high"]),
-                    "low": float(r["low"]),
-                    "close": float(r["close"]),
-                    "volume": float(r.get("volume") or 0),
-                }
-            )
         first, last = bars[0], bars[-1]
         ret = (last["close"] / first["close"] - 1.0) * 100 if first["close"] else 0.0
         last5 = bars[-5:]
         trend = "、".join(f"{b['date'][5:]}:{b['close']:.2f}" for b in last5)
-        asof = _to_dt(last["date"]) or _now()
+        asof = ss.asof_from_bar_date(last["date"])
         _touch("kline", asof)
         summary = (
             f"{code} 日线 {first['date']}→{last['date']} 最新收盘 {last['close']}，"
-            f"区间涨跌 {ret:.2f}%；近5日 {trend}"
+            f"区间涨跌 {ret:.2f}%；近5日 {trend} [{tag}]"
         )
         return ToolResult(
             data={
@@ -635,19 +607,19 @@ def query_kline(
                 "last_close": last["close"],
             },
             summary=summary,
-            source=source,
+            source=tag,
             data_asof=asof,
         )
     except Exception as exc:  # noqa: BLE001
-        return _err_result("kline", source, exc, symbol=code)
+        return _err_result("kline", f"akshare.kline.{code}", exc, symbol=code)
 
 
 def query_news(symbol: str = "600519", limit: int = 20, **_extra: Any) -> ToolResult:
-    """Per-symbol news via stock_news_em; triggers knowledge ingest."""
+    """Per-symbol news via stock_news_em; EM failure → empty list (non-blocking)."""
     import akshare as ak
 
     code = normalize_symbol(symbol)
-    source = f"akshare.news.{code}"
+    source = "akshare.news.em"
     limit = max(1, min(int(limit or 20), 50))
     try:
         df = _ak_call(ak.stock_news_em, symbol=code)
@@ -670,37 +642,38 @@ def query_news(symbol: str = "600519", limit: int = 20, **_extra: Any) -> ToolRe
             )
         asof = _to_dt(items[0]["published_at"]) if items else _now()
         _touch("news", asof)
-        # Auto-ingest (best-effort)
-        try:
-            from server.knowledge.ingest import ingest_document
-
-            async def _ingest_all() -> int:
-                n = 0
-                for it in items[:10]:
-                    await ingest_document(
-                        title=it["title"] or f"{code} 新闻",
-                        body=it.get("content") or it["title"],
-                        source=source,
-                        source_type="tool",
-                        data_asof=_to_dt(it["published_at"]),
-                        symbols=[code],
-                        meta={"url": it.get("url"), "plugin": "akshare_bridge"},
-                    )
-                    n += 1
-                return n
-
+        ingested = 0
+        skip_ingest = bool(_extra.get("skip_ingest"))
+        if not skip_ingest:
             try:
-                asyncio.get_running_loop()
+                from server.knowledge.ingest import ingest_document
+
+                async def _ingest_all() -> int:
+                    n = 0
+                    for it in items[:5]:
+                        await ingest_document(
+                            title=it["title"] or f"{code} 新闻",
+                            body=it.get("content") or it["title"],
+                            source=source,
+                            source_type="tool",
+                            data_asof=_to_dt(it["published_at"]),
+                            symbols=[code],
+                            meta={"url": it.get("url"), "plugin": "akshare_bridge"},
+                        )
+                        n += 1
+                    return n
+
                 with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    ingested = pool.submit(lambda: asyncio.run(_ingest_all())).result(timeout=120)
-            except RuntimeError:
-                ingested = asyncio.run(_ingest_all())
-        except Exception as ing_exc:  # noqa: BLE001
-            logger.warning("news ingest skipped: %s", ing_exc)
-            ingested = 0
+                    ingested = pool.submit(lambda: asyncio.run(_ingest_all())).result(timeout=45)
+            except Exception as ing_exc:  # noqa: BLE001
+                logger.warning("news ingest skipped: %s", ing_exc)
 
         titles = "；".join(it["title"][:40] for it in items[:5])
-        summary = f"{code} 最新新闻 {len(items)} 条（已入库 {ingested}）：{titles}"
+        summary = (
+            f"{code} 最新新闻 {len(items)} 条"
+            + (f"（已入库 {ingested}）" if ingested else "")
+            + f"：{titles}"
+        )
         return ToolResult(
             data={"symbol": code, "items": items, "ingested": ingested},
             summary=summary,
@@ -709,103 +682,219 @@ def query_news(symbol: str = "600519", limit: int = 20, **_extra: Any) -> ToolRe
             persist=False,
         )
     except Exception as exc:  # noqa: BLE001
-        return _err_result("news", source, exc, symbol=code)
+        _fail("news", str(exc))
+        # Graceful degrade — do not block overview
+        return ToolResult(
+            data={
+                "symbol": code,
+                "items": [],
+                "ingested": 0,
+                "degraded": True,
+                "error": None,
+            },
+            summary="新闻源（东财）暂不可用",
+            source=source,
+            data_asof=_now(),
+            persist=False,
+        )
 
 
 def query_financials(symbol: str = "600519", **_extra: Any) -> ToolResult:
-    """PE/PB/ROE + revenue/profit YoY — replaces demo query_financials."""
-    import akshare as ak
+    """Fundamentals: EM abstract → THS abstract → Sina (stale-sina last).
+
+    Rejects sources whose report_date is older than the A-share disclosure calendar
+    expectation; if all sources are stale, still returns the newest available row
+    with report_stale=true.
+    """
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+
+    from server.market import symbol_sources as ss
+    from server.market.report_calendar import (
+        expected_latest_report_period,
+        is_report_period_fresh,
+        period_label,
+        report_staleness,
+    )
 
     code = normalize_symbol(symbol)
-    source = f"akshare.financials.{code}"
-    try:
-        pe = pb = None
-        # Prefer spot board for live PE/PB (cached)
-        try:
-            df_spot = _get_spot_board()
-            col = "代码" if "代码" in df_spot.columns else df_spot.columns[0]
-            matched = df_spot[df_spot[col].astype(str).str.zfill(6) == code]
-            if not matched.empty:
-                row = matched.iloc[0]
-                pe = _row_float(row, "市盈率-动态", "市盈率")
-                pb = _row_float(row, "市净率")
-        except Exception:  # noqa: BLE001
-            pass
 
-        roe = rev_yoy = profit_yoy = None
-        report_date = None
-        try:
-            # Sina financial indicators
-            year = str(date.today().year - 1)
-            df_fin = _ak_call(ak.stock_financial_analysis_indicator, symbol=code, start_year=year)
-            if df_fin is not None and not df_fin.empty:
-                # Usually last column is latest period
-                latest = df_fin.iloc[-1] if "日期" not in df_fin.columns else df_fin.iloc[0]
-                # Try common column names
-                for col in df_fin.columns:
-                    cs = str(col)
-                    if "净资产收益率" in cs and roe is None:
-                        try:
-                            roe = float(latest[col])
-                        except (TypeError, ValueError):
-                            pass
-                    if "主营业务收入增长率" in cs and rev_yoy is None:
-                        try:
-                            rev_yoy = float(latest[col])
-                        except (TypeError, ValueError):
-                            pass
-                    if cs in ("净利润增长率(%)", "净利润增长率") and profit_yoy is None:
-                        try:
-                            profit_yoy = float(latest[col])
-                        except (TypeError, ValueError):
-                            pass
-                if "日期" in df_fin.columns:
-                    report_date = str(df_fin.iloc[0]["日期"])
-        except Exception as fin_exc:  # noqa: BLE001
-            logger.info("financial indicator soft-fail: %s", fin_exc)
-
-        # EM abstract fallback for ROE / growth
-        if roe is None or rev_yoy is None:
+    def _timed(fn: Callable[[], dict[str, Any]], timeout_s: float, label: str) -> dict[str, Any]:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(fn)
             try:
-                df_abs = _ak_call(ak.stock_financial_abstract, symbol=code)
-                if df_abs is not None and not df_abs.empty:
-                    for _, r in df_abs.iterrows():
-                        label = " ".join(str(x) for x in r.values)
-                        if "净资产收益率" in label and roe is None:
-                            nums = re.findall(r"-?\d+\.?\d*", label)
-                            if nums:
-                                roe = float(nums[-1])
-                        if "营业收入" in label and "同比" in label and rev_yoy is None:
-                            nums = re.findall(r"-?\d+\.?\d*", label)
-                            if nums:
-                                rev_yoy = float(nums[-1])
-                        if "净利润" in label and "同比" in label and profit_yoy is None:
-                            nums = re.findall(r"-?\d+\.?\d*", label)
-                            if nums:
-                                profit_yoy = float(nums[-1])
-            except Exception:  # noqa: BLE001
-                pass
+                return fut.result(timeout=timeout_s)
+            except FuturesTimeout as exc:
+                raise TimeoutError(f"{label} timed out after {timeout_s:.0f}s") from exc
 
-        asof = _to_dt(report_date) or (_now() if is_cn_a_session() else last_session_close_asof())
-        _touch("financials", asof)
-        data = {
-            "symbol": code,
-            "prefixed": to_prefixed(code),
-            "pe": pe,
-            "pb": pb,
-            "roe": roe,
-            "revenue_yoy": rev_yoy,
-            "net_profit_yoy": profit_yoy,
-            "report_date": report_date,
-        }
-        summary = (
-            f"{code} 财务：PE {pe}，PB {pb}，ROE {roe}%；"
-            f"营收同比 {rev_yoy}% 净利同比 {profit_yoy}% "
-            f"（报告期 {report_date or 'n/a'}）"
-        )
-        return ToolResult(data=data, summary=summary, source=source, data_asof=asof)
+    def _clean_num(v: Any) -> float | None:
+        if v is None:
+            return None
+        try:
+            x = float(v)
+        except (TypeError, ValueError):
+            return None
+        if x != x:  # NaN
+            return None
+        return x
+
+    def _fmt(v: Any, *, pct: bool = False, digits: int = 2) -> str | None:
+        x = _clean_num(v)
+        if x is None:
+            return None
+        body = f"{x:.{digits}f}".rstrip("0").rstrip(".")
+        return f"{body}%" if pct else body
+
+    def _enrich_pe_pb(payload: dict[str, Any]) -> dict[str, Any]:
+        """PE/PB are market multiples — compute last / EPS(TTM) / BPS; omit if missing."""
+        out = dict(payload)
+        last = None
+        for fetch_q in (ss.fetch_quote_em, ss.fetch_quote_sina, ss.fetch_quote_tencent):
+            try:
+                q = fetch_q(code)
+                last = _clean_num(q.get("last"))
+                if last is not None and last > 0:
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+        eps = _clean_num(out.get("eps_ttm")) or _clean_num(out.get("eps"))
+        bps = _clean_num(out.get("bps"))
+        pe = pb = None
+        mapping = dict(out.get("field_mapping") or {})
+        if last is not None and eps is not None and abs(eps) > 1e-9:
+            pe = round(last / eps, 2)
+            mapping["pe"] = "最新价÷EPS(TTM近似)"
+        if last is not None and bps is not None and abs(bps) > 1e-9:
+            pb = round(last / bps, 2)
+            mapping["pb"] = "最新价÷每股净资产"
+        # Drop None/nan market multiples — never emit "PE None"
+        if pe is not None:
+            out["pe"] = pe
+        else:
+            out.pop("pe", None)
+        if pb is not None:
+            out["pb"] = pb
+        else:
+            out.pop("pb", None)
+        out["last_for_multiples"] = last
+        out["field_mapping"] = mapping
+        # Sanitize other numeric fields
+        for k in ("eps", "eps_ttm", "bps", "roe", "revenue_yoy", "net_profit_yoy"):
+            cleaned = _clean_num(out.get(k))
+            if cleaned is None:
+                out.pop(k, None)
+            else:
+                out[k] = cleaned
+        return out
+
+    def _build_summary(payload: dict[str, Any], tag: str, *, stale_meta: dict[str, Any]) -> str:
+        parts: list[str] = [f"{code} 财务"]
+        pe_s = _fmt(payload.get("pe"))
+        pb_s = _fmt(payload.get("pb"))
+        roe_s = _fmt(payload.get("roe"), pct=True)
+        rev_s = _fmt(payload.get("revenue_yoy"), pct=True)
+        np_s = _fmt(payload.get("net_profit_yoy"), pct=True)
+        metrics: list[str] = []
+        if pe_s is not None:
+            metrics.append(f"PE {pe_s}")
+        if pb_s is not None:
+            metrics.append(f"PB {pb_s}")
+        if roe_s is not None:
+            metrics.append(f"ROE {roe_s}")
+        if rev_s is not None:
+            metrics.append(f"营收同比 {rev_s}")
+        if np_s is not None:
+            metrics.append(f"净利同比 {np_s}")
+        if metrics:
+            parts.append("：" + "，".join(metrics))
+        rd = payload.get("report_date")
+        if rd:
+            parts.append(f"（报告期 {rd}）")
+        parts.append(f"[{tag}]")
+        summary = "".join(parts)
+        if stale_meta.get("report_stale"):
+            got_l = stale_meta.get("report_period_label") or period_label(rd)
+            exp_l = stale_meta.get("expected_period_label") or period_label(
+                expected_latest_report_period()
+            )
+            summary += f"；最新可得财报为 {got_l}（应披露 {exp_l}），数据滞后"
+        # Hard scrub residual None/nan tokens
+        for bad in (" None", " none", " nan", " NaN", "nan%", "None%"):
+            summary = summary.replace(bad, "")
+        return summary
+
+    chain: list[tuple[str, str, float, Callable[[], dict[str, Any]]]] = [
+        ("em", "akshare.financials.em", 12.0, lambda: ss.fetch_financials_em(code)),
+        ("ths", "akshare.financials.ths", 12.0, lambda: ss.fetch_financials_ths(code)),
+        ("sina", "akshare.financials.stale-sina", 15.0, lambda: ss.fetch_financials_sina(code)),
+    ]
+
+    errors: dict[str, str] = {}
+    best_stale: tuple[dict[str, Any], str] | None = None
+    best_period: date | None = None
+
+    try:
+        for _sid, tag, timeout_s, fn in chain:
+            try:
+                raw = _timed(fn, timeout_s, tag)
+            except Exception as exc:  # noqa: BLE001
+                errors[tag] = str(exc)[:200]
+                logger.info("financials %s fail: %s", tag, exc)
+                continue
+            data = _enrich_pe_pb(raw)
+            rd = data.get("report_date")
+            if is_report_period_fresh(rd):
+                stale_meta = report_staleness(rd)
+                data.update(
+                    {
+                        "report_stale": False,
+                        "expected_period": stale_meta["expected_period"],
+                    }
+                )
+                asof = _to_dt(rd) or (
+                    _now() if is_cn_a_session() else last_session_close_asof()
+                )
+                _touch("financials", asof)
+                return ToolResult(
+                    data=data,
+                    summary=_build_summary(data, tag, stale_meta=stale_meta),
+                    source=tag,
+                    data_asof=asof,
+                )
+            # Stale vs calendar — keep newest among stale candidates, try next source
+            try:
+                got = date.fromisoformat(str(rd)[:10]) if rd else None
+            except ValueError:
+                got = None
+            if best_stale is None or (got is not None and (best_period is None or got > best_period)):
+                best_stale = (data, tag)
+                best_period = got
+
+        if best_stale is not None:
+            data, tag = best_stale
+            stale_meta = report_staleness(data.get("report_date"))
+            data.update(
+                {
+                    "report_stale": True,
+                    "expected_period": stale_meta["expected_period"],
+                    "expected_period_label": stale_meta["expected_period_label"],
+                    "report_period_label": stale_meta["report_period_label"],
+                }
+            )
+            asof = _to_dt(data.get("report_date")) or (
+                _now() if is_cn_a_session() else last_session_close_asof()
+            )
+            _touch("financials", asof)
+            return ToolResult(
+                data=data,
+                summary=_build_summary(data, tag, stale_meta=stale_meta),
+                source=tag,
+                data_asof=asof,
+            )
+
+        detail = "; ".join(f"{k}: {v}" for k, v in errors.items()) or "no source"
+        raise RuntimeError(f"all financial sources failed ({detail})")
     except Exception as exc:  # noqa: BLE001
-        return _err_result("financials", source, exc, symbol=code)
+        return _err_result("financials", f"akshare.financials.{code}", exc, symbol=code)
 
 
 # ========== Macro (retained) ==========

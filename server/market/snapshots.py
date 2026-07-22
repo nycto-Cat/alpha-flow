@@ -13,6 +13,10 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from server.storage.db import get_session_factory
 from server.storage.models import StockDaily, StockSnapshot
+from server.market.source_capabilities import (
+    capabilities_for,
+    strip_unsupported_filters,
+)
 
 logger = logging.getLogger("alphaflow.market.snapshots")
 sched_log = logging.getLogger("alphaflow.scheduler")
@@ -334,13 +338,15 @@ async def get_snapshot_meta() -> dict[str, Any]:
 
     session_active = is_cn_a_session()
     fo = spot_failover_status()
+    src = source or SOURCE
     return {
         "count": int(count or 0),
         "snapshot_time": ts.isoformat() if ts else None,
-        "source": source or SOURCE,
+        "source": src,
         "session_active": session_active,
         "data_label": "交易时段实时" if session_active else "最近收盘数据",
         "failover": fo,
+        "capabilities": capabilities_for(src),
     }
 
 
@@ -464,6 +470,33 @@ async def list_stocks(
         )
 
     refresh_info = await ensure_fresh()
+    meta_early = await get_snapshot_meta()
+
+    requested = {
+        "industry": industry,
+        "turnover_rate_min": turnover_rate_min,
+        "turnover_rate_max": turnover_rate_max,
+        "market_cap_min": market_cap_min,
+        "market_cap_max": market_cap_max,
+        "pe_min": pe_min,
+        "pe_max": pe_max,
+        "pb_min": pb_min,
+        "pb_max": pb_max,
+    }
+    effective_req, ignored_filters = strip_unsupported_filters(
+        {k: v for k, v in requested.items() if v is not None and v != ""},
+        source=str(meta_early.get("source") or ""),
+    )
+    industry = effective_req.get("industry")
+    turnover_rate_min = effective_req.get("turnover_rate_min")
+    turnover_rate_max = effective_req.get("turnover_rate_max")
+    market_cap_min = effective_req.get("market_cap_min")
+    market_cap_max = effective_req.get("market_cap_max")
+    pe_min = effective_req.get("pe_min")
+    pe_max = effective_req.get("pe_max")
+    pb_min = effective_req.get("pb_min")
+    pb_max = effective_req.get("pb_max")
+
     sort_col = sort if sort in SORTABLE and sort != "close" else "change_pct"
     if sort_col == "close":
         sort_col = "latest"
@@ -504,7 +537,7 @@ async def list_stocks(
         stmt = stmt.offset((page - 1) * size).limit(size)
         rows = (await db.execute(stmt)).scalars().all()
 
-    meta = await get_snapshot_meta()
+    meta = meta_early
     payload: dict[str, Any] = {
         "items": [snapshot_to_dict(r) for r in rows],
         "total": total,
@@ -520,6 +553,8 @@ async def list_stocks(
         "as_of": None,
         "snapshot_count": meta.get("count"),
         "failover": meta.get("failover"),
+        "capabilities": meta.get("capabilities"),
+        "filters_ignored": ignored_filters,
     }
 
     if int(meta.get("count") or 0) == 0:
@@ -819,43 +854,69 @@ async def list_industries(*, as_of: str | date | None = None) -> dict[str, Any]:
 async def screen_async(filters: dict[str, Any], *, top_n: int = 20) -> dict[str, Any]:
     """Filter latest snapshot or stock_daily (as_of); used by screen_stocks tool + API."""
     top_n = max(1, min(int(top_n or 20), 50))
+    # Peek source so we can strip unsupported filters before querying
+    meta_peek = await get_snapshot_meta() if not filters.get("as_of") else None
+    source_hint = str((meta_peek or {}).get("source") or "")
+    if filters.get("as_of"):
+        # Daily board — resolve source from a sample row after query; strip after if needed.
+        # Pre-strip using live meta is wrong for eod; leave filters, annotate post-query.
+        effective = dict(filters)
+        ignored: list[dict[str, str]] = []
+    else:
+        effective, ignored = strip_unsupported_filters(dict(filters), source=source_hint)
+
     result = await list_stocks(
-        keyword=filters.get("keyword"),
-        industry=filters.get("industry"),
-        change_pct_min=filters.get("change_pct_min"),
-        change_pct_max=filters.get("change_pct_max"),
-        turnover_rate_min=filters.get("turnover_rate_min"),
-        turnover_rate_max=filters.get("turnover_rate_max"),
-        market_cap_min=filters.get("market_cap_min"),
-        market_cap_max=filters.get("market_cap_max"),
-        pe_min=filters.get("pe_min"),
-        pe_max=filters.get("pe_max"),
-        pb_min=filters.get("pb_min"),
-        pb_max=filters.get("pb_max"),
-        volume_ratio_min=filters.get("volume_ratio_min"),
-        volume_ratio_max=filters.get("volume_ratio_max"),
-        sort=str(filters.get("sort") or "change_pct"),
-        order=str(filters.get("order") or "desc"),
+        keyword=effective.get("keyword"),
+        industry=effective.get("industry"),
+        change_pct_min=effective.get("change_pct_min"),
+        change_pct_max=effective.get("change_pct_max"),
+        turnover_rate_min=effective.get("turnover_rate_min"),
+        turnover_rate_max=effective.get("turnover_rate_max"),
+        market_cap_min=effective.get("market_cap_min"),
+        market_cap_max=effective.get("market_cap_max"),
+        pe_min=effective.get("pe_min"),
+        pe_max=effective.get("pe_max"),
+        pb_min=effective.get("pb_min"),
+        pb_max=effective.get("pb_max"),
+        volume_ratio_min=effective.get("volume_ratio_min"),
+        volume_ratio_max=effective.get("volume_ratio_max"),
+        sort=str(effective.get("sort") or "change_pct"),
+        order=str(effective.get("order") or "desc"),
         page=1,
         size=top_n,
         as_of=filters.get("as_of"),
     )
+    # Prefer ignored from list_stocks (authoritative after ensure_fresh)
+    ignored = result.get("filters_ignored") or ignored
+    source = str(result.get("source") or source_hint)
     items = result["items"]
-    rules = _describe_rules(filters)
+    rules = _describe_rules(effective)
+    ignored_labels = [i.get("label") or i.get("key") for i in ignored]
     for it in items:
         it["matched_rules"] = rules
+        if ignored_labels:
+            it["filters_ignored"] = ignored
     return {
         "items": items,
         "hit_count": result["total"],
         "returned": len(items),
-        "filters": filters,
+        "filters": effective,
+        "filters_requested": dict(filters),
+        "filters_ignored": ignored,
         "matched_rules": rules,
         "snapshot_time": result.get("snapshot_time"),
-        "source": result.get("source"),
+        "source": source,
         "session_active": result.get("session_active"),
         "data_label": result.get("data_label"),
         "view_mode": result.get("view_mode"),
         "as_of": result.get("as_of"),
+        "capabilities": result.get("capabilities")
+        or (meta_peek or {}).get("capabilities"),
+        "degraded_note": (
+            f"因数据源降级未生效：{('、'.join(str(x) for x in ignored_labels))}"
+            if ignored_labels
+            else None
+        ),
     }
 
 

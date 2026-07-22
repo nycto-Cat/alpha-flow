@@ -541,7 +541,10 @@ async def run_orchestrator(
 
         # SelectionCase on successful stock research with evidence (plan §7.1)
         case_payload: dict[str, Any] | None = None
-        data_stale = any(i.code == "freshness" for i in ((gate.issues if gate else []) or []))
+        data_stale = any(
+            i.code in {"freshness", "report_stale"}
+            for i in ((gate.issues if gate else []) or [])
+        )
         try:
             stale_scan = await fresh_svc.list_source_status()
             if stale_scan.get("any_stale"):

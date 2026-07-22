@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -12,6 +14,10 @@ from server.market import snapshots as snap
 from server.memory import cards as cards_mem
 from server.memory import graph as kg
 from server.research import cases as case_svc
+
+logger = logging.getLogger(__name__)
+TOOL_TIMEOUT_S = 15.0
+TOTAL_BUDGET_S = 20.0
 
 
 def _wrap(tr: ToolResult | None, *, fallback_source: str) -> dict[str, Any]:
@@ -26,6 +32,17 @@ def _wrap(tr: ToolResult | None, *, fallback_source: str) -> dict[str, Any]:
         }
     data = tr.data if isinstance(tr.data, dict) else {"value": tr.data}
     err = data.get("error") if isinstance(data, dict) else None
+    # News graceful degrade: empty items + summary, still ok for UI
+    if tr.summary and "暂不可用" in str(tr.summary) and isinstance(data, dict) and data.get("degraded"):
+        return {
+            "ok": True,
+            "error": None,
+            "data": data,
+            "summary": tr.summary,
+            "source": tr.source,
+            "data_asof": tr.data_asof.isoformat() if tr.data_asof else None,
+            "degraded": True,
+        }
     return {
         "ok": err is None,
         "error": err,
@@ -34,6 +51,15 @@ def _wrap(tr: ToolResult | None, *, fallback_source: str) -> dict[str, Any]:
         "source": tr.source,
         "data_asof": tr.data_asof.isoformat() if tr.data_asof else None,
     }
+
+
+def _timeout_result(name: str) -> ToolResult:
+    return ToolResult(
+        data={"error": f"{name} timed out after {TOOL_TIMEOUT_S:.0f}s", "ok": False},
+        summary=f"{name} 超时（>{TOOL_TIMEOUT_S:.0f}s）",
+        source=f"timeout.{name}",
+        data_asof=datetime.now(timezone.utc),
+    )
 
 
 def _run(name: str, args: dict[str, Any]) -> ToolResult:
@@ -63,7 +89,7 @@ def _enrich_kline(kline_tr: ToolResult) -> dict[str, Any]:
     data = dict(base.get("data") or {})
     bars = list(data.get("bars") or [])
     if not bars:
-        base["indicators"] = {"ok": False, "error": "no bars"}
+        base["indicators"] = {"ok": False, "error": base.get("error") or "no bars"}
         return base
 
     closes = [float(b["close"]) for b in bars]
@@ -75,14 +101,12 @@ def _enrich_kline(kline_tr: ToolResult) -> dict[str, Any]:
     ma10 = [_ma_at(closes, i, 10) for i in range(len(closes))]
     ma20 = [_ma_at(closes, i, 20) for i in range(len(closes))]
 
-    # MACD series
     ema12 = _ema(closes, 12)
     ema26 = _ema(closes, 26)
     dif = [a - b for a, b in zip(ema12, ema26, strict=True)]
     dea = _ema(dif, 9)
     hist = [2 * (a - b) for a, b in zip(dif, dea, strict=True)]
 
-    # KDJ series (true H/L)
     k_vals: list[float | None] = [None] * len(closes)
     d_vals: list[float | None] = [None] * len(closes)
     j_vals: list[float | None] = [None] * len(closes)
@@ -99,7 +123,6 @@ def _enrich_kline(kline_tr: ToolResult) -> dict[str, Any]:
         j = 3 * k - 2 * d
         k_vals[i], d_vals[i], j_vals[i] = round(k, 4), round(d, 4), round(j, 4)
 
-    # Bollinger mid/upper/lower
     mid: list[float | None] = [None] * len(closes)
     upper: list[float | None] = [None] * len(closes)
     lower: list[float | None] = [None] * len(closes)
@@ -119,9 +142,10 @@ def _enrich_kline(kline_tr: ToolResult) -> dict[str, Any]:
     data["ma10"] = [None if v is None else round(v, 4) for v in ma10]
     data["ma20"] = [None if v is None else round(v, 4) for v in ma20]
     base["data"] = data
+    k_src = base.get("source") or "akshare.kline"
     base["indicators"] = {
         "ok": True,
-        "source": "plugin.tech_indicators.series",
+        "source": k_src,
         "data_asof": base.get("data_asof"),
         "dates": dates,
         "macd": {
@@ -138,11 +162,7 @@ def _enrich_kline(kline_tr: ToolResult) -> dict[str, Any]:
             "k": k_vals,
             "d": d_vals,
             "j": j_vals,
-            "latest": {
-                "k": k_vals[-1],
-                "d": d_vals[-1],
-                "j": j_vals[-1],
-            },
+            "latest": {"k": k_vals[-1], "d": d_vals[-1], "j": j_vals[-1]},
         },
         "bollinger": {
             "mid": mid,
@@ -159,37 +179,105 @@ def _enrich_kline(kline_tr: ToolResult) -> dict[str, Any]:
     return base
 
 
+def _point_from_series(
+    series: dict[str, Any] | None,
+    key: str,
+    *,
+    fallback_source: str,
+) -> dict[str, Any]:
+    if not series or not series.get("ok"):
+        return {
+            "ok": False,
+            "error": (series or {}).get("error") or "no indicator series",
+            "data": None,
+            "summary": None,
+            "source": fallback_source,
+            "data_asof": None,
+        }
+    block = series.get(key) or {}
+    latest = block.get("latest") or {}
+    return {
+        "ok": True,
+        "error": None,
+        "data": latest,
+        "summary": None,
+        "source": series.get("source") or fallback_source,
+        "data_asof": series.get("data_asof"),
+    }
+
+
 async def build_overview(symbol: str) -> dict[str, Any]:
     sym = (symbol or "").strip().upper()
-    # Normalize digits
     digits = "".join(c for c in sym if c.isdigit())
     if len(digits) >= 6:
         sym = digits[-6:].zfill(6)
 
-    # Parallel tool pulls (sync tools → threads)
-    async def _t(name: str, args: dict[str, Any]) -> ToolResult:
-        return await asyncio.to_thread(_run, name, args)
+    t0 = time.monotonic()
 
+    async def _t(name: str, args: dict[str, Any]) -> ToolResult:
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(_run, name, args),
+                timeout=TOOL_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            return _timeout_result(name)
+        except Exception as exc:  # noqa: BLE001
+            return ToolResult(
+                data={"error": str(exc), "ok": False},
+                summary=f"{name} failed: {exc}",
+                source=f"error.{name}",
+                data_asof=datetime.now(timezone.utc),
+            )
+
+    # Quote / kline / financials / news in parallel — indicators derived from kline
     quote_f = asyncio.create_task(_t("query_quote", {"symbol": sym}))
     kline_f = asyncio.create_task(_t("query_kline", {"symbol": sym}))
     fin_f = asyncio.create_task(_t("query_financials", {"symbol": sym}))
-    news_f = asyncio.create_task(_t("query_news", {"symbol": sym, "limit": 15}))
-    # Point indicators (for table badges) — series come from kline enrich
-    macd_f = asyncio.create_task(_t("calc_macd", {"symbol": sym}))
-    kdj_f = asyncio.create_task(_t("calc_kdj", {"symbol": sym}))
-    boll_f = asyncio.create_task(_t("calc_bollinger", {"symbol": sym}))
+    news_f = asyncio.create_task(_t("query_news", {"symbol": sym, "limit": 15, "skip_ingest": True}))
 
-    quote_tr, kline_tr, fin_tr, news_tr, macd_tr, kdj_tr, boll_tr = await asyncio.gather(
-        quote_f, kline_f, fin_f, news_f, macd_f, kdj_f, boll_f
+    remaining = max(0.5, TOTAL_BUDGET_S - (time.monotonic() - t0))
+    done, pending = await asyncio.wait(
+        {quote_f, kline_f, fin_f, news_f},
+        timeout=remaining,
     )
+    for p in pending:
+        p.cancel()
+        try:
+            await p
+        except asyncio.CancelledError:
+            pass
+
+    def _take(task: asyncio.Task[ToolResult], name: str) -> ToolResult:
+        if task in done and not task.cancelled():
+            try:
+                return task.result()
+            except Exception as exc:  # noqa: BLE001
+                return ToolResult(
+                    data={"error": str(exc), "ok": False},
+                    summary=str(exc),
+                    source=f"error.{name}",
+                    data_asof=datetime.now(timezone.utc),
+                )
+        return _timeout_result(name)
+
+    quote_tr = _take(quote_f, "query_quote")
+    kline_tr = _take(kline_f, "query_kline")
+    fin_tr = _take(fin_f, "query_financials")
+    news_tr = _take(news_f, "query_news")
 
     quote = _wrap(quote_tr, fallback_source="akshare.quote")
     kline = _enrich_kline(kline_tr)
     financials = _wrap(fin_tr, fallback_source="akshare.financials")
-    news = _wrap(news_tr, fallback_source="akshare.news")
+    news = _wrap(news_tr, fallback_source="akshare.news.em")
+    series = kline.get("indicators") if isinstance(kline.get("indicators"), dict) else None
 
-    # Snapshot fallback for header quote / PE·PB when live tools flake
-    snap_row = await snap.get_snapshot(sym)
+    # Snapshot fallback for header quote / PE·PB (best-effort; never block overview)
+    snap_row = None
+    try:
+        snap_row = await snap.get_snapshot(sym)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("overview snapshot lookup skipped: %s", exc)
     if snap_row and (not quote.get("ok") or not (quote.get("data") or {}).get("last")):
         quote = {
             "ok": True,
@@ -218,29 +306,21 @@ async def build_overview(symbol: str) -> dict[str, Any]:
         if changed:
             financials = {**financials, "data": fd, "ok": True}
 
-    # Memory / research side channels
     try:
         card_items = await cards_mem.list_cards(symbol=sym, limit=20)
+        cards_err = None
     except Exception as exc:  # noqa: BLE001
         card_items = []
         cards_err = str(exc)
-    else:
-        cards_err = None
 
     try:
         cases_payload = await case_svc.list_cases(symbol=sym, limit=20)
         case_items = cases_payload.get("items") or cases_payload.get("cases") or []
-        if isinstance(cases_payload, dict) and "items" not in cases_payload and isinstance(
-            cases_payload.get("count"), int
-        ):
-            case_items = cases_payload.get("items") or []
+        cases_err = None
     except Exception as exc:  # noqa: BLE001
         case_items = []
         cases_err = str(exc)
-    else:
-        cases_err = None
 
-    # Graph: try company node naming conventions
     name = None
     if isinstance(quote.get("data"), dict):
         name = quote["data"].get("name")
@@ -270,16 +350,16 @@ async def build_overview(symbol: str) -> dict[str, Any]:
         "quote": quote,
         "kline": kline,
         "indicators": {
-            "ok": bool((kline.get("indicators") or {}).get("ok")),
-            "series": kline.get("indicators"),
-            "macd_point": _wrap(macd_tr, fallback_source="plugin.tech_indicators.calc_macd"),
-            "kdj_point": _wrap(kdj_tr, fallback_source="plugin.tech_indicators.calc_kdj"),
-            "bollinger_point": _wrap(
-                boll_tr, fallback_source="plugin.tech_indicators.calc_bollinger"
+            "ok": bool((series or {}).get("ok")),
+            "series": series,
+            "macd_point": _point_from_series(series, "macd", fallback_source="kline.macd"),
+            "kdj_point": _point_from_series(series, "kdj", fallback_source="kline.kdj"),
+            "bollinger_point": _point_from_series(
+                series, "bollinger", fallback_source="kline.bollinger"
             ),
             "unavailable_hint": None
-            if (kline.get("indicators") or {}).get("ok")
-            else "指标依赖 K 线；K 线未接入时显示「数据源待接入」",
+            if (series or {}).get("ok")
+            else (kline.get("error") or "指标依赖 K 线；K 线未就绪"),
         },
         "financials": financials,
         "cards": {
@@ -310,4 +390,5 @@ async def build_overview(symbol: str) -> dict[str, Any]:
             "items": news_items,
         },
         "updated_at": datetime.now(timezone.utc).isoformat(),
+        "elapsed_s": round(time.monotonic() - t0, 2),
     }

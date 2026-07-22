@@ -238,12 +238,30 @@ def check_freshness(
     now = datetime.now(timezone.utc)
     issues: list[GateIssue] = []
     for tr in tool_results:
+        src = (tr.source or "").lower()
+        data = tr.data if isinstance(tr.data, dict) else {}
+
+        # Financials: A-share report disclosure calendar (not minute-age)
+        if "financial" in src or data.get("report_stale") is not None:
+            if data.get("report_stale") is True:
+                got = data.get("report_period_label") or data.get("report_date") or "未知"
+                exp = data.get("expected_period_label") or data.get("expected_period") or "应披露期"
+                issues.append(
+                    GateIssue(
+                        code="report_stale",
+                        message=(
+                            f"财报数据滞后：最新可得 {got}，应披露 {exp}"
+                            f"（源 `{tr.source}`）"
+                        ),
+                        severity="warn",
+                    )
+                )
+            continue
+
         asof = tr.data_asof
         if asof.tzinfo is None:
             asof = asof.replace(tzinfo=timezone.utc)
         age_min = (now - asof).total_seconds() / 60.0
-        # quote-like sources
-        src = (tr.source or "").lower()
         if "news" in src or "rss" in src or "sentiment" in src:
             limit = settings.freshness_news_min
             kind = "news"
@@ -425,8 +443,10 @@ async def run_risk_gate(
                 risk_officer=officer,
             )
 
-    # Annotate stale data
-    if any(i.code == "freshness" for i in issues):
+    # Annotate stale quote/news vs financial report calendar lag
+    if any(i.code == "report_stale" for i in issues):
+        sanitized = "⚠️ 财报数据滞后\n\n" + sanitized
+    elif any(i.code == "freshness" for i in issues):
         sanitized = "⚠️ 数据可能过期\n\n" + sanitized
 
     return GateResult(

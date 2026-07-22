@@ -35,30 +35,49 @@ type Chip = {
   id: string;
   label: string;
   apply: Record<string, number | string>;
+  needsFields?: string[];
 };
 
 const CHIPS: Chip[] = [
   { id: "up5", label: "涨幅>5%", apply: { change_pct_min: 5 } },
   { id: "down5", label: "跌幅>5%", apply: { change_pct_max: -5 } },
-  { id: "turn10", label: "换手>10%", apply: { turnover_rate_min: 10 } },
-  { id: "cap100", label: "市值<100亿", apply: { market_cap_max: 100 } },
-  { id: "cap500", label: "市值<500亿", apply: { market_cap_max: 500 } },
-  { id: "pe30", label: "PE<30", apply: { pe_max: 30 } },
+  { id: "turn10", label: "换手>10%", apply: { turnover_rate_min: 10 }, needsFields: ["turnover_rate"] },
+  { id: "cap100", label: "市值<100亿", apply: { market_cap_max: 100 }, needsFields: ["total_market_cap"] },
+  { id: "cap500", label: "市值<500亿", apply: { market_cap_max: 500 }, needsFields: ["total_market_cap"] },
+  { id: "pe30", label: "PE<30", apply: { pe_max: 30 }, needsFields: ["pe"] },
 ];
 
-const COLS: { key: string; label: string; numeric?: boolean }[] = [
+const COLS: {
+  key: string;
+  label: string;
+  numeric?: boolean;
+  limitedField?: string;
+}[] = [
   { key: "symbol", label: "代码" },
   { key: "name", label: "名称" },
   { key: "latest", label: "最新价", numeric: true },
   { key: "change_pct", label: "涨跌幅", numeric: true },
   { key: "volume", label: "成交量", numeric: true },
   { key: "turnover", label: "成交额", numeric: true },
-  { key: "turnover_rate", label: "换手率", numeric: true },
-  { key: "pe", label: "PE", numeric: true },
-  { key: "pb", label: "PB", numeric: true },
-  { key: "total_market_cap_yi", label: "总市值(亿)", numeric: true },
-  { key: "industry", label: "行业" },
+  { key: "turnover_rate", label: "换手率", numeric: true, limitedField: "turnover_rate" },
+  { key: "pe", label: "PE", numeric: true, limitedField: "pe" },
+  { key: "pb", label: "PB", numeric: true, limitedField: "pb" },
+  {
+    key: "total_market_cap_yi",
+    label: "总市值(亿)",
+    numeric: true,
+    limitedField: "total_market_cap",
+  },
+  { key: "industry", label: "行业", limitedField: "industry" },
 ];
+
+type SourceCapabilities = {
+  limited?: boolean;
+  source_label?: string;
+  unsupported_fields?: string[];
+  unsupported_labels?: string[];
+  banner?: string | null;
+};
 
 function fmtNum(v: number | null | undefined, digits = 2): string {
   if (v == null || Number.isNaN(Number(v))) return "—";
@@ -88,6 +107,7 @@ export function StocksPage() {
     snapshot_count?: number;
     view_mode?: string;
     as_of?: string | null;
+    capabilities?: SourceCapabilities;
   }>({ snapshot_time: null, source: "" });
   const [asOf, setAsOf] = useState<string>(""); // "" = live
   const [tradeDates, setTradeDates] = useState<{ trade_date: string; count: number }[]>([]);
@@ -153,7 +173,19 @@ export function StocksPage() {
         snapshot_count: data.snapshot_count,
         view_mode: data.view_mode,
         as_of: data.as_of,
+        capabilities: data.capabilities,
       });
+      const unsupported: string[] = data.capabilities?.unsupported_fields || [];
+      if (unsupported.length > 0) {
+        setActiveChips((prev) => {
+          const next = new Set(prev);
+          for (const c of CHIPS) {
+            if (c.needsFields?.some((f) => unsupported.includes(f))) next.delete(c.id);
+          }
+          return next;
+        });
+        if (unsupported.includes("industry")) setIndustry("");
+      }
       setLastRefreshError(
         typeof data.last_refresh_error === "string" && data.last_refresh_error
           ? data.last_refresh_error
@@ -203,7 +235,26 @@ export function StocksPage() {
     void load();
   }, [load]);
 
+  const unsupportedFields = useMemo(() => {
+    const fromCaps = meta.capabilities?.unsupported_fields;
+    if (fromCaps?.length) return new Set(fromCaps);
+    // Fallback when API older / capabilities missing
+    if ((meta.source || "").includes("sina")) {
+      return new Set(["turnover_rate", "pe", "pb", "total_market_cap", "industry"]);
+    }
+    return new Set<string>();
+  }, [meta.capabilities, meta.source]);
+
+  const sourceLimited = unsupportedFields.size > 0;
+  const capabilityBanner =
+    meta.capabilities?.banner ||
+    (sourceLimited
+      ? `当前来源为${meta.capabilities?.source_label || "新浪"}，该源不提供换手率/PE/PB/市值/行业数据；恢复东财连接后自动补全`
+      : null);
+
   const toggleChip = (id: string) => {
+    const chip = CHIPS.find((c) => c.id === id);
+    if (chip?.needsFields?.some((f) => unsupportedFields.has(f))) return;
     setPage(1);
     setActiveChips((prev) => {
       const next = new Set(prev);
@@ -435,7 +486,16 @@ export function StocksPage() {
                 setIndustry(e.target.value);
                 setPage(1);
               }}
-              className="rounded-[8px] border border-line bg-elevated px-2 py-1.5 text-[13px] text-ink"
+              disabled={unsupportedFields.has("industry")}
+              title={
+                unsupportedFields.has("industry")
+                  ? "当前数据源不提供行业字段"
+                  : undefined
+              }
+              className={[
+                "rounded-[8px] border border-line bg-elevated px-2 py-1.5 text-[13px] text-ink",
+                unsupportedFields.has("industry") ? "cursor-not-allowed opacity-45" : "",
+              ].join(" ")}
             >
               <option value="">全部行业</option>
               {industries.map((i) => (
@@ -454,23 +514,36 @@ export function StocksPage() {
             </Button>
           </div>
           <div className="flex flex-wrap gap-1.5">
-            {CHIPS.map((c) => (
-              <button
-                key={c.id}
-                type="button"
-                onClick={() => toggleChip(c.id)}
-                className={[
-                  "rounded-[6px] border px-2 py-1 text-[12px] transition-colors",
-                  activeChips.has(c.id)
-                    ? "border-accent bg-elevated text-accent"
-                    : "border-line text-muted hover:text-ink",
-                ].join(" ")}
-              >
-                {c.label}
-              </button>
-            ))}
+            {CHIPS.map((c) => {
+              const disabled = Boolean(
+                c.needsFields?.some((f) => unsupportedFields.has(f)),
+              );
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  disabled={disabled}
+                  title={disabled ? "当前数据源不支持该筛选（字段缺失）" : undefined}
+                  onClick={() => toggleChip(c.id)}
+                  className={[
+                    "rounded-[6px] border px-2 py-1 text-[12px] transition-colors",
+                    disabled
+                      ? "cursor-not-allowed border-line/50 text-muted/45"
+                      : activeChips.has(c.id)
+                        ? "border-accent bg-elevated text-accent"
+                        : "border-line text-muted hover:text-ink",
+                  ].join(" ")}
+                >
+                  {c.label}
+                </button>
+              );
+            })}
           </div>
         </div>
+
+        {capabilityBanner ? (
+          <Banner tone="info">{capabilityBanner}</Banner>
+        ) : null}
 
         {meta.source?.startsWith("alphaflow.demo") ? <DemoDataBanner /> : null}
 
@@ -486,21 +559,29 @@ export function StocksPage() {
                     aria-label="全选本页"
                   />
                 </TH>
-                {COLS.map((c) => (
-                  <TH
-                    key={c.key}
-                    className={c.numeric ? "cursor-pointer text-right" : "cursor-pointer"}
-                    onClick={() => toggleSort(c.key)}
-                  >
-                    {c.label}
-                    {sort === c.key ||
-                    (c.key === "total_market_cap_yi" && sort === "total_market_cap")
-                      ? order === "desc"
-                        ? " ↓"
-                        : " ↑"
-                      : ""}
-                  </TH>
-                ))}
+                {COLS.map((c) => {
+                  const limited =
+                    Boolean(c.limitedField) && unsupportedFields.has(c.limitedField!);
+                  return (
+                    <TH
+                      key={c.key}
+                      className={[
+                        c.numeric ? "cursor-pointer text-right" : "cursor-pointer",
+                        limited ? "text-muted/55" : "",
+                      ].join(" ")}
+                      title={limited ? "当前数据源不提供该字段" : undefined}
+                      onClick={() => toggleSort(c.key)}
+                    >
+                      {limited ? `${c.label}¹` : c.label}
+                      {sort === c.key ||
+                      (c.key === "total_market_cap_yi" && sort === "total_market_cap")
+                        ? order === "desc"
+                          ? " ↓"
+                          : " ↑"
+                        : ""}
+                    </TH>
+                  );
+                })}
               </TR>
             </THead>
             <TBody>
@@ -534,13 +615,63 @@ export function StocksPage() {
                     </TD>
                     <TD className="text-right font-num">{fmtNum(row.volume, 0)}</TD>
                     <TD className="text-right font-num">{fmtNum(row.turnover, 0)}</TD>
-                    <TD className="text-right font-num">
-                      {row.turnover_rate == null ? "—" : `${fmtNum(row.turnover_rate)}%`}
+                    <TD
+                      className="text-right font-num text-muted/50"
+                      title={
+                        unsupportedFields.has("turnover_rate")
+                          ? "当前数据源不提供换手率"
+                          : undefined
+                      }
+                    >
+                      {unsupportedFields.has("turnover_rate")
+                        ? "—"
+                        : row.turnover_rate == null
+                          ? "—"
+                          : `${fmtNum(row.turnover_rate)}%`}
                     </TD>
-                    <TD className="text-right font-num">{fmtNum(row.pe)}</TD>
-                    <TD className="text-right font-num">{fmtNum(row.pb)}</TD>
-                    <TD className="text-right font-num">{fmtNum(row.total_market_cap_yi)}</TD>
-                    <TD className="text-muted">{row.industry || "—"}</TD>
+                    <TD
+                      className={[
+                        "text-right font-num",
+                        unsupportedFields.has("pe") ? "text-muted/50" : "",
+                      ].join(" ")}
+                      title={unsupportedFields.has("pe") ? "当前数据源不提供 PE" : undefined}
+                    >
+                      {unsupportedFields.has("pe") ? "—" : fmtNum(row.pe)}
+                    </TD>
+                    <TD
+                      className={[
+                        "text-right font-num",
+                        unsupportedFields.has("pb") ? "text-muted/50" : "",
+                      ].join(" ")}
+                      title={unsupportedFields.has("pb") ? "当前数据源不提供 PB" : undefined}
+                    >
+                      {unsupportedFields.has("pb") ? "—" : fmtNum(row.pb)}
+                    </TD>
+                    <TD
+                      className={[
+                        "text-right font-num",
+                        unsupportedFields.has("total_market_cap") ? "text-muted/50" : "",
+                      ].join(" ")}
+                      title={
+                        unsupportedFields.has("total_market_cap")
+                          ? "当前数据源不提供市值"
+                          : undefined
+                      }
+                    >
+                      {unsupportedFields.has("total_market_cap")
+                        ? "—"
+                        : fmtNum(row.total_market_cap_yi)}
+                    </TD>
+                    <TD
+                      className="text-muted/50"
+                      title={
+                        unsupportedFields.has("industry")
+                          ? "当前数据源不提供行业"
+                          : undefined
+                      }
+                    >
+                      {unsupportedFields.has("industry") ? "—" : row.industry || "—"}
+                    </TD>
                   </TR>
                 );
               })}

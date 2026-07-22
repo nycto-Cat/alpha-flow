@@ -91,16 +91,54 @@ function Prov({
   );
 }
 
+function sourceLabel(src?: string | null): string | null {
+  if (!src) return null;
+  const s = src.toLowerCase();
+  if (s.includes("timeout")) return "超时";
+  if (s.includes("tencent") || s.includes("gtimg") || s.includes("kline.tx") || s.includes(".tx")) {
+    return "腾讯";
+  }
+  if (s.includes("sina") || s.includes("hq.sina")) return "新浪";
+  if (s.includes("ths")) return "同花顺";
+  if (
+    s.includes("eastmoney") ||
+    s.includes("spot_em") ||
+    s.includes("news.em") ||
+    s.includes("quote.em") ||
+    s.includes("kline.em") ||
+    s.includes("financials.em") ||
+    s.includes(".em")
+  ) {
+    return "东财";
+  }
+  if (s.includes("snapshot")) return "快照";
+  return null;
+}
+
+function SourceBadge({ source }: { source?: string | null }) {
+  const label = sourceLabel(source);
+  if (!label) return null;
+  const tone =
+    label === "东财" ? "info" : label === "新浪" || label === "腾讯" ? "warn" : "muted";
+  return (
+    <Badge tone={tone} title={source || undefined}>
+      来源·{label}
+    </Badge>
+  );
+}
+
 function EmptyBlock({ hint }: { hint?: string | null }) {
   const raw = (hint || "").trim();
   const friendly =
     !raw
-      ? "数据源待接入"
-      : /HTTPSConnectionPool|ProxyError|Max retries|timeout|网络/i.test(raw)
-        ? "数据源暂不可用（网络/超时），待接入后自动恢复"
-        : raw.length > 80
-          ? `数据源待接入：${raw.slice(0, 80)}…`
-          : `数据源待接入：${raw}`;
+      ? "暂无数据"
+      : /HTTPSConnectionPool|ProxyError|Max retries|timeout|网络|RemoteDisconnected/i.test(raw)
+        ? `数据源暂不可用：${raw.slice(0, 140)}`
+        : raw.includes("暂不可用")
+          ? raw
+          : raw.length > 120
+            ? `${raw.slice(0, 120)}…`
+            : raw;
   return (
     <p className="px-4 py-8 text-center text-[13px] text-muted">{friendly}</p>
   );
@@ -437,6 +475,7 @@ export function StockPage() {
               }
             />
             <Badge tone="muted">{formatDataAsOf(qAsOf)}</Badge>
+            <SourceBadge source={qSrc} />
             {demo ? <Badge tone="warn">演示</Badge> : null}
           </div>
         </div>
@@ -463,10 +502,23 @@ export function StockPage() {
             <CardHeader
               title="日 K · MA5/10/20"
               subtitle={ov?.kline?.source || "query_kline"}
-              action={<Badge tone="muted">{formatDataAsOf(ov?.kline?.data_asof)}</Badge>}
+              action={
+                <div className="flex items-center gap-1.5">
+                  <SourceBadge source={ov?.kline?.source} />
+                  <Badge tone="muted">{formatDataAsOf(ov?.kline?.data_asof)}</Badge>
+                </div>
+              }
             />
             {bars.length === 0 ? (
-              <EmptyBlock hint={ov?.kline?.error ? String(ov.kline.error) : "K 线数据源待接入"} />
+              <EmptyBlock
+                hint={
+                  ov?.kline?.error
+                    ? String(ov.kline.error)
+                    : ov?.kline?.summary
+                      ? String(ov.kline.summary)
+                      : "K 线暂无数据"
+                }
+              />
             ) : (
               <div className="px-2 pb-2">
                 <ReactECharts option={candleOption} style={{ height: 360 }} opts={{ renderer: "canvas" }} />
@@ -514,15 +566,20 @@ export function StockPage() {
               title="基本面"
               subtitle={ov?.financials?.source || "query_financials"}
               action={
-                <Badge tone="muted">{formatDataAsOf(ov?.financials?.data_asof)}</Badge>
+                <div className="flex items-center gap-1.5">
+                  <SourceBadge source={ov?.financials?.source} />
+                  <Badge tone="muted">{formatDataAsOf(ov?.financials?.data_asof)}</Badge>
+                </div>
               }
             />
             {!ov?.financials?.ok && !fin.pe && !fin.roe ? (
               <EmptyBlock
                 hint={
                   ov?.financials?.error
-                    ? `数据源待接入：${String(ov.financials.error)}`
-                    : "基本面数据源待接入"
+                    ? String(ov.financials.error)
+                    : ov?.financials?.summary
+                      ? String(ov.financials.summary)
+                      : "基本面暂无数据"
                 }
               />
             ) : (
@@ -622,10 +679,25 @@ export function StockPage() {
             <CardHeader
               title="最新新闻"
               subtitle={ov?.news?.source}
-              action={<Badge tone="muted">{formatDataAsOf(ov?.news?.data_asof)}</Badge>}
+              action={
+                <div className="flex items-center gap-1.5">
+                  <SourceBadge source={ov?.news?.source} />
+                  <Badge tone="muted">{formatDataAsOf(ov?.news?.data_asof)}</Badge>
+                </div>
+              }
             />
             {newsItems.length === 0 ? (
-              <EmptyBlock hint={ov?.news?.ok === false ? "新闻数据源待接入" : "暂无新闻"} />
+              <EmptyBlock
+                hint={
+                  ov?.news?.summary && String(ov.news.summary).includes("暂不可用")
+                    ? String(ov.news.summary)
+                    : ov?.news?.error
+                      ? String(ov.news.error)
+                      : ov?.news?.ok === false
+                        ? "新闻源（东财）暂不可用"
+                        : "暂无新闻"
+                }
+              />
             ) : (
               <ul className="max-h-64 divide-y divide-line overflow-auto">
                 {newsItems.map((n, i) => (
@@ -677,10 +749,15 @@ function IndCard({
       <CardHeader
         title={title}
         subtitle={source}
-        action={<Badge tone="muted">{formatDataAsOf(asof)}</Badge>}
+        action={
+          <div className="flex items-center gap-1.5">
+            <SourceBadge source={source} />
+            <Badge tone="muted">{formatDataAsOf(asof)}</Badge>
+          </div>
+        }
       />
       {empty || !option ? (
-        <EmptyBlock hint="指标数据源待接入" />
+        <EmptyBlock hint="指标依赖 K 线，暂无序列" />
       ) : (
         <>
           <div className="flex flex-wrap gap-3 px-4 pb-1 text-[12px]">

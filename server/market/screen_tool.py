@@ -89,10 +89,13 @@ def screen_stocks(
             f"市值{yi}亿 PE{it.get('pe')}"
         )
     label = data.get("data_label") or ""
+    degraded = data.get("degraded_note")
     summary = (
         f"命中 {hit} 只（返回前 {len(items)}），"
         f"{label}；前五：{'；'.join(tops) if tops else '无'}"
     )
+    if degraded:
+        summary = f"{summary}。【{degraded}】请勿依据已忽略条件做选股结论。"
     return ToolResult(
         data=data,
         summary=summary,
@@ -109,6 +112,8 @@ SCREEN_STOCKS_SCHEMA: dict[str, Any] = {
             "基于全市场快照按结构化条件筛选股票。"
             "默认用最新 stock_snapshots；传 as_of=YYYY-MM-DD 则查当日 stock_daily 收盘板。"
             "市值参数可用亿元（如 100 表示 100 亿）或元。"
+            "若当前快照来源为新浪等降级源，换手率/PE/PB/市值/行业条件会因字段缺失被忽略，"
+            "并在 summary 中标注「因数据源降级未生效」。"
         ),
         "parameters": {
             "type": "object",
