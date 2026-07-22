@@ -67,6 +67,13 @@ export function deleteSession(id: string) {
   return request<{ ok: boolean }>(`/api/sessions/${id}`, { method: "DELETE" });
 }
 
+export function bulkDeleteSessions(titleContains: string) {
+  return request<{ ok: boolean; deleted: number }>("/api/sessions/bulk_delete", {
+    method: "POST",
+    body: JSON.stringify({ title_contains: titleContains }),
+  });
+}
+
 export type StreamEvent = {
   type: string;
   ts?: string;

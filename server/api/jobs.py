@@ -127,21 +127,23 @@ async def api_job_logs(
 async def api_proactive(
     today: bool = True,
     include_blocked: bool = False,
+    include_read: bool = False,
     limit: int = Query(40, ge=1, le=200),
 ) -> dict[str, Any]:
+    """List proactive messages. Default: unread only; pass include_read=true for history."""
     factory = get_session_factory()
     async with factory() as db:
         stmt = select(ProactiveMessage).order_by(ProactiveMessage.created_at.desc()).limit(limit)
         if not include_blocked:
             stmt = stmt.where(ProactiveMessage.blocked.is_(False))
+        if not include_read:
+            stmt = stmt.where(ProactiveMessage.read.is_(False))
         if today:
             start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-            # use local day approximation — filter in Python if needed
             rows = (await db.execute(stmt)).scalars().all()
             items = []
             for r in rows:
                 if today and r.created_at and r.created_at < start:
-                    # still include recent unread from last 24h for UX
                     age_h = (datetime.now(timezone.utc) - r.created_at).total_seconds() / 3600
                     if age_h > 24:
                         continue
@@ -149,7 +151,28 @@ async def api_proactive(
         else:
             rows = (await db.execute(stmt)).scalars().all()
             items = [_msg_dict(r) for r in rows]
-    return {"items": items, "count": len(items)}
+    return {"items": items, "count": len(items), "include_read": include_read}
+
+
+@router.post("/api/proactive/read_all")
+async def api_proactive_read_all() -> dict[str, Any]:
+    """Mark all unread (non-blocked) proactive messages as read for the current user."""
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(ProactiveMessage).where(
+                    ProactiveMessage.read.is_(False),
+                    ProactiveMessage.blocked.is_(False),
+                )
+            )
+        ).scalars().all()
+        count = 0
+        for r in rows:
+            r.read = True
+            count += 1
+        await db.commit()
+    return {"ok": True, "marked": count}
 
 
 @router.post("/api/proactive/{mid}/read")

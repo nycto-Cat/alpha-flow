@@ -2,12 +2,15 @@ import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { AppShell } from "./layouts/AppShell";
 import { ChatPage } from "./pages/chat/ChatPage";
 import { DashboardPage } from "./pages/DashboardPage";
+import { FreshnessPage } from "./pages/FreshnessPage";
 import { JobsPage } from "./pages/JobsPage";
 import { MemoryPage } from "./pages/MemoryPage";
-import { PlaceholderPage } from "./pages/PlaceholderPage";
+import { PaperPage } from "./pages/PaperPage";
 import { PluginsPage } from "./pages/PluginsPage";
 import { ResearchPage } from "./pages/ResearchPage";
 import { RolesPage } from "./pages/RolesPage";
+import { SettingsPage } from "./pages/SettingsPage";
+import { StockPage } from "./pages/StockPage";
 
 export default function App() {
   return (
@@ -21,7 +24,10 @@ export default function App() {
           <Route path="research" element={<ResearchPage />} />
           <Route path="plugins" element={<PluginsPage />} />
           <Route path="jobs" element={<JobsPage />} />
-          <Route path="settings" element={<PlaceholderPage title="设置" />} />
+          <Route path="freshness" element={<FreshnessPage />} />
+          <Route path="stock/:symbol" element={<StockPage />} />
+          <Route path="paper" element={<PaperPage />} />
+          <Route path="settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>

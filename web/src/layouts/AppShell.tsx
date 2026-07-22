@@ -7,6 +7,7 @@ const NAV: { to: string; label: string; end?: boolean }[] = [
   { to: "/roles", label: "角色" },
   { to: "/memory", label: "记忆" },
   { to: "/research", label: "研究" },
+  { to: "/paper", label: "模拟盘" },
   { to: "/plugins", label: "插件" },
   { to: "/jobs", label: "任务" },
   { to: "/settings", label: "设置" },
@@ -17,6 +18,7 @@ type FreshCat = {
   label: string;
   status: string;
   age_minutes: number | null;
+  last_data_asof?: string | null;
 };
 
 export function AppShell() {
@@ -94,9 +96,9 @@ export function AppShell() {
               ).map((c) => (
                 <Link
                   key={c.category}
-                  to="/plugins"
+                  to={`/freshness?category=${encodeURIComponent(c.category)}`}
                   className="inline-flex items-center gap-1.5 hover:text-ink"
-                  title="查看插件新鲜度"
+                  title={`${c.label}新鲜度详情`}
                 >
                   <FreshDot
                     label={c.label}
@@ -110,6 +112,7 @@ export function AppShell() {
                             : "muted"
                     }
                     age={c.age_minutes}
+                    dataAsOf={c.last_data_asof}
                   />
                 </Link>
               ))}
@@ -135,10 +138,12 @@ function FreshDot({
   label,
   tone,
   age,
+  dataAsOf,
 }: {
   label: string;
   tone: "fresh" | "stale" | "down-source" | "muted";
   age?: number | null;
+  dataAsOf?: string | null;
 }) {
   const color =
     tone === "fresh"
@@ -150,11 +155,24 @@ function FreshDot({
           : "bg-muted";
   const ageText =
     age == null ? "" : age < 1 ? " · 刚刚" : ` · ${Math.round(age)} 分钟前`;
+  let asofText = "";
+  if (dataAsOf) {
+    const d = new Date(dataAsOf);
+    if (!Number.isNaN(d.getTime())) {
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      const dd = String(d.getDate()).padStart(2, "0");
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mi = String(d.getMinutes()).padStart(2, "0");
+      asofText = ` · 截至 ${mm}-${dd} ${hh}:${mi}`;
+    }
+  }
   return (
-    <span className="inline-flex items-center gap-1.5">
+    <span className="inline-flex items-center gap-1.5" title={dataAsOf || undefined}>
       <span className={`h-1.5 w-1.5 rounded-full ${color}`} aria-hidden />
       {label}
-      <span className="text-[11px] opacity-80">{ageText}</span>
+      <span className="font-num text-[11px] opacity-80">
+        {asofText || ageText}
+      </span>
     </span>
   );
 }

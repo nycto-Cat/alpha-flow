@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link } from "react-router-dom";
-import { Badge, Button } from "../components/ui";
+import { Link, useNavigate } from "react-router-dom";
+import {
+  Badge,
+  Button,
+  DemoDataBanner,
+  QuoteCell,
+  Table,
+  TBody,
+  TD,
+  TH,
+  THead,
+  TR,
+} from "../components/ui";
 
 type Proactive = {
   id: string;
@@ -22,13 +33,68 @@ type Summary = {
   freshness: { category: string; status: string; source: string }[];
 };
 
+type WatchRow = {
+  symbol: string;
+  name: string | null;
+  notes?: string | null;
+};
+
+type Quote = {
+  symbol: string;
+  name?: string | null;
+  last?: number | null;
+  change_pct?: number | null;
+  data_asof?: string | null;
+  source?: string;
+  demo?: boolean;
+  ok?: boolean;
+};
+
 export function DashboardPage() {
+  const navigate = useNavigate();
   const [summary, setSummary] = useState<Summary | null>(null);
   const [timeline, setTimeline] = useState<Proactive[]>([]);
+  const [history, setHistory] = useState<Proactive[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [markingAll, setMarkingAll] = useState(false);
+  const [watchlist, setWatchlist] = useState<WatchRow[]>([]);
+  const [quotes, setQuotes] = useState<Record<string, Quote>>({});
+  const [anyDemo, setAnyDemo] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const loadQuotes = useCallback(async (rows: WatchRow[]) => {
+    if (rows.length === 0) {
+      setQuotes({});
+      setAnyDemo(false);
+      return;
+    }
+    const syms = rows.map((r) => r.symbol).join(",");
+    const res = await fetch(`/api/quotes?symbols=${encodeURIComponent(syms)}`);
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    const map: Record<string, Quote> = {};
+    for (const q of data.items || []) {
+      map[String(q.symbol).toUpperCase()] = q;
+      // also key by request symbol variants
+      map[String(q.symbol)] = q;
+    }
+    for (const r of rows) {
+      const hit =
+        map[r.symbol] ||
+        map[r.symbol.toUpperCase()] ||
+        (data.items || []).find(
+          (q: Quote) =>
+            String(q.symbol).replace(/\D/g, "") === r.symbol.replace(/\D/g, ""),
+        );
+      if (hit) map[r.symbol] = hit;
+    }
+    setQuotes(map);
+    setAnyDemo(Boolean(data.any_demo));
+  }, []);
+
   const refresh = useCallback(async () => {
-    const [s, p] = await Promise.all([
+    const [s, p, w] = await Promise.all([
       fetch("/api/dashboard/summary").then((r) => {
         if (!r.ok) throw new Error(r.statusText);
         return r.json();
@@ -37,10 +103,27 @@ export function DashboardPage() {
         if (!r.ok) throw new Error(r.statusText);
         return r.json();
       }),
+      fetch("/api/memory/working").then((r) => {
+        if (!r.ok) throw new Error(r.statusText);
+        return r.json();
+      }),
     ]);
     setSummary(s);
     setTimeline(p.items || []);
-  }, []);
+    const rows = (w.watchlist || []) as WatchRow[];
+    setWatchlist(rows);
+    await loadQuotes(rows);
+    if (historyOpen) {
+      const h = await fetch("/api/proactive?today=false&include_read=true&limit=40").then(
+        (r) => {
+          if (!r.ok) throw new Error(r.statusText);
+          return r.json();
+        },
+      );
+      setHistory((h.items || []).filter((m: Proactive) => m.read));
+      setHistoryLoaded(true);
+    }
+  }, [historyOpen, loadQuotes]);
 
   useEffect(() => {
     void refresh().catch((e: Error) => setError(e.message));
@@ -67,8 +150,49 @@ export function DashboardPage() {
 
   const markRead = async (id: string) => {
     await fetch(`/api/proactive/${id}/read`, { method: "POST" });
+    setTimeline((prev) => prev.filter((m) => m.id !== id));
     await refresh();
   };
+
+  const markAllRead = async () => {
+    setMarkingAll(true);
+    try {
+      await fetch("/api/proactive/read_all", { method: "POST" });
+      setTimeline([]);
+      setHistoryLoaded(false);
+      await refresh();
+    } finally {
+      setMarkingAll(false);
+    }
+  };
+
+  const toggleHistory = async () => {
+    const next = !historyOpen;
+    setHistoryOpen(next);
+    if (next && !historyLoaded) {
+      const h = await fetch("/api/proactive?today=false&include_read=true&limit=40").then(
+        (r) => {
+          if (!r.ok) throw new Error(r.statusText);
+          return r.json();
+        },
+      );
+      setHistory((h.items || []).filter((m: Proactive) => m.read));
+      setHistoryLoaded(true);
+    }
+  };
+
+  const addSymbol = async () => {
+    const raw = window.prompt("添加自选股代码（如 600519）");
+    if (!raw?.trim()) return;
+    await fetch("/api/memory/watchlist", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ symbol: raw.trim() }),
+    });
+    await refresh();
+  };
+
+  const unread = summary?.unread_proactive ?? timeline.length;
 
   const cards = [
     {
@@ -78,7 +202,7 @@ export function DashboardPage() {
     },
     {
       label: "自选异动",
-      value: String(summary?.watchlist_count ?? 0),
+      value: String(watchlist.length || summary?.watchlist_count || 0),
       hint: "工作记忆自选股数",
     },
     {
@@ -99,7 +223,7 @@ export function DashboardPage() {
         <div>
           <h1 className="text-page font-semibold text-ink">工作台</h1>
           <p className="mt-1 text-[13px] text-muted">
-            主动消息经风控门禁后推送；未读在时间线高亮。
+            主动消息经风控门禁后推送；行情数字旁标注数据截至时间。
           </p>
         </div>
         <Button variant="secondary" size="sm" onClick={() => void refresh()}>
@@ -127,20 +251,77 @@ export function DashboardPage() {
       <div className="grid gap-4 lg:grid-cols-3">
         <section className="space-y-3 lg:col-span-2">
           <div className="rounded-[8px] border border-line bg-panel p-4">
-            <h2 className="text-[13px] font-semibold uppercase tracking-[0.05em] text-muted">
-              自选股看板
-            </h2>
-            <p className="mt-3 text-[13px] text-muted">
-              共 {summary?.watchlist_count ?? 0} 只。前往{" "}
-              <Link className="text-accent" to="/memory">
-                记忆
-              </Link>{" "}
-              或{" "}
-              <Link className="text-accent" to="/chat">
-                会话
-              </Link>{" "}
-              发起分析。
-            </p>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-[13px] font-semibold uppercase tracking-[0.05em] text-muted">
+                自选股看板
+              </h2>
+              <div className="flex gap-2">
+                <Button variant="secondary" size="sm" onClick={() => void addSymbol()}>
+                  添加
+                </Button>
+                <Link className="text-[12px] text-accent self-center" to="/paper">
+                  模拟盘
+                </Link>
+              </div>
+            </div>
+            {anyDemo ? (
+              <div className="mt-3">
+                <DemoDataBanner />
+              </div>
+            ) : null}
+            {watchlist.length === 0 ? (
+              <p className="mt-3 text-[13px] text-muted">
+                暂无自选。点「添加」或前往{" "}
+                <Link className="text-accent" to="/chat">
+                  会话
+                </Link>{" "}
+                分析标的。
+              </p>
+            ) : (
+              <div className="mt-3 overflow-x-auto">
+                <Table>
+                  <THead>
+                    <TR>
+                      <TH>代码</TH>
+                      <TH>名称</TH>
+                      <TH className="text-right">最新价 / 涨跌</TH>
+                      <TH>来源</TH>
+                    </TR>
+                  </THead>
+                  <TBody>
+                    {watchlist.map((row) => {
+                      const q = quotes[row.symbol] || quotes[row.symbol.toUpperCase()];
+                      return (
+                        <TR
+                          key={row.symbol}
+                          className="cursor-pointer hover:bg-elevated/40"
+                          onClick={() => navigate(`/stock/${encodeURIComponent(row.symbol)}`)}
+                        >
+                          <TD className="font-num text-accent">{row.symbol}</TD>
+                          <TD>{q?.name || row.name || "—"}</TD>
+                          <TD>
+                            <QuoteCell
+                              last={q?.last}
+                              changePct={q?.change_pct}
+                              dataAsOf={q?.data_asof}
+                            />
+                          </TD>
+                          <TD>
+                            {q?.demo ? (
+                              <Badge tone="warn">demo</Badge>
+                            ) : (
+                              <span className="text-[11px] text-muted">
+                                {String(q?.source || "—").slice(0, 24)}
+                              </span>
+                            )}
+                          </TD>
+                        </TR>
+                      );
+                    })}
+                  </TBody>
+                </Table>
+              </div>
+            )}
           </div>
           <div className="rounded-[8px] border border-line bg-panel p-4">
             <h2 className="text-[13px] font-semibold uppercase tracking-[0.05em] text-muted">
@@ -164,33 +345,34 @@ export function DashboardPage() {
         </section>
 
         <aside className="rounded-[8px] border border-line bg-panel p-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h2 className="text-[13px] font-semibold uppercase tracking-[0.05em] text-muted">
-              今日主动消息
+              主动消息
             </h2>
-            {(summary?.unread_proactive || 0) > 0 ? (
-              <Badge tone="accent">{summary?.unread_proactive} 未读</Badge>
-            ) : null}
+            <div className="flex items-center gap-2">
+              {unread > 0 ? <Badge tone="accent">{unread} 未读</Badge> : null}
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={unread === 0 || markingAll}
+                onClick={() => void markAllRead()}
+              >
+                {markingAll ? "处理中…" : "全部已读"}
+              </Button>
+            </div>
           </div>
           <ol className="mt-3 space-y-2">
             {timeline.length === 0 ? (
-              <li className="py-8 text-center text-[13px] text-muted">
-                暂无推送。在「任务」页创建每分钟测试 job 或点立即执行。
-              </li>
+              <li className="py-8 text-center text-[13px] text-muted">暂无未读消息</li>
             ) : null}
             {timeline.map((m) => (
               <li
                 key={m.id}
-                className={[
-                  "rounded-[6px] border px-3 py-2 transition-colors duration-150",
-                  m.read
-                    ? "border-line/60 bg-base/40"
-                    : "border-accent/40 bg-elevated shadow-[inset_3px_0_0_0_#c9a86a]",
-                ].join(" ")}
+                className="rounded-[6px] border border-accent/40 bg-elevated px-3 py-2 shadow-[inset_3px_0_0_0_var(--color-accent)] transition-colors duration-150"
               >
                 <div className="flex items-start justify-between gap-2">
                   <p className="text-[13px] text-ink">{m.title}</p>
-                  {!m.read ? <Badge tone="accent">未读</Badge> : null}
+                  <Badge tone="accent">未读</Badge>
                 </div>
                 <p className="mt-1 line-clamp-3 text-[12px] text-muted">{m.body}</p>
                 <div className="mt-2 flex items-center justify-between gap-2">
@@ -203,20 +385,47 @@ export function DashboardPage() {
                         会话
                       </Link>
                     ) : null}
-                    {!m.read ? (
-                      <button
-                        type="button"
-                        className="text-[11px] text-muted hover:text-ink"
-                        onClick={() => void markRead(m.id)}
-                      >
-                        标为已读
-                      </button>
-                    ) : null}
+                    <button
+                      type="button"
+                      className="text-[11px] text-muted hover:text-ink"
+                      onClick={() => void markRead(m.id)}
+                    >
+                      标为已读
+                    </button>
                   </div>
                 </div>
               </li>
             ))}
           </ol>
+
+          <div className="mt-4 border-t border-line pt-3">
+            <button
+              type="button"
+              className="text-[12px] text-muted hover:text-accent"
+              onClick={() => void toggleHistory()}
+            >
+              {historyOpen ? "收起历史已读 ▴" : "查看历史已读 ▾"}
+            </button>
+            {historyOpen ? (
+              <ol className="mt-2 max-h-64 space-y-2 overflow-auto">
+                {history.length === 0 ? (
+                  <li className="py-4 text-center text-[12px] text-muted">暂无已读记录</li>
+                ) : null}
+                {history.map((m) => (
+                  <li
+                    key={m.id}
+                    className="rounded-[6px] border border-line/60 bg-base/40 px-3 py-2"
+                  >
+                    <p className="text-[12px] text-ink">{m.title}</p>
+                    <p className="mt-1 line-clamp-2 text-[11px] text-muted">{m.body}</p>
+                    <span className="mt-1 block text-[10px] text-muted">
+                      {String(m.created_at || "").slice(0, 16)}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            ) : null}
+          </div>
         </aside>
       </div>
     </div>

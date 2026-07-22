@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import ReactECharts from "echarts-for-react";
 import { Badge, Banner, Button, Card, Drawer, Table, TBody, TD, TH, THead, TR } from "../components/ui";
-import { tokens } from "../styles/tokens";
+import { accentAlpha, useThemeTokens } from "../styles/tokens";
 
 type TabId = "cases" | "factors" | "backtests";
 
@@ -107,6 +107,7 @@ export function ResearchPage({
 }
 
 function ProgressRing({ ratio }: { ratio: number }) {
+  const { tokens } = useThemeTokens();
   const r = 18;
   const c = 2 * Math.PI * r;
   const pct = Math.max(0, Math.min(1, ratio));
@@ -341,6 +342,7 @@ function MissingHint({ label }: { label: string }) {
 }
 
 function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
+  const { tokens, themeId } = useThemeTokens();
   const [items, setItems] = useState<any[]>([]);
   const [selected, setSelected] = useState<any | null>(null);
 
@@ -393,11 +395,11 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
           smooth: true,
           showSymbol: false,
           lineStyle: { color: tokens.accent, width: 2 },
-          areaStyle: { color: "rgba(201,168,106,0.12)" },
+          areaStyle: { color: accentAlpha(tokens, 0.12) },
         },
       ],
     };
-  }, [latest]);
+  }, [latest, tokens, themeId]);
 
   const layerOption = useMemo(() => {
     const layers = latest?.layer_annual || [];
@@ -428,7 +430,7 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
         },
       ],
     };
-  }, [latest]);
+  }, [latest, tokens, themeId]);
 
   return (
     <div className="grid gap-4 lg:grid-cols-[1fr_1.2fr]">
@@ -520,6 +522,7 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
 }
 
 function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
+  const { tokens, themeId } = useThemeTokens();
   const [items, setItems] = useState<any[]>([]);
   const [selected, setSelected] = useState<any | null>(null);
   const [importing, setImporting] = useState(false);
@@ -618,11 +621,11 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
           smooth: true,
           showSymbol: false,
           lineStyle: { color: tokens.up, width: 1 },
-          areaStyle: { color: "rgba(194,69,58,0.22)" },
+          areaStyle: { color: accentAlpha({ ...tokens, accent: tokens.up }, 0.22) },
         },
       ],
     };
-  }, [selected]);
+  }, [selected, tokens, themeId]);
 
   const heatOption = useMemo(() => {
     const monthly = selected?.monthly_returns || {};
@@ -678,7 +681,7 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
         },
       ],
     };
-  }, [selected]);
+  }, [selected, tokens, themeId]);
 
   return (
     <div className="space-y-4">

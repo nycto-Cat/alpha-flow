@@ -18,6 +18,7 @@ from server.services.active_runs import active_runs
 from server.services.sessions import (
     add_message,
     auto_title_for_session,
+    bulk_delete_sessions,
     delete_session,
     ensure_session,
     event_to_persistable,
@@ -45,6 +46,10 @@ class SessionCreateRequest(BaseModel):
     title: str | None = None
 
 
+class BulkDeleteRequest(BaseModel):
+    title_contains: str = Field(min_length=1, max_length=128)
+
+
 @router.get("/api/sessions")
 async def api_list_sessions(
     q: str | None = Query(default=None),
@@ -66,6 +71,12 @@ async def api_create_session(body: SessionCreateRequest) -> dict[str, Any]:
         "created_at": sess.created_at.isoformat() if sess.created_at else None,
         "updated_at": sess.updated_at.isoformat() if sess.updated_at else None,
     }
+
+
+@router.post("/api/sessions/bulk_delete")
+async def api_bulk_delete_sessions(body: BulkDeleteRequest) -> dict[str, Any]:
+    deleted = await bulk_delete_sessions(title_contains=body.title_contains)
+    return {"ok": True, "deleted": deleted}
 
 
 @router.get("/api/sessions/{session_id}")
@@ -176,6 +187,7 @@ async def _handle_stream_event(session_id: str, event: dict[str, Any], token_buf
                 "selection_case_id",
                 "backtest_status",
                 "data_stale",
+                "demo_data",
                 "is_selection",
                 "is_strategy",
             )

@@ -430,7 +430,10 @@ async def run_agent_loop(
 
         yield se.risk_gate_event(sid, decision="pass", reason="M1 stub — full gate in M3")
         yield se.role_end(sid, role)
-        yield se.done_event(sid, status="ok")
+        demo_data = bool(tool_trace) and all(
+            str(t.get("source") or "").startswith("alphaflow.demo.") for t in tool_trace
+        )
+        yield se.done_event(sid, status="ok", meta={"demo_data": demo_data})
 
     except ModelProviderError as exc:
         yield se.error_event(sid, str(exc), code="llm_error")

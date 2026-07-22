@@ -2,24 +2,35 @@
 
 /*
  * AlphaFlow design tokens — plan §8.1
- * 金融终端气质：深色、低饱和、暖调。禁止亮蓝紫渐变。
+ * 金融终端气质：深色、低饱和。多套深色变体，经 html[data-theme] 切换。
+ * 预设：gold(暗金) | slate(石墨蓝灰) | moss(墨绿) | umber(暖棕)
  */
+
+/* Shared structural tokens (not theme-tinted) */
 @theme {
-  /* Surfaces */
+  --font-sans: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", "Segoe UI",
+    system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, Consolas,
+    monospace;
+
+  --text-page: 1.125rem;
+  --text-card-title: 0.8125rem;
+  --text-body: 0.875rem;
+
+  --radius-card: 8px;
+  --sidebar-width: 240px;
+  --sidebar-collapsed: 64px;
+  --topbar-height: 56px;
+
+  /* Defaults = gold; overridden by [data-theme] below */
   --color-base: #121110;
   --color-panel: #1a1815;
   --color-elevated: #232019;
   --color-line: #2e2a23;
-
-  /* Text */
   --color-ink: #ede8df;
   --color-muted: #8a8378;
-
-  /* Accent (暗金) */
   --color-accent: #c9a86a;
   --color-accent-dim: #6b5b3e;
-
-  /* Market / status */
   --color-up: #c2453a;
   --color-down: #3e7a5e;
   --color-warn: #c98a2d;
@@ -27,28 +38,87 @@
   --color-fresh: #3e7a5e;
   --color-stale: #c98a2d;
   --color-down-source: #c2453a;
+}
 
-  /* Typography */
-  --font-sans: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", "Segoe UI",
-    system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, Consolas,
-    monospace;
+/* ── gold（暗金，默认） ── */
+:root,
+html[data-theme="gold"] {
+  color-scheme: dark;
+  --color-base: #121110;
+  --color-panel: #1a1815;
+  --color-elevated: #232019;
+  --color-line: #2e2a23;
+  --color-ink: #ede8df;
+  --color-muted: #8a8378;
+  --color-accent: #c9a86a;
+  --color-accent-dim: #6b5b3e;
+  --color-up: #c2453a;
+  --color-down: #3e7a5e;
+  --color-warn: #c98a2d;
+  --color-info: #5e7a8a;
+  --color-fresh: #3e7a5e;
+  --color-stale: #c98a2d;
+  --color-down-source: #c2453a;
+}
 
-  --text-page: 1.125rem; /* 18px page title */
-  --text-card-title: 0.8125rem; /* 13px */
-  --text-body: 0.875rem; /* 14px */
+/* ── slate（石墨蓝灰） ── */
+html[data-theme="slate"] {
+  --color-base: #0e1216;
+  --color-panel: #151a20;
+  --color-elevated: #1c232c;
+  --color-line: #2a3340;
+  --color-ink: #e4e8ed;
+  --color-muted: #7a8494;
+  --color-accent: #7a9bb8;
+  --color-accent-dim: #3d5166;
+  --color-up: #b84a42;
+  --color-down: #3d7a68;
+  --color-warn: #b8903a;
+  --color-info: #5a7a92;
+  --color-fresh: #3d7a68;
+  --color-stale: #b8903a;
+  --color-down-source: #b84a42;
+}
 
-  --radius-card: 8px;
-  --sidebar-width: 240px;
-  --sidebar-collapsed: 64px;
-  --topbar-height: 56px;
+/* ── moss（墨绿） ── */
+html[data-theme="moss"] {
+  --color-base: #0f1411;
+  --color-panel: #161c18;
+  --color-elevated: #1e2620;
+  --color-line: #2a332c;
+  --color-ink: #e6ebe6;
+  --color-muted: #7a8a7e;
+  --color-accent: #7a9e78;
+  --color-accent-dim: #3f5640;
+  --color-up: #b85048;
+  --color-down: #3e7a5e;
+  --color-warn: #b8903a;
+  --color-info: #5e7a6e;
+  --color-fresh: #3e7a5e;
+  --color-stale: #b8903a;
+  --color-down-source: #b85048;
+}
+
+/* ── umber（暖棕） ── */
+html[data-theme="umber"] {
+  --color-base: #14110e;
+  --color-panel: #1c1713;
+  --color-elevated: #262019;
+  --color-line: #3a3026;
+  --color-ink: #f0e8dc;
+  --color-muted: #9a8b78;
+  --color-accent: #c4895a;
+  --color-accent-dim: #6b4e35;
+  --color-up: #c2453a;
+  --color-down: #4a7a58;
+  --color-warn: #c98a2d;
+  --color-info: #7a6e5e;
+  --color-fresh: #4a7a58;
+  --color-stale: #c98a2d;
+  --color-down-source: #c2453a;
 }
 
 @layer base {
-  :root {
-    color-scheme: dark;
-  }
-
   html,
   body,
   #root {
@@ -66,7 +136,7 @@
     -moz-osx-font-smoothing: grayscale;
   }
 
-  /* Subtle warm grain — atmosphere without purple glow */
+  /* Subtle grain — atmosphere without purple glow */
   body::before {
     content: "";
     pointer-events: none;
@@ -88,7 +158,6 @@
     text-wrap: balance;
   }
 
-  /* Numbers: always tabular / mono */
   .font-num {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;

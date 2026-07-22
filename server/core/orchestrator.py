@@ -13,7 +13,14 @@ from uuid import uuid4
 
 from server.config import Settings, get_settings
 from server.core import stream as se
-from server.core.guardrails import SELECTION_HINTS, STRATEGY_HINTS, GateResult, check_numbers, run_risk_gate
+from server.core.guardrails import (
+    SELECTION_HINTS,
+    STRATEGY_HINTS,
+    GateResult,
+    check_numbers,
+    is_demo_data_batch,
+    run_risk_gate,
+)
 from server.core.model_provider import ModelProvider, ModelProviderError
 from server.core.roles import RoleDef, get_role, load_roles
 from server.core.stream import StreamEvent
@@ -496,6 +503,7 @@ async def run_orchestrator(
                 else ("untested" if (is_selection or is_strategy) else None)
             ),
             "data_stale": data_stale,
+            "demo_data": is_demo_data_batch(tool_results),
             "is_selection": is_selection,
             "is_strategy": is_strategy,
         }

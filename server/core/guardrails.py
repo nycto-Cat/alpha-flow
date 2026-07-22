@@ -153,6 +153,17 @@ def _canon(num: str) -> str:
         return s
 
 
+def is_demo_source(source: str | None) -> bool:
+    return bool(source and str(source).startswith("alphaflow.demo."))
+
+
+def is_demo_data_batch(tool_results: list[ToolResult]) -> bool:
+    """True when this turn used tools and every source is alphaflow.demo.*."""
+    if not tool_results:
+        return False
+    return all(is_demo_source(tr.source) for tr in tool_results)
+
+
 def allowed_number_set(tool_results: list[ToolResult]) -> set[str]:
     allowed: set[str] = set()
     for tr in tool_results:

@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Badge, Banner, Button, Card, Drawer } from "../../components/ui";
+import { Badge, Banner, Button, Card, CitationBadges, DemoDataBanner, Drawer } from "../../components/ui";
 import type { TraceState, UiMessage } from "../../hooks/useSessionChat";
 
 export const ROLE_META: Record<
@@ -119,7 +119,11 @@ export function MessagePane({
             ? String(m.payload.selection_case_id)
             : null;
           const stale = Boolean(m.payload?.data_stale) || m.content.startsWith("⚠️ 数据可能过期");
+          const demoData = Boolean(m.payload?.demo_data);
           const untested = showUntestedBadge(m);
+          const citations = Array.isArray(m.payload?.citations)
+            ? (m.payload!.citations as Array<{ source: string; data_asof?: string | null }>)
+            : undefined;
 
           return (
             <div key={m.id} className="flex gap-3">
@@ -131,6 +135,11 @@ export function MessagePane({
               </div>
               <div className={`w-1 shrink-0 rounded-full ${rm.bar}`} />
               <div className="min-w-0 flex-1">
+                {demoData ? (
+                  <div className="mb-2">
+                    <DemoDataBanner />
+                  </div>
+                ) : null}
                 {stale ? (
                   <div className="mb-2">
                     <Banner tone="warn">数据可能过期</Banner>
@@ -156,6 +165,9 @@ export function MessagePane({
                     <span className="ml-0.5 inline-block h-3 w-1.5 animate-pulse bg-accent/80" />
                   ) : null}
                 </div>
+                {!m.streaming ? (
+                  <CitationBadges citations={citations} text={m.content} />
+                ) : null}
               </div>
             </div>
           );

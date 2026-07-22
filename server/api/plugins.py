@@ -2,23 +2,68 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import select
 
 from server.config import get_settings
+from server.core.tools import demo_tools_enabled, run_tool
 from server.plugins.registry import (
     freshness_by_category,
     get_plugin,
     get_plugins,
     list_plugins_public,
+    plugin_public_dict,
 )
+from server.research import freshness as freshness_svc
 from server.storage.db import get_session_factory
 from server.storage.models import DataSourceStatus
 
 router = APIRouter(prefix="/api", tags=["plugins"])
+
+
+def _quote_item(symbol: str) -> dict[str, Any]:
+    tr = run_tool("query_quote", {"symbol": symbol})
+    data = tr.data if isinstance(tr.data, dict) else {}
+    source = str(tr.source or "")
+    return {
+        "symbol": str(data.get("symbol") or symbol),
+        "name": data.get("name"),
+        "last": data.get("last"),
+        "change_pct": data.get("change_pct"),
+        "open": data.get("open"),
+        "high": data.get("high"),
+        "low": data.get("low"),
+        "volume": data.get("volume"),
+        "pe": data.get("pe"),
+        "pb": data.get("pb"),
+        "source": source,
+        "data_asof": tr.data_asof.isoformat() if tr.data_asof else None,
+        "demo": source.startswith("alphaflow.demo."),
+        "ok": "error" not in data,
+        "error": data.get("error"),
+        "summary": tr.summary,
+    }
+
+
+@router.get("/quotes")
+async def api_quotes(
+    symbols: str = Query(..., min_length=1, description="Comma-separated symbols"),
+) -> dict[str, Any]:
+    """Batch live quotes via registered query_quote (akshare or demo)."""
+    syms = [s.strip() for s in symbols.split(",") if s.strip()][:40]
+    if not syms:
+        raise HTTPException(400, "symbols required")
+    items = await asyncio.to_thread(lambda: [_quote_item(s) for s in syms])
+    return {
+        "items": items,
+        "count": len(items),
+        "any_demo": any(bool(i.get("demo")) for i in items),
+        "demo_tools_enabled": demo_tools_enabled(),
+    }
 
 
 @router.get("/plugins")
@@ -36,8 +81,6 @@ async def api_get_plugin(name: str) -> dict[str, Any]:
     p = get_plugin(name)
     if p is None:
         raise HTTPException(404, "plugin not found")
-    from server.plugins.registry import plugin_public_dict
-
     return plugin_public_dict(p)
 
 
@@ -102,3 +145,13 @@ async def api_freshness() -> dict[str, Any]:
         "categories": list(cats.values()),
         "updated_at": now.isoformat(),
     }
+
+
+@router.get("/freshness/detail")
+async def api_freshness_detail(
+    category: str = Query(..., min_length=1, description="quote|news|announcement|fundamental"),
+) -> dict[str, Any]:
+    detail = await freshness_svc.category_detail(category)
+    if detail is None:
+        raise HTTPException(400, f"unknown category: {category}")
+    return detail

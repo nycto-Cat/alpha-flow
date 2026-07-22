@@ -7,6 +7,7 @@ export function ChatPage() {
   const chat = useSessionChat();
   const [traceOpen, setTraceOpen] = useState(true);
   const [evidenceCaseId, setEvidenceCaseId] = useState<string | null>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -24,6 +25,18 @@ export function ChatPage() {
         onQuery={chat.setQuery}
         onSelect={(id) => void chat.selectSession(id)}
         onNew={() => void chat.newChat()}
+        onDelete={(id) => void chat.removeSession(id)}
+        bulkBusy={bulkBusy}
+        onBulkClear={(kw) => {
+          setBulkBusy(true);
+          void chat
+            .clearTestSessions(kw)
+            .then((n) => {
+              window.alert(`已清空 ${n} 条匹配会话`);
+            })
+            .catch((e: Error) => window.alert(e.message))
+            .finally(() => setBulkBusy(false));
+        }}
       />
       <MessagePane
         messages={chat.messages}

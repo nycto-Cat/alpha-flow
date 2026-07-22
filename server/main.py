@@ -72,6 +72,7 @@ async def health() -> dict[str, Any]:
     llm_ok, llm_err = await ModelProvider(settings).healthcheck()
     body = {
         "status": "ok" if all_ok else "degraded",
+        "demo_tools_enabled": bool(settings.demo_tools),
         "config": settings.summary(),
         "dependencies": [s.to_dict() for s in statuses],
         "llm": {

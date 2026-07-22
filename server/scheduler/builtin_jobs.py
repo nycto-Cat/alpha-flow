@@ -14,6 +14,7 @@ from server.knowledge.connectors import announcement as ann_conn
 from server.knowledge.connectors import rss as rss_conn
 from server.memory import cards as cards_mem
 from server.memory import working
+from server.research.freshness import append_status_history
 from server.scheduler.publish import append_run_log, publish_proactive
 from server.storage.db import get_session_factory
 from server.storage.models import AnalysisCard, DataSourceStatus, RoleGrowth
@@ -176,15 +177,25 @@ async def job_freshness_scan(job_id: str, **_kw: Any) -> dict[str, Any]:
             if status in ("stale", "down"):
                 stale += 1
             row = await db.get(DataSourceStatus, fr.source)
+            success_at = fr.last_success_at or (row.last_success_at if row else None) or now
+            asof_at = fr.last_data_asof or fr.last_success_at or (row.last_data_asof if row else None) or now
+            resolved = status if status != "n/a" else "down"
             if row is None:
                 row = DataSourceStatus(
                     source=fr.source,
                     category=fr.category,
-                    last_success_at=fr.last_success_at or now,
-                    last_data_asof=fr.last_data_asof or fr.last_success_at or now,
+                    last_success_at=success_at,
+                    last_data_asof=asof_at,
                     threshold_min=thr,
-                    status=status if status != "n/a" else "down",
-                    detail={"note": fr.detail},
+                    status=resolved,
+                    detail=append_status_history(
+                        {"note": fr.detail},
+                        now=now,
+                        status=resolved,
+                        last_success_at=success_at,
+                        last_data_asof=asof_at,
+                        note=fr.detail,
+                    ),
                 )
                 db.add(row)
             else:
@@ -192,8 +203,15 @@ async def job_freshness_scan(job_id: str, **_kw: Any) -> dict[str, Any]:
                 row.last_success_at = fr.last_success_at or row.last_success_at or now
                 row.last_data_asof = fr.last_data_asof or fr.last_success_at or now
                 row.threshold_min = thr
-                row.status = status if status != "n/a" else "down"
-                row.detail = {"note": fr.detail}
+                row.status = resolved
+                row.detail = append_status_history(
+                    row.detail,
+                    now=now,
+                    status=resolved,
+                    last_success_at=row.last_success_at,
+                    last_data_asof=row.last_data_asof,
+                    note=fr.detail,
+                )
                 row.updated_at = now
         await db.commit()
     body = (

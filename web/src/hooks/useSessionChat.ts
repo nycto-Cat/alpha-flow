@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   createSession,
+  deleteSession,
+  bulkDeleteSessions,
   getSession,
   getSnapshot,
   listSessions,
@@ -58,17 +60,41 @@ function applyResearchMeta(messages: UiMessage[], meta: Record<string, unknown>)
           payload: {
             ...(m.payload || {}),
             ...meta,
+            citations: mergeCitations(
+              (m.payload?.citations as Array<{ source: string; data_asof?: string | null }>) || [],
+              (meta.citations as Array<{ source: string; data_asof?: string | null }>) || [],
+            ),
           },
         }
       : m,
   );
 }
 
+function mergeCitations(
+  a: Array<{ source: string; data_asof?: string | null }>,
+  b: Array<{ source: string; data_asof?: string | null }>,
+) {
+  const out = [...a];
+  for (const c of b) {
+    if (!c?.source) continue;
+    if (out.some((x) => x.source === c.source && x.data_asof === c.data_asof)) continue;
+    out.push(c);
+  }
+  return out;
+}
+
 function hydrateResearchMeta(messages: UiMessage[]): UiMessage[] {
   let meta: Record<string, unknown> | null = null;
+  const citations: Array<{ source: string; data_asof?: string | null }> = [];
   for (const m of messages) {
     if (m.event_type === "research_meta" && m.payload) {
       meta = m.payload;
+    }
+    if (m.event_type === "tool_result" && m.payload?.source) {
+      citations.push({
+        source: String(m.payload.source),
+        data_asof: m.payload.data_asof ? String(m.payload.data_asof) : null,
+      });
     }
     if (m.event_type === "case_new") {
       const c = (m.payload?.case || {}) as Record<string, unknown>;
@@ -81,10 +107,10 @@ function hydrateResearchMeta(messages: UiMessage[]): UiMessage[] {
       };
     }
   }
-  if (!meta) return messages;
+  if (!meta && citations.length === 0) return messages;
   return applyResearchMeta(
     messages.filter((m) => m.event_type !== "research_meta"),
-    meta,
+    { ...(meta || {}), citations },
   );
 }
 
@@ -274,6 +300,35 @@ export function useSessionChat() {
             }
             return { ...t, tools };
           });
+          if (payload.source) {
+            const cite = {
+              source: String(payload.source),
+              data_asof: payload.data_asof ? String(payload.data_asof) : null,
+            };
+            setMessages((prev) => {
+              const id = streamMsgIdRef.current;
+              if (!id) {
+                return applyResearchMeta(prev, { citations: [cite] });
+              }
+              return prev.map((m) =>
+                m.id === id
+                  ? {
+                      ...m,
+                      payload: {
+                        ...(m.payload || {}),
+                        citations: mergeCitations(
+                          (m.payload?.citations as Array<{
+                            source: string;
+                            data_asof?: string | null;
+                          }>) || [],
+                          [cite],
+                        ),
+                      },
+                    }
+                  : m,
+              );
+            });
+          }
           break;
         case "risk_gate":
           setTrace((t) => ({
@@ -340,6 +395,7 @@ export function useSessionChat() {
               backtest_id: payload.backtest_id,
               backtest_status: payload.backtest_status,
               data_stale: payload.data_stale,
+              demo_data: payload.demo_data,
               is_selection: payload.is_selection,
               is_strategy: payload.is_strategy,
             }),
@@ -505,6 +561,33 @@ export function useSessionChat() {
     await refreshSessions();
   }, [refreshSessions, reset]);
 
+  const removeSession = useCallback(
+    async (id: string) => {
+      await deleteSession(id);
+      if (sessionId === id) {
+        await newChat();
+      } else {
+        await refreshSessions();
+      }
+    },
+    [newChat, refreshSessions, sessionId],
+  );
+
+  const clearTestSessions = useCallback(
+    async (titleContains: string) => {
+      const res = await bulkDeleteSessions(titleContains);
+      const after = await listSessions();
+      const activeGone =
+        !!sessionId && !after.items.some((s) => s.id === sessionId);
+      setSessions(after.items);
+      if (activeGone) {
+        await newChat();
+      }
+      return res.deleted;
+    },
+    [newChat, sessionId],
+  );
+
   return {
     sessions,
     sessionId,
@@ -518,6 +601,8 @@ export function useSessionChat() {
     refreshSessions,
     selectSession,
     newChat,
+    removeSession,
+    clearTestSessions,
     sendChat,
     abort,
     regenerate,

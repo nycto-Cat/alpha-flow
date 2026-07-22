@@ -147,6 +147,32 @@ async def delete_session(session_id: str) -> bool:
         return True
 
 
+async def bulk_delete_sessions(*, title_contains: str) -> int:
+    """Archive active sessions whose title contains the given substring (case-insensitive)."""
+    needle = (title_contains or "").strip()
+    if not needle:
+        return 0
+    factory = get_session_factory()
+    async with factory() as db:
+        like = f"%{needle}%"
+        rows = (
+            await db.execute(
+                select(ChatSession).where(
+                    ChatSession.status == "active",
+                    ChatSession.title.ilike(like),
+                )
+            )
+        ).scalars().all()
+        count = 0
+        now = _utcnow()
+        for sess in rows:
+            sess.status = "archived"
+            sess.updated_at = now
+            count += 1
+        await db.commit()
+        return count
+
+
 async def update_title(session_id: str, title: str) -> None:
     factory = get_session_factory()
     async with factory() as db:
