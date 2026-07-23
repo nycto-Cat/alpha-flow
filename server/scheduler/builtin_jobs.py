@@ -265,11 +265,11 @@ async def job_factor_mining(job_id: str, **_kw: Any) -> dict[str, Any]:
     rejected = int(result.get("rejected") or 0) + int(result.get("invalid") or 0)
     duplicates = int(result.get("duplicates") or 0)
     body = (
-        f"【因子挖掘】本轮候选 {result.get('candidates')} 个；"
+        f"【因子挖掘】本轮候选 {result.get('candidates')} 个（来源={result.get('mine_source')}）；"
         f"新增有效因子 {accepted} 个 / 淘汰（未达标）{rejected} 个 / 重复拒绝 {duplicates} 个。\n"
         f"当前因子库健康度：有效 {health.get('valid')}/{health.get('total')} "
         f"（占比 {health.get('valid_ratio')}），衰减 {health.get('decayed')}，"
-        f"未评估 {health.get('unevaluated')}。\n"
+        f"未评估 {health.get('unevaluated')}，LLM挖掘 {health.get('llm_mined')}。\n"
         f"job_run_id={result.get('job_run_id')}"
     )
     pub = await publish_proactive(

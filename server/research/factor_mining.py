@@ -3,22 +3,47 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import re
+import asyncio
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import select
 
+from server.config import get_settings
+from server.core.model_provider import ModelProvider, ModelProviderError
+from server.core.roles import get_role
+from server.core.tools import run_tool
+from server.research.alt_factors import ORIGIN_ALT, build_alt_panel, is_alt_expression, parse_alt_expression
 from server.research.expr_eval import apply_expression, attach_forward_returns
-from server.research.expression_engine import expand_family_candidates, validate_expression
+from server.research.expression_engine import (
+    ALLOWED_FIELDS,
+    ALLOWED_FUNCS,
+    FAMILY_TEMPLATES,
+    expand_family_candidates,
+    validate_expression,
+)
 from server.storage.db import get_session_factory
 from server.storage.models import Factor, FactorEvaluation, FactorMiningLog
 
 logger = logging.getLogger(__name__)
+
+# Test-segment gate (agents/prompts/quant_researcher.md): |IC|>0.03 & ICIR>0.3 & layer monotonic
+PASS_IC = 0.03
+PASS_ICIR = 0.3
+# Library dedup: |corr| >= 0.7 vs valid factors → duplicate
+DUP_CORR = 0.7
+# LLM rewrite rounds after initial generation (illegal exprs fed back)
+LLM_REWRITE_ROUNDS = 2
+ORIGIN_LLM = "llm_mined"
+ORIGIN_TEMPLATE = "auto_mined"
+
 
 async def _builtin_benchmark_ic(family: str) -> dict[str, Any] | None:
     """Strongest qlib_builtin factor IC in the same family (Alpha158 baseline)."""
@@ -181,11 +206,31 @@ def _load_panel(
     universe: str,
     horizon: int,
 ) -> tuple[list[dict[str, Any]], str]:
-    from server.core.tools import run_tool
-
     today = date.today()
     end_d = end or today.isoformat()
     start_d = start or (today - timedelta(days=420)).isoformat()
+
+    # Alt-data path: platform-native panels (news / announcement / graph / money flow)
+    if is_alt_expression(expression):
+
+        async def _build() -> tuple[list[dict[str, Any]], str]:
+            return await build_alt_panel(
+                expression, start=start_d, end=end_d, universe=universe, max_instruments=10
+            )
+
+        try:
+            asyncio.get_running_loop()
+            running = True
+        except RuntimeError:
+            running = False
+        if running:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                panel, mode = pool.submit(lambda: asyncio.run(_build())).result(timeout=180)
+        else:
+            panel, mode = asyncio.run(_build())
+        panel = attach_forward_returns(panel, horizon=horizon)
+        return panel, mode
+
     fields = ["$close", "$open", "$high", "$low", "$volume", "$amount", "$vwap", expression]
     tr = run_tool(
         "query_dataset_features",
@@ -353,89 +398,444 @@ async def correlation_vs_library(expression: str, *, universe: str = "CSI300") -
     }
 
 
-def mine_factor_candidates(
+def all_template_expressions(*, windows: list[int] | None = None) -> set[str]:
+    """Expanded FAMILY_TEMPLATES expressions — used to assert LLM novelty."""
+    windows = windows or [5, 10, 20, 30, 60]
+    out: set[str] = set()
+    for fam, tmpls in FAMILY_TEMPLATES.items():
+        for tmpl in tmpls:
+            for i, n in enumerate(windows):
+                m = windows[(i + 2) % len(windows)]
+                if m == n:
+                    m = windows[(i + 3) % len(windows)]
+                try:
+                    out.add(tmpl.format(n=n, m=m))
+                except (KeyError, ValueError):
+                    continue
+    return out
+
+
+def _operator_catalog_text() -> str:
+    funcs = ", ".join(sorted(f for f in ALLOWED_FUNCS if f != "Alt"))
+    fields = ", ".join(sorted(ALLOWED_FIELDS))
+    return (
+        f"允许算子（白名单）：{funcs}\n"
+        f"允许字段：{fields}\n"
+        "规则：所有窗口/Ref 第二参数必须为正整数；禁止 Ref(x,-k) 及任何负向窗口（未来函数）。\n"
+        "语法示例：Corr($close,$volume,20)、Mean($close,10)/$close、"
+        "($close-Ref($close,5))/Ref($close,5)、If(Greater($volume,Mean($volume,20)),1,-1)\n"
+        "另类因子（origin=alt_data，平台自有数据）：Alt.SentimentMomentum(N)、"
+        "Alt.AnnouncementShock(N)、Alt.GraphHeat(N)、Alt.MoneyFlow(N)；"
+        "家族=sentiment_momentum|announcement_shock|graph_heat|money_flow"
+    )
+
+
+def _parse_json_array(text: str) -> list[Any]:
+    raw = (text or "").strip()
+    if raw.startswith("```"):
+        lines = raw.splitlines()
+        if lines:
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        raw = "\n".join(lines).strip()
+        if raw.lower().startswith("json"):
+            raw = raw[4:].strip()
+    start = raw.find("[")
+    end = raw.rfind("]")
+    if start < 0 or end < 0 or end <= start:
+        # single object → wrap
+        obj_s = raw.find("{")
+        obj_e = raw.rfind("}")
+        if obj_s >= 0 and obj_e > obj_s:
+            one = json.loads(raw[obj_s : obj_e + 1])
+            return [one] if isinstance(one, dict) else []
+        return []
+    data = json.loads(raw[start : end + 1])
+    return data if isinstance(data, list) else []
+
+
+def _normalize_llm_item(item: Any, *, default_family: str) -> dict[str, Any] | None:
+    if not isinstance(item, dict):
+        return None
+    expr = str(item.get("expression") or item.get("formula") or "").strip()
+    if not expr:
+        return None
+    hyp = str(
+        item.get("hypothesis")
+        or item.get("rationale")
+        or item.get("economics")
+        or item.get("reason")
+        or ""
+    ).strip()
+    fam = str(item.get("family") or default_family or "price").strip().lower()
+    if fam in ("all", "*", ""):
+        fam = "price"
+    origin = ORIGIN_LLM
+    if is_alt_expression(expr):
+        parsed = parse_alt_expression(expr)
+        if parsed:
+            fam = str(parsed["family"])
+            expr = str(parsed["expression"])
+            origin = ORIGIN_ALT
+            if not hyp:
+                hyp = str(parsed.get("hypothesis") or "")
+    return {
+        "expression": expr,
+        "family": fam,
+        "rationale": hyp or "（LLM 未给出经济学假设）",
+        "hypothesis": hyp or "（LLM 未给出经济学假设）",
+        "source": "llm",
+        "origin": origin,
+    }
+
+
+async def _recent_attempted_records(days: int = 30, *, limit: int = 80) -> list[dict[str, Any]]:
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(FactorMiningLog)
+                .where(FactorMiningLog.created_at >= cutoff)
+                .order_by(FactorMiningLog.created_at.desc())
+                .limit(limit)
+            )
+        ).scalars().all()
+    return [
+        {
+            "expression": r.expression,
+            "status": r.status,
+            "family": r.family,
+            "hash": r.expression_hash,
+        }
+        for r in rows
+    ]
+
+
+async def _top_valid_factors(limit: int = 10) -> list[dict[str, Any]]:
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(Factor).where(Factor.status == "valid").limit(80)
+            )
+        ).scalars().all()
+    scored: list[tuple[float, dict[str, Any]]] = []
+    async with factory() as db:
+        for f in rows:
+            latest = (
+                await db.execute(
+                    select(FactorEvaluation)
+                    .where(FactorEvaluation.factor_id == f.id)
+                    .order_by(FactorEvaluation.created_at.desc())
+                    .limit(12)
+                )
+            ).scalars().all()
+            ev = None
+            for e in latest:
+                if (e.meta or {}).get("split") == "test" or (e.meta or {}).get("primary"):
+                    ev = e
+                    break
+            if ev is None and latest:
+                ev = latest[0]
+            ic = abs(float(ev.ic)) if ev is not None else 0.0
+            scored.append(
+                (
+                    ic,
+                    {
+                        "id": f.id,
+                        "name": f.name,
+                        "family": f.category,
+                        "expression": f.formula,
+                        "ic": float(ev.ic) if ev is not None else None,
+                        "icir": float(ev.icir) if ev is not None else None,
+                        "origin": getattr(f, "origin", None),
+                    },
+                )
+            )
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [x[1] for x in scored[:limit]]
+
+
+def _weak_families(top: list[dict[str, Any]], requested: str) -> list[str]:
+    all_fams = list(FAMILY_TEMPLATES.keys())
+    counts: dict[str, int] = {f: 0 for f in all_fams}
+    for t in top:
+        fam = str(t.get("family") or "").lower()
+        if fam in counts:
+            counts[fam] += 1
+    ranked = sorted(all_fams, key=lambda f: (counts[f], f))
+    if requested not in ("all", "*", ""):
+        # still hint weak ones but keep requested first
+        others = [f for f in ranked if f != requested]
+        return [requested, *others]
+    return ranked
+
+
+def _build_mining_messages(
+    *,
+    count: int,
+    family: str,
+    horizon: int,
+    recent: list[dict[str, Any]],
+    top10: list[dict[str, Any]],
+    weak: list[str],
+    system_prompt: str,
+    rewrite_payload: list[dict[str, Any]] | None = None,
+) -> list[dict[str, str]]:
+    ban_lines = [
+        f"- [{r.get('status')}] {r.get('expression')}"
+        for r in recent[:40]
+        if r.get("expression")
+    ] or ["- （近30天无记录）"]
+    top_lines = [
+        f"- {t.get('name')} | 家族={t.get('family')} | IC={t.get('ic')} | {t.get('expression')}"
+        for t in top10
+    ] or ["- （库内尚无有效因子）"]
+    user = (
+        f"请生成 {count} 个可交易截面因子候选（预测未来 {horizon} 日收益）。\n"
+        f"目标家族偏好：{family}；优先探索薄弱家族（覆盖少→多）：{', '.join(weak)}。\n\n"
+        f"{_operator_catalog_text()}\n\n"
+        "近30天已尝试（禁止原样重复）：\n"
+        + "\n".join(ban_lines)
+        + "\n\n当前有效因子 Top10（勿高度同质化，引导补齐薄弱家族）：\n"
+        + "\n".join(top_lines)
+        + "\n\n输出要求：只输出 JSON 数组，元素形如\n"
+        '{"expression":"Mean($close,10)/$close","family":"ma",'
+        '"hypothesis":"短期均线相对位置刻画动量均值回归，对拥挤交易有预测力"}\n'
+        "每个候选必须附可读的经济学假设（hypothesis）；不要 markdown。"
+    )
+    if rewrite_payload:
+        user += (
+            "\n\n以下候选未通过硬校验，请逐条重写为合法表达式（保持原经济学意图，"
+            f"仍输出长度为 {len(rewrite_payload)} 的 JSON 数组）：\n"
+            + "\n".join(
+                f"- expr={x.get('expression')!r} error={x.get('error')}"
+                for x in rewrite_payload
+            )
+        )
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user},
+    ]
+
+
+async def _llm_generate_candidates(
+    *,
+    count: int,
+    family: str,
+    horizon: int,
+    recent: list[dict[str, Any]],
+    top10: list[dict[str, Any]],
+    ban_hashes: set[str],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """LLM channel with validate → rewrite (≤2 rounds)."""
+    role = get_role("quant_researcher")
+    system_prompt = (
+        (role.system_prompt or "你是 AlphaFlow 量化研究员。")
+        + "\n\n你正在执行自主因子挖掘。只使用白名单算子/字段，禁止未来函数。"
+        "每个候选必须给出经济学假设。"
+    )
+    weak = _weak_families(top10, family)
+    provider = ModelProvider(get_settings())
+    meta: dict[str, Any] = {"rounds": 0, "rewrites": 0, "raw_errors": []}
+
+    async def _call(msgs: list[dict[str, str]]) -> list[dict[str, Any]]:
+        text = await provider.complete_text(msgs, temperature=0.4, max_tokens=4096)
+        try:
+            arr = _parse_json_array(text)
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            meta["raw_errors"].append(f"json_parse:{exc}")
+            nudge = list(msgs) + [
+                {
+                    "role": "user",
+                    "content": "上一次不是合法 JSON 数组。请只输出 JSON 数组，不要解释。",
+                }
+            ]
+            text2 = await provider.complete_text(nudge, temperature=0.0, max_tokens=4096)
+            arr = _parse_json_array(text2)
+        out: list[dict[str, Any]] = []
+        for item in arr:
+            norm = _normalize_llm_item(
+                item, default_family=family if family not in ("all", "*") else "price"
+            )
+            if norm:
+                out.append(norm)
+        return out
+
+    messages = _build_mining_messages(
+        count=count,
+        family=family,
+        horizon=horizon,
+        recent=recent,
+        top10=top10,
+        weak=weak,
+        system_prompt=system_prompt,
+    )
+    try:
+        draft = await _call(messages)
+    except ModelProviderError as exc:
+        raise RuntimeError(f"LLM 不可用: {exc}") from exc
+    meta["rounds"] = 1
+
+    def _validate_batch(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        ok_list: list[dict[str, Any]] = []
+        bad_list: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for it in items:
+            expr = it["expression"]
+            h = hashlib.sha256(expr.encode()).hexdigest()[:32]
+            if h in ban_hashes or expr in seen:
+                bad_list.append({**it, "error": "与近30天已尝试或本批重复"})
+                continue
+            vv = validate_expression(expr)
+            if not vv.get("ok"):
+                bad_list.append({**it, "error": vv.get("error") or "校验失败"})
+                continue
+            if not str(it.get("hypothesis") or it.get("rationale") or "").strip():
+                bad_list.append({**it, "error": "缺少经济学假设"})
+                continue
+            seen.add(expr)
+            ok_list.append(it)
+        return ok_list, bad_list
+
+    valid, invalid = _validate_batch(draft)
+    for _ in range(LLM_REWRITE_ROUNDS):
+        if not invalid or len(valid) >= count:
+            break
+        meta["rewrites"] += 1
+        rewrite_msgs = _build_mining_messages(
+            count=len(invalid),
+            family=family,
+            horizon=horizon,
+            recent=recent,
+            top10=top10,
+            weak=weak,
+            system_prompt=system_prompt,
+            rewrite_payload=invalid,
+        )
+        try:
+            rewritten = await _call(rewrite_msgs)
+        except ModelProviderError as exc:
+            meta["raw_errors"].append(str(exc))
+            break
+        meta["rounds"] += 1
+        more_ok, still_bad = _validate_batch(rewritten)
+        # merge
+        have = {v["expression"] for v in valid}
+        for m in more_ok:
+            if m["expression"] not in have:
+                valid.append(m)
+                have.add(m["expression"])
+        invalid = still_bad
+
+    meta["accepted"] = len(valid)
+    meta["rejected_invalid"] = len(invalid)
+    return valid[:count], meta
+
+
+async def mine_factor_candidates(
     family: str = "price",
     count: int = 10,
     horizon: int = 5,
     *,
     use_llm: bool = True,
 ) -> dict[str, Any]:
-    """Generate candidate expressions (LLM preferred, template fallback)."""
+    """Dual-channel candidate pool: LLM primary, template fallback."""
     count = max(1, min(int(count), 40))
     horizon = max(1, min(int(horizon), 20))
+    fam = (family or "price").strip().lower()
     candidates: list[dict[str, Any]] = []
     source = "template"
+    llm_meta: dict[str, Any] = {}
+
+    recent = await _recent_attempted_records(30)
+    ban_hashes = {str(r.get("hash") or "") for r in recent if r.get("hash")}
+    ban_hashes |= await recently_mined_hashes(30)
+    top10 = await _top_valid_factors(10)
 
     if use_llm:
         try:
-            from server.config import get_settings
-            from server.core.model_provider import ModelProvider
-
-            settings = get_settings()
-            provider = ModelProvider(settings)
-            prompt = (
-                f"你是量化研究员。请在 qlib 表达式语法下生成 {count} 个因子，家族={family}，"
-                f"预测 horizon={horizon} 日收益。只用 Ref/Mean/Std/Corr/Delta 与 $close/$volume 等历史窗口，"
-                "禁止 Ref 负向（未来函数）。每个因子一行 JSON："
-                '{"expression":"...","rationale":"一句话假设"}，输出 JSON 数组。'
+            llm_cands, llm_meta = await _llm_generate_candidates(
+                count=count,
+                family=fam,
+                horizon=horizon,
+                recent=recent,
+                top10=top10,
+                ban_hashes=ban_hashes,
             )
-            # sync generate via known provider API if available
-            text = ""
-            if hasattr(provider, "complete_sync"):
-                text = str(provider.complete_sync(prompt) or "")
-            elif hasattr(provider, "chat"):
-                import asyncio
-
-                async def _c() -> str:
-                    if hasattr(provider, "complete"):
-                        return str(await provider.complete(prompt) or "")
-                    return ""
-
-                try:
-                    text = asyncio.run(_c())
-                except Exception:  # noqa: BLE001
-                    text = ""
-            # parse JSON array
-            m = re.search(r"\[[\s\S]*\]", text)
-            if m:
-                import json
-
-                arr = json.loads(m.group(0))
-                for item in arr:
-                    if not isinstance(item, dict):
-                        continue
-                    expr = str(item.get("expression") or "").strip()
-                    rat = str(item.get("rationale") or "LLM 挖掘假设").strip()
-                    vv = validate_expression(expr)
-                    if vv.get("ok"):
-                        candidates.append(
-                            {
-                                "expression": expr,
-                                "family": family,
-                                "rationale": rat,
-                                "source": "llm",
-                            }
-                        )
-                if candidates:
-                    source = "llm"
+            candidates.extend(llm_cands)
+            if candidates:
+                source = "llm"
         except Exception as exc:  # noqa: BLE001
-            logger.info("LLM mine soft-fail: %s", exc)
+            logger.warning("LLM mine channel failed, falling back to templates: %s", exc)
+            llm_meta = {"error": str(exc)}
 
     if len(candidates) < count:
-        fill = expand_family_candidates(family, count=count - len(candidates))
+        need = count - len(candidates)
+        fill_fam = fam if fam not in ("all", "*") else "price"
+        if fam in ("all", "*"):
+            # diversify template fill across weak families
+            weak = _weak_families(top10, fam)
+            per = max(1, need // max(1, len(weak)))
+            fill: list[dict[str, Any]] = []
+            for wf in weak:
+                fill.extend(expand_family_candidates(wf, count=per))
+                if len(fill) >= need:
+                    break
+        else:
+            fill = expand_family_candidates(fill_fam, count=need * 2)
         seen = {c["expression"] for c in candidates}
         for c in fill:
-            if c["expression"] not in seen:
-                candidates.append(c)
-                seen.add(c["expression"])
+            expr = c["expression"]
+            h = hashlib.sha256(expr.encode()).hexdigest()[:32]
+            if expr in seen or h in ban_hashes:
+                continue
+            cand_origin = ORIGIN_ALT if is_alt_expression(expr) or c.get("origin") == ORIGIN_ALT else ORIGIN_TEMPLATE
+            candidates.append(
+                {
+                    **c,
+                    "hypothesis": c.get("rationale"),
+                    "origin": cand_origin,
+                    "source": "alt_template" if cand_origin == ORIGIN_ALT else "template",
+                }
+            )
+            seen.add(expr)
+            if len(candidates) >= count:
+                break
+        if source == "llm" and any(c.get("source") == "template" for c in candidates):
+            source = "llm+template"
+        elif source != "llm":
+            source = "template"
 
     return {
-        "family": family,
+        "family": fam,
         "horizon": horizon,
         "source": source,
         "candidates": candidates[:count],
         "count": len(candidates[:count]),
+        "llm_meta": llm_meta,
+        "top_factors": top10,
+        "recent_attempts": len(recent),
     }
+
+
+def mine_factor_candidates_sync(
+    family: str = "price",
+    count: int = 10,
+    horizon: int = 5,
+    *,
+    use_llm: bool = True,
+) -> dict[str, Any]:
+    """Sync wrapper for ToolHandlers (avoids nested event-loop issues)."""
+    coro = mine_factor_candidates(family=family, count=count, horizon=horizon, use_llm=use_llm)
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(lambda: asyncio.run(coro)).result(timeout=300)
 
 
 async def write_mining_log(
@@ -490,18 +890,31 @@ async def ingest_if_passed(
     rationale: str | None = None,
     family: str = "price",
     job_run_id: str | None = None,
+    origin: str | None = None,
+    source: str | None = None,
 ) -> dict[str, Any]:
     """Auto-ingest passing factors with dedup; always write mining_log."""
     from server.research import factors as factor_svc
 
+    resolved_origin = origin or (
+        ORIGIN_LLM if source == "llm" else ORIGIN_TEMPLATE
+    )
+    hyp = rationale
     expr = str(eval_result.get("expression") or "")
+    if is_alt_expression(expr):
+        resolved_origin = ORIGIN_ALT
+        parsed = parse_alt_expression(expr)
+        if parsed and (not family or family in ("all", "*", "price")):
+            family = str(parsed["family"])
+        if not hyp and parsed:
+            hyp = str(parsed.get("hypothesis") or "") or hyp
     if not eval_result.get("ok"):
         lid = await write_mining_log(
             expression=expr,
             status="invalid",
             reason=str(eval_result.get("error") or "invalid"),
             family=family,
-            rationale=rationale,
+            rationale=hyp,
             metrics=eval_result,
             job_run_id=job_run_id,
         )
@@ -513,7 +926,7 @@ async def ingest_if_passed(
             status="rejected",
             reason=str(eval_result.get("fail_reason") or "test metrics below threshold"),
             family=family,
-            rationale=rationale,
+            rationale=hyp,
             metrics=eval_result,
             job_run_id=job_run_id,
         )
@@ -533,7 +946,7 @@ async def ingest_if_passed(
             status="duplicate",
             reason=reason,
             family=family,
-            rationale=rationale,
+            rationale=hyp,
             metrics={**eval_result, "corr": corr},
             job_run_id=job_run_id,
         )
@@ -541,15 +954,29 @@ async def ingest_if_passed(
 
     # name from expression hash
     short = hashlib.sha1(expr.encode()).hexdigest()[:8]
-    name = f"auto_{family}_{short}"
+    if resolved_origin == ORIGIN_ALT:
+        prefix = "alt"
+    elif resolved_origin == ORIGIN_LLM:
+        prefix = "llm"
+    else:
+        prefix = "auto"
+    name = f"{prefix}_{family}_{short}"
     f = await factor_svc.upsert_factor(
         name=name,
         category=family,
         formula=expr,
         universe=str(eval_result.get("universe") or "CSI300"),
+        origin=resolved_origin,
         meta={
-            "origin": "auto_mined",
-            "rationale": rationale,
+            "origin": resolved_origin,
+            "rationale": hyp,
+            "hypothesis": hyp,
+            "source": source
+            or (
+                "alt"
+                if resolved_origin == ORIGIN_ALT
+                else ("llm" if resolved_origin == ORIGIN_LLM else "template")
+            ),
             "horizon": eval_result.get("horizon"),
             "pass_rule": eval_result.get("pass_rule"),
             "splits": {
@@ -563,7 +990,7 @@ async def ingest_if_passed(
     async with factory() as db:
         row = await db.get(Factor, f["id"])
         if row is not None and hasattr(row, "origin"):
-            row.origin = "auto_mined"
+            row.origin = resolved_origin
             await db.commit()
 
     splits = eval_result.get("splits") or {}
@@ -583,7 +1010,7 @@ async def ingest_if_passed(
             ic_series=list(sp.get("ic_series") or []),
             meta={
                 "split": split_name,
-                "origin": "auto_mined",
+                "origin": resolved_origin,
                 "primary": split_name == "test",
                 "dataset_mode": eval_result.get("dataset_mode"),
             },
@@ -595,8 +1022,9 @@ async def ingest_if_passed(
         if row is not None:
             row.status = "valid"
             meta = dict(row.meta or {})
-            meta["origin"] = "auto_mined"
-            meta["rationale"] = rationale
+            meta["origin"] = resolved_origin
+            meta["rationale"] = hyp
+            meta["hypothesis"] = hyp
             # Benchmark vs strongest qlib_builtin in same family
             bench = await _builtin_benchmark_ic(family)
             test_ic = abs(float(eval_result.get("ic") or 0))
@@ -611,7 +1039,7 @@ async def ingest_if_passed(
                 )
             row.meta = meta
             if hasattr(row, "origin"):
-                row.origin = "auto_mined"
+                row.origin = resolved_origin
             await db.commit()
             f = _factor_brief(row)
 
@@ -620,12 +1048,12 @@ async def ingest_if_passed(
         status="accepted",
         reason="测试段达标且未与库内因子高度相关",
         family=family,
-        rationale=rationale,
+        rationale=hyp,
         metrics=eval_result,
         job_run_id=job_run_id,
         factor_id=f["id"],
     )
-    return {"ingested": True, "status": "accepted", "factor": f, "mining_log_id": lid}
+    return {"ingested": True, "status": "accepted", "factor": f, "mining_log_id": lid, "origin": resolved_origin}
 
 
 def _load_factor_sync(factor_id: str) -> tuple[str, str, str]:
@@ -751,33 +1179,29 @@ async def list_mining_logs(*, limit: int = 100, offset: int = 0, job_run_id: str
 
 
 async def run_mining_job(*, max_candidates: int = 20, family: str = "all") -> dict[str, Any]:
-    """Nightly mine → evaluate → ingest loop."""
+    """Nightly mine → evaluate → ingest loop (LLM primary, template fallback)."""
     job_run_id = uuid4().hex
-    recent = await recently_mined_hashes(30)
-    mined = mine_factor_candidates(family=family if family != "all" else "price", count=max_candidates // 2, use_llm=True)
-    # diversify families when all
-    candidates = list(mined.get("candidates") or [])
-    # Stub-friendly baseline: $factor is pre-correlated in qlib_bridge synthetic panel
-    candidates.insert(
-        0,
-        {
-            "expression": "$factor",
-            "family": "price",
-            "rationale": "数据集内置因子字段，用作挖掘闭环基线验证",
-            "source": "baseline",
-        },
+    mined = await mine_factor_candidates(
+        family=family,
+        count=max_candidates,
+        horizon=5,
+        use_llm=True,
     )
-    if family in ("all", "*"):
-        for fam in ("volume_price", "volatility", "ma"):
-            more = expand_family_candidates(fam, count=max(2, max_candidates // 4))
-            candidates.extend(more)
+    candidates = list(mined.get("candidates") or [])
+    template_set = all_template_expressions()
 
-    # filter recent hashes
+    # Prefer LLM candidates first; keep template only as fill
+    llm_first = [c for c in candidates if c.get("source") == "llm"]
+    tmpl_rest = [c for c in candidates if c.get("source") != "llm"]
+    ordered = llm_first + tmpl_rest
+
     filtered: list[dict[str, Any]] = []
-    for c in candidates:
-        h = hashlib.sha256(c["expression"].encode()).hexdigest()[:32]
-        if h in recent:
+    seen_expr: set[str] = set()
+    for c in ordered:
+        expr = str(c.get("expression") or "")
+        if not expr or expr in seen_expr:
             continue
+        seen_expr.add(expr)
         filtered.append(c)
         if len(filtered) >= max_candidates:
             break
@@ -788,12 +1212,22 @@ async def run_mining_job(*, max_candidates: int = 20, family: str = "all") -> di
     invalid = 0
     details: list[dict[str, Any]] = []
     for c in filtered:
+        hyp = str(c.get("hypothesis") or c.get("rationale") or "").strip()
         ev = evaluate_expression(c["expression"], universe="CSI300", horizon=5)
         res = await ingest_if_passed(
             ev,
-            rationale=c.get("rationale"),
+            rationale=hyp or None,
             family=str(c.get("family") or "price"),
             job_run_id=job_run_id,
+            origin=str(
+                c.get("origin")
+                or (
+                    ORIGIN_ALT
+                    if is_alt_expression(str(c.get("expression") or ""))
+                    else (ORIGIN_LLM if c.get("source") == "llm" else ORIGIN_TEMPLATE)
+                )
+            ),
+            source=str(c.get("source") or "template"),
         )
         st = res.get("status")
         if st == "accepted":
@@ -804,7 +1238,15 @@ async def run_mining_job(*, max_candidates: int = 20, family: str = "all") -> di
             invalid += 1
         else:
             rejected += 1
-        details.append({"expression": c["expression"], **res})
+        details.append(
+            {
+                "expression": c["expression"],
+                "source": c.get("source"),
+                "hypothesis": hyp,
+                "in_family_templates": c["expression"] in template_set,
+                **res,
+            }
+        )
 
     # library health
     factory = get_session_factory()
@@ -812,15 +1254,21 @@ async def run_mining_job(*, max_candidates: int = 20, family: str = "all") -> di
         all_f = (await db.execute(select(Factor))).scalars().all()
     valid_n = sum(1 for f in all_f if f.status == "valid")
     decayed_n = sum(1 for f in all_f if f.status == "decayed")
+    llm_n = sum(1 for f in all_f if getattr(f, "origin", None) == ORIGIN_LLM)
+    alt_n = sum(1 for f in all_f if getattr(f, "origin", None) == ORIGIN_ALT)
     health = {
         "total": len(all_f),
         "valid": valid_n,
         "decayed": decayed_n,
         "unevaluated": len(all_f) - valid_n - decayed_n,
         "valid_ratio": round(valid_n / len(all_f), 3) if all_f else 0.0,
+        "llm_mined": llm_n,
+        "alt_data": alt_n,
     }
     return {
         "job_run_id": job_run_id,
+        "mine_source": mined.get("source"),
+        "llm_meta": mined.get("llm_meta") or {},
         "candidates": len(filtered),
         "accepted": accepted,
         "rejected": rejected,

@@ -217,11 +217,13 @@ def mine_factors(
     horizon: int = 5,
     **_extra: Any,
 ) -> ToolResult:
-    """LLM/模板生成候选因子表达式（反未来函数校验）。"""
-    from server.research.factor_mining import mine_factor_candidates
+    """LLM 主力 + 模板兜底：生成候选因子表达式（反未来函数校验）。"""
+    from server.research.factor_mining import mine_factor_candidates_sync
 
     global _LAST_SUCCESS, _LAST_ASOF
-    data = mine_factor_candidates(family=family or "price", count=count, horizon=horizon, use_llm=True)
+    data = mine_factor_candidates_sync(
+        family=family or "price", count=count, horizon=horizon, use_llm=True
+    )
     _LAST_SUCCESS = _now()
     _LAST_ASOF = _LAST_SUCCESS
     return ToolResult(
@@ -244,6 +246,7 @@ def evaluate_factor(
     **_extra: Any,
 ) -> ToolResult:
     """三段评估：训练60%/验证20%/测试20%；测试段 IC 才算数。"""
+    from server.research.alt_factors import is_alt_expression
     from server.research.factor_mining import evaluate_expression
 
     global _LAST_SUCCESS, _LAST_ASOF
@@ -262,12 +265,13 @@ def evaluate_factor(
         universe=universe or "CSI300",
         horizon=int(horizon or 5),
     )
-    try:
-        ic_r = calc_ic(window=60, instruments=(universe or "csi300").lower(), factor_field=expr)
-        data["toolkit_ic"] = (ic_r.data or {}).get("ic")
-        data["toolkit_ic_summary"] = ic_r.summary
-    except Exception:  # noqa: BLE001
-        pass
+    if not is_alt_expression(expr):
+        try:
+            ic_r = calc_ic(window=60, instruments=(universe or "csi300").lower(), factor_field=expr)
+            data["toolkit_ic"] = (ic_r.data or {}).get("ic")
+            data["toolkit_ic_summary"] = ic_r.summary
+        except Exception:  # noqa: BLE001
+            pass
     _LAST_SUCCESS = _now()
     _LAST_ASOF = _LAST_SUCCESS
     ok = bool(data.get("ok"))
@@ -282,6 +286,54 @@ def evaluate_factor(
         data=data,
         summary=summary,
         source="plugin.factor_toolkit.evaluate_factor",
+        data_asof=_LAST_ASOF,
+    )
+
+
+def list_alt_families(**_extra: Any) -> ToolResult:
+    """列出另类因子家族与 Alt.* 模板表达式。"""
+    from server.research.alt_factors import ORIGIN_ALT, list_alt_families as _list
+
+    global _LAST_SUCCESS, _LAST_ASOF
+    items = _list()
+    _LAST_SUCCESS = _now()
+    _LAST_ASOF = _LAST_SUCCESS
+    return ToolResult(
+        data={"origin": ORIGIN_ALT, "families": items, "count": len(items)},
+        summary=f"另类因子家族 {len(items)} 个（origin={ORIGIN_ALT}）",
+        source="plugin.factor_toolkit.list_alt_families",
+        data_asof=_LAST_ASOF,
+    )
+
+
+def seed_alt_factors(**_extra: Any) -> ToolResult:
+    """将另类因子模板写入因子目录（origin=alt_data）。"""
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    from server.research.alt_factors import ensure_alt_factors_seeded
+
+    global _LAST_SUCCESS, _LAST_ASOF
+
+    async def _run() -> dict[str, Any]:
+        return await ensure_alt_factors_seeded()
+
+    try:
+        asyncio.get_running_loop()
+        running = True
+    except RuntimeError:
+        running = False
+    if running:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            data = pool.submit(lambda: asyncio.run(_run())).result(timeout=120)
+    else:
+        data = asyncio.run(_run())
+    _LAST_SUCCESS = _now()
+    _LAST_ASOF = _LAST_SUCCESS
+    return ToolResult(
+        data=data,
+        summary=f"另类因子已写入目录 upserted={data.get('upserted')}",
+        source="plugin.factor_toolkit.seed_alt_factors",
         data_asof=_LAST_ASOF,
     )
 
@@ -389,9 +441,9 @@ def list_valid_factors(limit: int = 20, **_extra: Any) -> ToolResult:
 class FactorToolkitPlugin(AlphaFlowPlugin):
     spec = PluginSpec(
         name="factor_toolkit",
-        version="0.4.0",
+        version="0.5.0",
         category="compute",
-        description="因子 IC/ICIR/分层 + 自主挖掘 mine/evaluate/rank；数据经 qlib_bridge",
+        description="因子 IC/ICIR/分层 + 自主挖掘 mine/evaluate/rank + 另类 Alt.*；量价经 qlib_bridge",
         env_keys=["QLIB_DATA_DIR"],
         status="stub",
     )
@@ -441,14 +493,18 @@ class FactorToolkitPlugin(AlphaFlowPlugin):
             ),
             Tool(
                 name="mine_factors",
-                description="自主挖掘：按家族生成候选 qlib 因子表达式（禁止未来函数）。",
+                description="自主挖掘：按家族生成候选 qlib/另类因子表达式（禁止未来函数）。",
                 parameters={
                     "type": "object",
                     "properties": {
                         "family": {
                             "type": "string",
                             "default": "price",
-                            "description": "price|volume_price|volatility|ma|valuation",
+                            "description": (
+                                "price|volume_price|volatility|ma|valuation|"
+                                "sentiment_momentum|announcement_shock|graph_heat|money_flow|"
+                                "alt|all"
+                            ),
                         },
                         "count": {"type": "integer", "default": 10},
                         "horizon": {"type": "integer", "default": 5},
@@ -461,6 +517,7 @@ class FactorToolkitPlugin(AlphaFlowPlugin):
                 description=(
                     "评估因子表达式：训练60%/验证20%/测试20% 三段；"
                     "返回 IC/ICIR/IC胜率/分层年化/多空夏普；仅测试段计入是否达标。"
+                    "支持量价表达式与 Alt.* 另类因子。"
                 ),
                 parameters={
                     "type": "object",
@@ -473,6 +530,16 @@ class FactorToolkitPlugin(AlphaFlowPlugin):
                     },
                     "required": ["expression"],
                 },
+            ),
+            Tool(
+                name="list_alt_families",
+                description="列出另类因子家族（sentiment/announcement/graph/money_flow）与 Alt.* 模板。",
+                parameters={"type": "object", "properties": {}, "required": []},
+            ),
+            Tool(
+                name="seed_alt_factors",
+                description="将另类因子模板写入因子目录（origin=alt_data），供评估/选股管线使用。",
+                parameters={"type": "object", "properties": {}, "required": []},
             ),
             Tool(
                 name="rank_stocks_by_factor",
@@ -505,6 +572,8 @@ class FactorToolkitPlugin(AlphaFlowPlugin):
             "calc_layer_returns": calc_layer_returns,
             "mine_factors": mine_factors,
             "evaluate_factor": evaluate_factor,
+            "list_alt_families": list_alt_families,
+            "seed_alt_factors": seed_alt_factors,
             "rank_stocks_by_factor": rank_stocks_by_factor,
             "list_valid_factors": list_valid_factors,
         }

@@ -5,6 +5,14 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from server.research.alt_factors import (
+    ALT_FAMILIES,
+    alt_family_templates,
+    expand_alt_candidates,
+    is_alt_expression,
+    parse_alt_expression,
+)
+
 # Families → example templates (qlib ops). N is positive lookback only.
 FAMILY_TEMPLATES: dict[str, list[str]] = {
     "price": [
@@ -38,6 +46,9 @@ FAMILY_TEMPLATES: dict[str, list[str]] = {
     ],
 }
 
+# Merge alt-data family templates (Alt.Op(N) forms — not format() based)
+FAMILY_TEMPLATES.update(alt_family_templates())
+
 ALLOWED_FUNCS = {
     "Ref",
     "Delta",
@@ -58,6 +69,12 @@ ALLOWED_FUNCS = {
     "Greater",
     "Less",
     "If",
+    # Alt-data ops (validated via parse_alt_expression)
+    "SentimentMomentum",
+    "AnnouncementShock",
+    "GraphHeat",
+    "MoneyFlow",
+    "Alt",
 }
 
 ALLOWED_FIELDS = {
@@ -91,9 +108,15 @@ def list_families() -> list[str]:
 def expand_family_candidates(family: str, *, count: int = 10) -> list[dict[str, Any]]:
     """Deterministic template expansion (LLM-free fallback / seed pool)."""
     fam = (family or "price").strip().lower()
+    # Alt families: fixed Alt.Op(N) templates (no {n} format)
+    if fam in ALT_FAMILIES or fam in ("alt", "alt_data"):
+        return expand_alt_candidates("all" if fam in ("alt", "alt_data") else fam, count=count)
+
     if fam in ("all", "*"):
         templates: list[tuple[str, str]] = []
         for f, ts in FAMILY_TEMPLATES.items():
+            if f in ALT_FAMILIES:
+                continue  # appended via expand_alt_candidates below
             for t in ts:
                 templates.append((f, t))
     else:
@@ -103,14 +126,25 @@ def expand_family_candidates(family: str, *, count: int = 10) -> list[dict[str, 
     windows = [5, 10, 20, 30, 60]
     out: list[dict[str, Any]] = []
     i = 0
-    while len(out) < count and i < count * 8:
+    # Reserve ~30% slots for alt when expanding "all"
+    alt_budget = max(0, count // 3) if fam in ("all", "*") else 0
+    price_budget = count - alt_budget
+    while len(out) < price_budget and i < count * 8 and templates:
         f, tmpl = templates[i % len(templates)]
-        n = windows[i % len(windows)]
-        m = windows[(i + 2) % len(windows)]
-        if m == n:
-            m = windows[(i + 3) % len(windows)]
-        expr = tmpl.format(n=n, m=m)
-        rationale = f"家族 {f}：窗口 N={n}" + (f" M={m}" if "{m}" in tmpl else "") + " 的经典量价/价格结构假设"
+        if "{n}" not in tmpl and not tmpl.startswith("Alt."):
+            # valuation literals etc.
+            expr = tmpl
+            rationale = f"家族 {f}：经典估值结构假设"
+        elif tmpl.startswith("Alt."):
+            expr = tmpl
+            rationale = f"另类家族 {f}"
+        else:
+            n = windows[i % len(windows)]
+            m = windows[(i + 2) % len(windows)]
+            if m == n:
+                m = windows[(i + 3) % len(windows)]
+            expr = tmpl.format(n=n, m=m)
+            rationale = f"家族 {f}：窗口 N={n}" + (f" M={m}" if "{m}" in tmpl else "") + " 的经典量价/价格结构假设"
         v = validate_expression(expr)
         if v["ok"]:
             out.append(
@@ -122,6 +156,8 @@ def expand_family_candidates(family: str, *, count: int = 10) -> list[dict[str, 
                 }
             )
         i += 1
+    if alt_budget > 0:
+        out.extend(expand_alt_candidates("all", count=alt_budget))
     # de-dup expressions
     seen: set[str] = set()
     uniq: list[dict[str, Any]] = []
@@ -141,6 +177,23 @@ def validate_expression(expression: str) -> dict[str, Any]:
         return {"ok": False, "error": "空表达式", "expression": expr}
     if len(expr) > 512:
         return {"ok": False, "error": "表达式过长", "expression": expr}
+
+    # Alt-data expressions: dedicated parser (whitelist ops + positive window)
+    if expr.startswith("Alt.") or is_alt_expression(expr):
+        parsed = parse_alt_expression(expr)
+        if not parsed:
+            return {
+                "ok": False,
+                "error": "非法另类因子表达式（期望 Alt.SentimentMomentum|AnnouncementShock|GraphHeat|MoneyFlow(N)）",
+                "expression": expr,
+            }
+        return {
+            "ok": True,
+            "error": None,
+            "expression": parsed["expression"],
+            "fields": [],
+            "alt": parsed,
+        }
 
     if _FUTURE_REF.search(expr) or _FUTURE_SHIFT.search(expr):
         return {

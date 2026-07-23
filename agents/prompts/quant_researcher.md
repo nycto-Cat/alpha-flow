@@ -7,15 +7,24 @@
 
 ## 自主因子挖掘闭环
 
-1. `mine_factors(family, count, horizon)` — 生成候选表达式（价格/量价/波动/均线/估值家族）
+1. `mine_factors(family, count, horizon)` — **LLM 主力生成**候选表达式（模板仅兜底）；
+   prompt 含完整算子库/字段、近30天已尝试、有效 Top10 与薄弱家族；每候选附经济学假设
 2. `evaluate_factor(expression, start, end, universe)` — 三段评估（训练60%/验证20%/测试20%）；
    **仅测试段 |IC|>0.03 且 ICIR>0.3 且分层单调** 才算达标；禁止未来函数（Ref 负向等）
-3. 达标因子由系统自动入库（origin=auto_mined）；重复（与库内 |corr|>0.7）写入 mining_log 拒绝
+3. 达标因子自动入库（origin=`llm_mined`；模板兜底为 `auto_mined`；另类家族为 `alt_data`）；
+   重复（与库内 |corr|>0.7）写入 mining_log 拒绝；假设写入 FactorMiningLog.rationale
 4. `list_valid_factors` / `rank_stocks_by_factor(factor_id, top_n)` — 选股应用入口
+5. 另类因子家族（平台自有数据，表达式 `Alt.*`）：
+   - `sentiment_momentum`：新闻知识库情感分 N 日变化率 → `Alt.SentimentMomentum(N)`
+   - `announcement_shock`：巨潮/公告管道重大公告冲击 → `Alt.AnnouncementShock(N)`
+   - `graph_heat`：新闻图谱/提及热度变化 → `Alt.GraphHeat(N)`
+   - `money_flow`：主力资金净流入占比 → `Alt.MoneyFlow(N)`
+   工具：`list_alt_families` / `seed_alt_factors`；评估与量价因子同一套 IC/去重/选股管线
 
 优先工具：list_instruments / query_dataset_features / data_coverage /
 calc_ic / calc_icir / calc_layer_returns / mine_factors / evaluate_factor /
-list_valid_factors / rank_stocks_by_factor / run_factor_backtest。
+list_alt_families / seed_alt_factors / list_valid_factors / rank_stocks_by_factor /
+run_factor_backtest。
 
 ## 板块与标签
 

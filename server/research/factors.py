@@ -54,6 +54,15 @@ def factor_to_dict(row: Factor, *, latest: FactorEvaluation | None = None) -> di
             "Price": "价格",
             "Volume": "成交量",
             "Rolling": "滚动统计",
+            "price": "价格",
+            "volume_price": "量价",
+            "volatility": "波动",
+            "ma": "均线",
+            "valuation": "估值",
+            "sentiment_momentum": "舆情情感动量",
+            "announcement_shock": "公告冲击",
+            "graph_heat": "图谱关联热度",
+            "money_flow": "主力资金流",
         }.get(str(family), str(family)),
         "formula": row.formula,
         "expression": row.formula,
@@ -62,7 +71,9 @@ def factor_to_dict(row: Factor, *, latest: FactorEvaluation | None = None) -> di
         "status": row.status,
         "origin": origin,
         "origin_label": {
-            "auto_mined": "自动挖掘",
+            "auto_mined": "模板挖掘",
+            "llm_mined": "LLM挖掘",
+            "alt_data": "另类数据",
             "manual": "人工",
             "builtin": "内置",
             "qlib_builtin": "qlib内置",
@@ -270,7 +281,9 @@ async def factors_overview() -> dict[str, Any]:
     data = await list_factors(limit=500, offset=0, sort="abs_ic")
     items = data.get("items") or []
     builtin = [x for x in items if x.get("origin") == "qlib_builtin"]
-    mined = [x for x in items if x.get("origin") == "auto_mined"]
+    mined = [x for x in items if x.get("origin") in ("auto_mined", "llm_mined")]
+    llm_mined = [x for x in items if x.get("origin") == "llm_mined"]
+    alt_data = [x for x in items if x.get("origin") == "alt_data"]
     valid = [x for x in items if x.get("status") == STATUS_VALID]
     by_family: dict[str, dict[str, int]] = {}
     for x in items:
@@ -303,6 +316,9 @@ async def factors_overview() -> dict[str, Any]:
         "builtin_total": len(builtin),
         "mined_valid": sum(1 for x in mined if x.get("status") == STATUS_VALID),
         "mined_total": len(mined),
+        "llm_mined_total": len(llm_mined),
+        "alt_data_total": len(alt_data),
+        "alt_data_valid": sum(1 for x in alt_data if x.get("status") == STATUS_VALID),
         "by_family": by_family,
         "top5": top5,
     }

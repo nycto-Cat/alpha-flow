@@ -348,6 +348,7 @@ class StockDaily(Base):
     circ_market_cap: Mapped[float | None] = mapped_column(Float, nullable=True)
     industry: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     source: Mapped[str] = mapped_column(String(128), nullable=False, default="akshare.spot_em.close")
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

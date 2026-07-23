@@ -219,7 +219,7 @@ export function StocksPage() {
   }, []);
 
   const loadTradeDates = useCallback(async () => {
-    const res = await fetch("/api/stocks/trade-dates?limit=60");
+    const res = await fetch("/api/stocks/trade-dates?limit=90");
     if (!res.ok) return;
     const data = await res.json();
     setTradeDates(data.items || []);

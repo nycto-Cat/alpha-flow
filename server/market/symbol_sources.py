@@ -501,8 +501,10 @@ def fetch_quote_tencent(symbol: str) -> dict[str, Any]:
 
 
 def _normalize_bars(df: pd.DataFrame) -> list[dict[str, Any]]:
-    """Normalize A-share daily bars. EM has 成交额; Tencent amount is volume-in-hands."""
-    has_turnover = "成交额" in df.columns
+    """Normalize A-share daily bars. EM has 成交额/涨跌幅/换手率; Tencent amount is volume-in-hands."""
+    # EM: 成交额; Sina: amount+turnover; TX: amount often means volume-in-hands (not 成交额)
+    has_cny_amount = "成交额" in df.columns
+    sina_like = ("turnover" in df.columns or "outstanding_share" in df.columns) and "成交额" not in df.columns
     colmap: dict[str, str] = {}
     for src, dst in (
         ("日期", "date"),
@@ -517,17 +519,24 @@ def _normalize_bars(df: pd.DataFrame) -> list[dict[str, Any]]:
         ("low", "low"),
         ("成交量", "volume"),
         ("volume", "volume"),
+        ("涨跌幅", "change_pct"),
+        ("pct_chg", "change_pct"),
+        ("换手率", "turnover_rate"),
+        ("turnover", "turnover_rate"),
     ):
         if src in df.columns and dst not in colmap.values():
             colmap[src] = dst
-    if has_turnover:
+    if has_cny_amount:
         colmap["成交额"] = "amount"
+    elif sina_like and "amount" in df.columns:
+        colmap["amount"] = "amount"
+        has_cny_amount = True
     d = df.rename(columns=colmap)
     bars: list[dict[str, Any]] = []
     for _, r in d.iterrows():
         vol = _f(r.get("volume"))
-        amt = _f(r.get("amount")) if has_turnover else None
-        if vol is None and not has_turnover:
+        amt = _f(r.get("amount")) if has_cny_amount else None
+        if vol is None and not has_cny_amount:
             vtx = _f(r.get("amount"))
             vol = (vtx * 100) if vtx is not None else 0.0
         dt = str(r.get("date"))[:10]
@@ -544,10 +553,53 @@ def _normalize_bars(df: pd.DataFrame) -> list[dict[str, Any]]:
         }
         if amt is not None:
             bar["amount"] = float(amt)
+        chg = _f(r.get("change_pct"))
+        if chg is not None:
+            bar["change_pct"] = float(chg)
+        tr = _f(r.get("turnover_rate"))
+        if tr is not None:
+            # Sina turnover may be fraction (0.02); EM is percent (2.0)
+            if 0 < abs(tr) < 0.5:
+                tr = tr * 100.0
+            bar["turnover_rate"] = float(tr)
         bars.append(bar)
     if not bars:
         raise RuntimeError("empty kline bars")
     return bars
+
+
+def enrich_hist_bars(
+    bars: list[dict[str, Any]],
+    *,
+    source_tag: str,
+) -> list[dict[str, Any]]:
+    """Fill change_pct / amount for TX (or any sparse source); mark estimated amount."""
+    out: list[dict[str, Any]] = []
+    prev_close: float | None = None
+    is_tx = "tx" in (source_tag or "").lower() or "tencent" in (source_tag or "").lower()
+    for b in sorted(bars, key=lambda x: str(x.get("date") or "")):
+        row = dict(b)
+        close = _f(row.get("close"))
+        if close is None:
+            continue
+        if row.get("change_pct") is None and prev_close is not None and prev_close != 0:
+            row["change_pct"] = round((close - prev_close) / prev_close * 100.0, 4)
+        o = _f(row.get("open"))
+        h = _f(row.get("high"))
+        lo = _f(row.get("low"))
+        avg_parts = [x for x in (o, h, lo, close) if x is not None]
+        avg = sum(avg_parts) / len(avg_parts) if avg_parts else close
+        amt = _f(row.get("amount"))
+        vol = float(row.get("volume") or 0)
+        if amt is None:
+            # 成交额 ≈ volume(股或手口径随源) × 均价；标注 estimated
+            row["amount"] = float(vol) * float(avg)
+            row["amount_estimated"] = True
+        if is_tx:
+            row["turnover_rate"] = None
+        prev_close = close
+        out.append(row)
+    return out
 
 
 def fetch_kline_em(symbol: str, start_s: str, end_s: str, adjust: str) -> list[dict[str, Any]]:
@@ -594,6 +646,48 @@ def fetch_kline_sina(symbol: str, start_s: str, end_s: str, adjust: str) -> list
     if df is None or getattr(df, "empty", True):
         raise RuntimeError("empty Sina kline")
     return _normalize_bars(df)
+
+
+def fetch_daily_hist_failover(
+    symbol: str,
+    start: str,
+    end: str,
+    *,
+    adjust: str = "qfq",
+) -> tuple[list[dict[str, Any]], str]:
+    """EM hist → Sina daily → TX hist (stock_daily backfill order)."""
+    from server.market.failover import SourceSpec, run_chain
+
+    code = normalize_symbol(symbol)
+    start_s = start.replace("-", "")[:8]
+    end_s = end.replace("-", "")[:8]
+    adj = adjust if adjust is not None else "qfq"
+
+    bars, tag = run_chain(
+        f"stock_daily_backfill:{code}:{adj or 'raw'}",
+        [
+            SourceSpec(
+                "em",
+                "akshare.kline.em",
+                25.0,
+                lambda: fetch_kline_em(code, start_s, end_s, adj),
+            ),
+            SourceSpec(
+                "sina",
+                "akshare.kline.sina",
+                25.0,
+                lambda: fetch_kline_sina(code, start_s, end_s, adj),
+            ),
+            SourceSpec(
+                "tx",
+                "akshare.kline.tx",
+                25.0,
+                lambda: fetch_kline_tx(code, start_s, end_s, adj),
+            ),
+        ],
+        per_source_cooldown=True,
+    )
+    return enrich_hist_bars(bars, source_tag=tag), tag
 
 
 def _fetch_em_mainfina_df(em_symbol: str) -> pd.DataFrame:

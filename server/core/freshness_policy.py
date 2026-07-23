@@ -50,6 +50,8 @@ TOOL_GRANULARITY_DEFAULTS: dict[str, Granularity] = {
     "calc_layer_returns": "daily",
     "mine_factors": "slow",
     "evaluate_factor": "daily",
+    "list_alt_families": "slow",
+    "seed_alt_factors": "slow",
     "list_valid_factors": "slow",
     "rank_stocks_by_factor": "daily",
     "run_factor_backtest": "daily",

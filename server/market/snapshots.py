@@ -477,7 +477,8 @@ async def archive_rows_to_daily(rows: list[dict[str, Any]], *, trade_date: date)
                 "total_market_cap": r.get("total_market_cap"),
                 "circ_market_cap": r.get("circ_market_cap"),
                 "industry": r.get("industry") or "",
-                "source": SOURCE_CLOSE,
+                "source": r.get("source") or SOURCE_CLOSE,
+                "meta": dict(r.get("meta") or {}),
             }
         )
     # Chunk to avoid oversized statements
@@ -504,6 +505,7 @@ async def archive_rows_to_daily(rows: list[dict[str, Any]], *, trade_date: date)
                     "circ_market_cap": stmt.excluded.circ_market_cap,
                     "industry": stmt.excluded.industry,
                     "source": stmt.excluded.source,
+                    "meta": stmt.excluded.meta,
                 },
             )
             await db.execute(stmt)
@@ -1048,23 +1050,67 @@ async def _list_daily(
         rows = (await db.execute(stmt)).scalars().all()
 
     label = f"{trade_date.isoformat()} 收盘"
+    items = [daily_to_dict(r) for r in rows]
+    # Aggregate source / missing-field notes for UI banner
+    sources = {str(it.get("source") or "") for it in items if it.get("source")}
+    primary_source = next(iter(sources), SOURCE_CLOSE)
+    pe_cov = (
+        sum(1 for it in items if it.get("pe") is not None) / len(items) if items else 0.0
+    )
+    val_note = None
+    if items and pe_cov < 0.05:
+        val_note = "该日无估值数据（PE/PB/市值为历史回填空缺；价格类字段可用）"
+    caps = capabilities_for(
+        primary_source,
+        pe_coverage=pe_cov,
+        mcap_coverage=pe_cov,
+        pb_coverage=pe_cov,
+        turnover_coverage=(
+            sum(1 for it in items if it.get("turnover_rate") is not None) / len(items)
+            if items
+            else 0.0
+        ),
+        industry_coverage=(
+            sum(1 for it in items if it.get("industry")) / len(items) if items else 0.0
+        ),
+    )
+    if val_note:
+        caps = {
+            **caps,
+            "banner": val_note,
+            "unsupported_fields": list(
+                dict.fromkeys(
+                    list(caps.get("unsupported_fields") or [])
+                    + ["pe", "pb", "total_market_cap", "circ_market_cap", "volume_ratio"]
+                )
+            ),
+            "unsupported_labels": list(
+                dict.fromkeys(
+                    list(caps.get("unsupported_labels") or [])
+                    + ["市盈率(PE)", "市净率(PB)", "总市值", "流通市值", "量比"]
+                )
+            ),
+            "valuation_unavailable": True,
+        }
     return {
-        "items": [daily_to_dict(r) for r in rows],
+        "items": items,
         "total": total,
         "page": page,
         "size": size,
         "sort": sort_col,
         "order": "desc" if desc else "asc",
         "snapshot_time": f"{trade_date.isoformat()}T15:00:00+08:00",
-        "source": SOURCE_CLOSE,
+        "source": primary_source,
         "session_active": False,
         "data_label": label,
         "view_mode": "eod",
         "as_of": trade_date.isoformat(),
         "snapshot_count": total,
+        "capabilities": caps,
+        "field_notes": [val_note] if val_note else [],
         "last_refresh_error": None
         if total > 0
-        else f"stock_daily 无 {trade_date.isoformat()} 收盘数据（需收盘快照任务写入）",
+        else f"stock_daily 无 {trade_date.isoformat()} 收盘数据（需收盘快照任务或历史回填写入）",
     }
 
 
@@ -1111,6 +1157,25 @@ def snapshot_to_dict(r: StockSnapshot) -> dict[str, Any]:
 
 
 def daily_to_dict(r: StockDaily) -> dict[str, Any]:
+    meta = dict(getattr(r, "meta", None) or {})
+    missing: list[str] = []
+    for field, label in (
+        ("volume_ratio", "量比"),
+        ("pe", "市盈率(PE)"),
+        ("pb", "市净率(PB)"),
+        ("total_market_cap", "总市值"),
+        ("circ_market_cap", "流通市值"),
+        ("turnover_rate", "换手率"),
+    ):
+        if getattr(r, field, None) is None:
+            missing.append(label)
+    notes = []
+    if meta.get("note"):
+        notes.append(str(meta["note"]))
+    if meta.get("turnover_estimated"):
+        notes.append(str(meta.get("turnover_note") or "成交额为估算"))
+    if missing:
+        notes.append(f"缺失字段：{'/'.join(missing)}")
     return {
         "symbol": r.symbol,
         "name": r.name,
@@ -1129,6 +1194,9 @@ def daily_to_dict(r: StockDaily) -> dict[str, Any]:
         "trade_date": r.trade_date.isoformat() if r.trade_date else None,
         "snapshot_time": f"{r.trade_date.isoformat()}T15:00:00+08:00" if r.trade_date else None,
         "source": r.source,
+        "meta": meta,
+        "missing_fields": missing,
+        "field_notes": notes,
         "total_market_cap_yi": round(r.total_market_cap / 1e8, 2)
         if r.total_market_cap is not None
         else None,
@@ -1199,11 +1267,74 @@ async def screen_async(filters: dict[str, Any], *, top_n: int = 20) -> dict[str,
     # Peek source so we can strip unsupported filters before querying
     meta_peek = await get_snapshot_meta() if not filters.get("as_of") else None
     source_hint = str((meta_peek or {}).get("source") or "")
+    valuation_note: str | None = None
     if filters.get("as_of"):
-        # Daily board — resolve source from a sample row after query; strip after if needed.
-        # Pre-strip using live meta is wrong for eod; leave filters, annotate post-query.
+        # Historical board: valuation fields are typically NULL after hist backfill
         effective = dict(filters)
         ignored: list[dict[str, str]] = []
+        val_keys = (
+            "pe_min",
+            "pe_max",
+            "pb_min",
+            "pb_max",
+            "market_cap_min",
+            "market_cap_max",
+            "volume_ratio_min",
+            "volume_ratio_max",
+        )
+        td = _parse_as_of(filters.get("as_of"))
+        pe_cov = 1.0
+        if td is not None:
+            factory = get_session_factory()
+            async with factory() as db:
+                total_n = int(
+                    (
+                        await db.execute(
+                            select(func.count()).select_from(StockDaily).where(StockDaily.trade_date == td)
+                        )
+                    ).scalar_one()
+                    or 0
+                )
+                pe_n = int(
+                    (
+                        await db.execute(
+                            select(func.count())
+                            .select_from(StockDaily)
+                            .where(StockDaily.trade_date == td, StockDaily.pe.is_not(None))
+                        )
+                    ).scalar_one()
+                    or 0
+                )
+            pe_cov = (pe_n / total_n) if total_n else 0.0
+        if pe_cov < 0.05:
+            valuation_note = "该日无估值数据"
+            for key in val_keys:
+                if effective.get(key) is None or effective.get(key) == "":
+                    continue
+                field = {
+                    "pe_min": "pe",
+                    "pe_max": "pe",
+                    "pb_min": "pb",
+                    "pb_max": "pb",
+                    "market_cap_min": "total_market_cap",
+                    "market_cap_max": "total_market_cap",
+                    "volume_ratio_min": "volume_ratio",
+                    "volume_ratio_max": "volume_ratio",
+                }.get(key, key)
+                ignored.append(
+                    {
+                        "key": key,
+                        "field": field,
+                        "label": {
+                            "pe": "市盈率(PE)",
+                            "pb": "市净率(PB)",
+                            "total_market_cap": "总市值",
+                            "volume_ratio": "量比",
+                        }.get(field, key),
+                        "reason": "该日无估值数据",
+                    }
+                )
+                effective.pop(key, None)
     else:
         effective, ignored = strip_unsupported_filters(
             dict(filters),
@@ -1244,6 +1375,12 @@ async def screen_async(filters: dict[str, Any], *, top_n: int = 20) -> dict[str,
         it["matched_rules"] = rules
         if ignored_labels:
             it["filters_ignored"] = ignored
+    degraded = None
+    if ignored_labels:
+        if valuation_note:
+            degraded = f"{valuation_note}：{('、'.join(str(x) for x in ignored_labels))} 条件已忽略"
+        else:
+            degraded = f"因数据源降级未生效：{('、'.join(str(x) for x in ignored_labels))}"
     return {
         "items": items,
         "hit_count": result["total"],
@@ -1260,11 +1397,8 @@ async def screen_async(filters: dict[str, Any], *, top_n: int = 20) -> dict[str,
         "as_of": result.get("as_of"),
         "capabilities": result.get("capabilities")
         or (meta_peek or {}).get("capabilities"),
-        "degraded_note": (
-            f"因数据源降级未生效：{('、'.join(str(x) for x in ignored_labels))}"
-            if ignored_labels
-            else None
-        ),
+        "field_notes": result.get("field_notes") or ([valuation_note] if valuation_note else []),
+        "degraded_note": degraded,
     }
 
 
