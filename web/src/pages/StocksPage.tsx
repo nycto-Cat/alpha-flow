@@ -12,7 +12,7 @@ import {
   THead,
   TR,
 } from "../components/ui";
-import { formatDataAsOf } from "../lib/dataAsOf";
+import { formatCnClock, formatDataAsOf } from "../lib/dataAsOf";
 
 type StockRow = {
   symbol: string;
@@ -595,12 +595,9 @@ export function StocksPage() {
   const pages = Math.max(1, Math.ceil(total / size));
   const asofBadge = (() => {
     if (!meta.snapshot_time) return "数据截至 —";
-    const d = new Date(meta.snapshot_time);
-    if (Number.isNaN(d.getTime())) return formatDataAsOf(meta.snapshot_time);
-    const hh = String(d.getHours()).padStart(2, "0");
-    const mi = String(d.getMinutes()).padStart(2, "0");
-    const ss = String(d.getSeconds()).padStart(2, "0");
-    return `数据截至 ${hh}:${mi}:${ss}`;
+    const clock = formatCnClock(meta.snapshot_time);
+    if (clock === "—") return formatDataAsOf(meta.snapshot_time).replace(/^截至/, "数据截至");
+    return `数据截至 ${clock}`;
   })();
   const sourceBadge = (() => {
     const s = meta.source || "";

@@ -1,7 +1,44 @@
 /**
  * Global data timestamp formatting (plan §8.1 / data provenance).
+ * Always render in Asia/Shanghai (北京时间), never browser-local / raw UTC.
  * Display form: 「截至 MM-DD HH:mm」
  */
+
+const CN_TZ = "Asia/Shanghai";
+
+function partsInChina(d: Date): {
+  mm: string;
+  dd: string;
+  hh: string;
+  mi: string;
+  ss: string;
+  yyyy: string;
+} {
+  const fmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone: CN_TZ,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+  const bag: Record<string, string> = {};
+  for (const p of fmt.formatToParts(d)) {
+    if (p.type !== "literal") bag[p.type] = p.value;
+  }
+  // en-CA hour12:false can yield "24" for midnight — normalize
+  const hh = bag.hour === "24" ? "00" : bag.hour || "00";
+  return {
+    yyyy: bag.year || "0000",
+    mm: bag.month || "01",
+    dd: bag.day || "01",
+    hh,
+    mi: bag.minute || "00",
+    ss: bag.second || "00",
+  };
+}
 
 export function formatDataAsOf(
   value: string | Date | null | undefined,
@@ -10,17 +47,25 @@ export function formatDataAsOf(
   if (value == null || value === "") return empty;
   const d = typeof value === "string" ? new Date(value) : value;
   if (Number.isNaN(d.getTime())) {
-    // Fallback: try slice of ISO-like strings
     const s = String(value);
     const m = s.match(/(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2})/);
     if (m) return `截至 ${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
     return empty;
   }
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mi = String(d.getMinutes()).padStart(2, "0");
+  const { mm, dd, hh, mi } = partsInChina(d);
   return `截至 ${mm}-${dd} ${hh}:${mi}`;
+}
+
+/** Full China-local clock for snapshot badges: HH:mm:ss */
+export function formatCnClock(
+  value: string | Date | null | undefined,
+  empty = "—",
+): string {
+  if (value == null || value === "") return empty;
+  const d = typeof value === "string" ? new Date(value) : value;
+  if (Number.isNaN(d.getTime())) return empty;
+  const { hh, mi, ss } = partsInChina(d);
+  return `${hh}:${mi}:${ss}`;
 }
 
 export function isDemoSource(source: string | null | undefined): boolean {

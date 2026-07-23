@@ -115,6 +115,26 @@ def format_close_badge(close: datetime | None = None) -> str:
     return f"最近收盘 {_to_cn(close).strftime('%m-%d %H:%M')}"
 
 
+def format_cn_datetime(
+    value: datetime | str | None,
+    *,
+    fmt: str = "%Y-%m-%d %H:%M:%S",
+    empty: str = "—",
+) -> str:
+    """Format any UTC/aware/naive timestamp for China-local display."""
+    if value is None or value == "":
+        return empty
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        s = str(value).strip().replace("Z", "+00:00")
+        try:
+            dt = datetime.fromisoformat(s)
+        except ValueError:
+            return empty
+    return _to_cn(dt).strftime(fmt)
+
+
 def evaluate_tool_freshness(
     tr: ToolResult,
     *,

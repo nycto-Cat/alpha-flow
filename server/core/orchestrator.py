@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from server.config import Settings, get_settings
 from server.core import stream as se
+from server.core.freshness_policy import format_cn_datetime
 from server.core.guardrails import (
     SELECTION_HINTS,
     STRATEGY_HINTS,
@@ -1222,7 +1223,7 @@ def _deterministic_draft(task: str, tool_results: list[ToolResult]) -> str:
                 f"最新价 {it.get('latest')} 涨跌幅 {it.get('change_pct')}% "
                 f"换手 {it.get('turnover_rate')}% 市值 {it.get('total_market_cap_yi')}亿 "
                 f"PE {it.get('pe')} PB {it.get('pb')} "
-                f"（数据截至 {it.get('snapshot_time') or screen.data_asof.isoformat()}）"
+                f"（数据截至 {format_cn_datetime(it.get('snapshot_time') or screen.data_asof)}）"
             )
         if not items:
             lines.append("- 无命中标的。")

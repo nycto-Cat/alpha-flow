@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import select
 
 from server.config import get_settings
+from server.core.freshness_policy import format_cn_datetime
 from server.core.tools import ToolResult, run_tool
 from server.knowledge.connectors import announcement as ann_conn
 from server.knowledge.connectors import rss as rss_conn
@@ -430,9 +431,10 @@ async def job_stock_snapshot_refresh(job_id: str, **_kw: Any) -> dict[str, Any]:
         ireg.refresh_from_akshare(force=False)
     except Exception as reg_exc:  # noqa: BLE001
         logger.info("instrument registry refresh soft-fail: %s", reg_exc)
+    asof_cn = format_cn_datetime(result.get("snapshot_time"))
     body = (
         f"【全市场快照】写入 {result.get('count') or 0} 只；"
-        f"截至 {result.get('snapshot_time') or '—'}；"
+        f"截至 {asof_cn}（北京时间）；"
         f"source={result.get('source')}"
     )
     if not result.get("ok"):
