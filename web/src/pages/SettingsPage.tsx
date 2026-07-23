@@ -79,7 +79,7 @@ export function SettingsPage() {
   };
 
   return (
-    <div className="mx-auto max-w-4xl space-y-6">
+    <div className="w-full space-y-6">
       <div>
         <h1 className="text-page font-semibold text-ink">设置</h1>
         <p className="mt-1 text-[13px] text-muted">外观与本地偏好；主题即时生效并写入本机。</p>

@@ -17,7 +17,7 @@ from server.research import cases as case_svc
 
 logger = logging.getLogger(__name__)
 TOOL_TIMEOUT_S = 15.0
-TOTAL_BUDGET_S = 20.0
+TOTAL_BUDGET_S = 28.0
 
 
 def _wrap(tr: ToolResult | None, *, fallback_source: str) -> dict[str, Any]:
@@ -138,6 +138,95 @@ def _enrich_kline(kline_tr: ToolResult) -> dict[str, Any]:
         upper[i] = round(m + num_std * std, 4)
         lower[i] = round(m - num_std * std, 4)
 
+    # RSI(6/12/24)
+    def _rsi_series(period: int) -> list[float | None]:
+        out: list[float | None] = [None] * len(closes)
+        if len(closes) < period + 1:
+            return out
+        gains = [0.0]
+        losses = [0.0]
+        for i in range(1, len(closes)):
+            dlt = closes[i] - closes[i - 1]
+            gains.append(max(dlt, 0.0))
+            losses.append(max(-dlt, 0.0))
+        ag = sum(gains[1 : period + 1]) / period
+        al = sum(losses[1 : period + 1]) / period
+        out[period] = round(100 - 100 / (1 + (ag / al if al else 1e9)), 4)
+        for i in range(period + 1, len(closes)):
+            ag = (ag * (period - 1) + gains[i]) / period
+            al = (al * (period - 1) + losses[i]) / period
+            out[i] = round(100 - 100 / (1 + (ag / al if al else 1e9)), 4)
+        return out
+
+    rsi6 = _rsi_series(6)
+    rsi12 = _rsi_series(12)
+    rsi24 = _rsi_series(24)
+
+    # CCI(14)
+    cci: list[float | None] = [None] * len(closes)
+    cci_n = 14
+    for i in range(len(closes)):
+        if i < cci_n - 1:
+            continue
+        tp = [(highs[j] + lows[j] + closes[j]) / 3 for j in range(i + 1 - cci_n, i + 1)]
+        sma = sum(tp) / cci_n
+        md = sum(abs(x - sma) for x in tp) / cci_n
+        cci[i] = round((tp[-1] - sma) / (0.015 * md) if md else 0.0, 4)
+
+    # MOM(10)
+    mom: list[float | None] = [None] * len(closes)
+    mom_n = 10
+    for i in range(len(closes)):
+        if i >= mom_n:
+            mom[i] = round(closes[i] - closes[i - mom_n], 4)
+
+    # Williams %R WMSR(10) and WMSR(6)
+    def _wmsr(period: int) -> list[float | None]:
+        out: list[float | None] = [None] * len(closes)
+        for i in range(len(closes)):
+            if i < period - 1:
+                continue
+            hi = max(highs[i + 1 - period : i + 1])
+            lo = min(lows[i + 1 - period : i + 1])
+            out[i] = round(-100 * (hi - closes[i]) / (hi - lo) if hi != lo else -50.0, 4)
+        return out
+
+    wmsr10 = _wmsr(10)
+    wmsr6 = _wmsr(6)
+
+    # KST (Know Sure Thing) — ROC SMA combo
+    def _roc(period: int) -> list[float | None]:
+        out: list[float | None] = [None] * len(closes)
+        for i in range(len(closes)):
+            if i >= period and closes[i - period]:
+                out[i] = (closes[i] / closes[i - period] - 1.0) * 100
+        return out
+
+    def _sma_of(series: list[float | None], window: int) -> list[float | None]:
+        out: list[float | None] = [None] * len(series)
+        for i in range(len(series)):
+            if i + 1 < window:
+                continue
+            seg = series[i + 1 - window : i + 1]
+            if any(x is None for x in seg):
+                continue
+            out[i] = sum(float(x) for x in seg) / window  # type: ignore[arg-type]
+        return out
+
+    rc1 = _sma_of(_roc(10), 10)
+    rc2 = _sma_of(_roc(15), 10)
+    rc3 = _sma_of(_roc(20), 10)
+    rc4 = _sma_of(_roc(30), 15)
+    kst: list[float | None] = [None] * len(closes)
+    for i in range(len(closes)):
+        if None in (rc1[i], rc2[i], rc3[i], rc4[i]):
+            continue
+        kst[i] = round(
+            float(rc1[i]) + 2 * float(rc2[i]) + 3 * float(rc3[i]) + 4 * float(rc4[i]),  # type: ignore[arg-type]
+            4,
+        )
+    kst_signal = _sma_of(kst, 9)
+
     data["ma5"] = [None if v is None else round(v, 4) for v in ma5]
     data["ma10"] = [None if v is None else round(v, 4) for v in ma10]
     data["ma20"] = [None if v is None else round(v, 4) for v in ma20]
@@ -175,6 +264,24 @@ def _enrich_kline(kline_tr: ToolResult) -> dict[str, Any]:
                 "last": round(closes[-1], 4),
             },
         },
+        "rsi": {
+            "rsi6": rsi6,
+            "rsi12": rsi12,
+            "rsi24": rsi24,
+            "latest": {"rsi6": rsi6[-1], "rsi12": rsi12[-1], "rsi24": rsi24[-1]},
+        },
+        "cci": {"values": cci, "latest": {"cci": cci[-1]}},
+        "mom": {"values": mom, "latest": {"mom": mom[-1]}},
+        "wmsr": {
+            "wmsr10": wmsr10,
+            "wmsr6": wmsr6,
+            "latest": {"wmsr10": wmsr10[-1], "wmsr6": wmsr6[-1]},
+        },
+        "kst": {
+            "kst": kst,
+            "signal": kst_signal,
+            "latest": {"kst": kst[-1], "signal": kst_signal[-1]},
+        },
     }
     return base
 
@@ -206,7 +313,12 @@ def _point_from_series(
     }
 
 
-async def build_overview(symbol: str, *, kline_source: str = "live") -> dict[str, Any]:
+async def build_overview(
+    symbol: str,
+    *,
+    kline_source: str = "live",
+    kline_period: str = "day",
+) -> dict[str, Any]:
     sym = (symbol or "").strip().upper()
     digits = "".join(c for c in sym if c.isdigit())
     if len(digits) >= 6:
@@ -218,6 +330,7 @@ async def build_overview(symbol: str, *, kline_source: str = "live") -> dict[str
         kline_mode = "qlib"
     else:
         kline_mode = "live"
+    period = (kline_period or "day").strip().lower() or "day"
 
     async def _t(name: str, args: dict[str, Any]) -> ToolResult:
         try:
@@ -235,10 +348,12 @@ async def build_overview(symbol: str, *, kline_source: str = "live") -> dict[str
                 data_asof=datetime.now(timezone.utc),
             )
 
-    # Quote / kline / financials / news in parallel — indicators derived from kline
+    # Quote / kline / financials / news / announcements in parallel
     quote_f = asyncio.create_task(_t("query_quote", {"symbol": sym}))
     fin_f = asyncio.create_task(_t("query_financials", {"symbol": sym}))
     news_f = asyncio.create_task(_t("query_news", {"symbol": sym, "limit": 15, "skip_ingest": True}))
+    ann_f = asyncio.create_task(_t("query_announcements", {"symbol": sym, "days": 30}))
+    sched_f = asyncio.create_task(_t("query_disclosure_schedule", {"symbol": sym}))
 
     kline_tr: ToolResult
     if kline_mode == "qlib":
@@ -267,11 +382,11 @@ async def build_overview(symbol: str, *, kline_source: str = "live") -> dict[str
             asyncio.wait_for(asyncio.to_thread(_qlib_kline), timeout=TOOL_TIMEOUT_S)
         )
     else:
-        kline_f = asyncio.create_task(_t("query_kline", {"symbol": sym}))
+        kline_f = asyncio.create_task(_t("query_kline", {"symbol": sym, "period": period}))
 
     remaining = max(0.5, TOTAL_BUDGET_S - (time.monotonic() - t0))
     done, pending = await asyncio.wait(
-        {quote_f, kline_f, fin_f, news_f},
+        {quote_f, kline_f, fin_f, news_f, ann_f, sched_f},
         timeout=remaining,
     )
     for p in pending:
@@ -309,12 +424,17 @@ async def build_overview(symbol: str, *, kline_source: str = "live") -> dict[str
         )
     fin_tr = _take(fin_f, "query_financials")
     news_tr = _take(news_f, "query_news")
+    ann_tr = _take(ann_f, "query_announcements")
+    sched_tr = _take(sched_f, "query_disclosure_schedule")
 
     quote = _wrap(quote_tr, fallback_source="akshare.quote")
     kline = _enrich_kline(kline_tr)
     kline["kline_source"] = kline_mode
+    kline["period"] = period
     financials = _wrap(fin_tr, fallback_source="akshare.financials")
     news = _wrap(news_tr, fallback_source="akshare.news.em")
+    announcements = _wrap(ann_tr, fallback_source="cninfo.hisAnnouncement")
+    disclosure = _wrap(sched_tr, fallback_source="disclosure.schedule")
     series = kline.get("indicators") if isinstance(kline.get("indicators"), dict) else None
 
     # Snapshot fallback for header quote / PE·PB (best-effort; never block overview)
@@ -369,30 +489,85 @@ async def build_overview(symbol: str, *, kline_source: str = "live") -> dict[str
     name = None
     if isinstance(quote.get("data"), dict):
         name = quote["data"].get("name")
+    if not name and snap_row:
+        name = snap_row.get("name")
+    industry = None
+    if snap_row:
+        industry = snap_row.get("industry") or None
+    if not industry and isinstance(quote.get("data"), dict):
+        industry = quote["data"].get("industry")
+
     graph_nodes: list[dict[str, Any]] = []
     graph_edges: list[dict[str, Any]] = []
     graph_err = None
-    for q in (f"公司_{sym}", name or "", sym):
-        if not q:
-            continue
-        try:
-            nb = kg.neighborhood(str(q), limit=40)
-            nodes = nb.get("nodes") or []
-            edges = nb.get("edges") or []
-            if nodes:
-                graph_nodes, graph_edges = nodes, edges
-                break
-        except Exception as exc:  # noqa: BLE001
-            graph_err = str(exc)
+    # Structural industry edge from snapshot; do not dump global overview on miss
+    try:
+        kg.ensure_stock_graph(sym, name=str(name) if name else None, industry=str(industry) if industry else None)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ensure_stock_graph soft-fail: %s", exc)
+    # Stock-page graph = 行业/供应链 only (not MENTIONED_IN co-occurrence noise)
+    structural_rels = ["BELONGS_TO", "SUPPLIES", "HOLDS"]
+    try:
+        nb = kg.neighborhood(f"公司_{sym}", rel_filter=structural_rels, limit=40)
+        graph_nodes = list(nb.get("nodes") or [])
+        graph_edges = list(nb.get("edges") or [])
+        # Drop the seed company itself from badge list if alone
+        if len(graph_nodes) == 1 and not graph_edges:
+            graph_nodes = []
+    except Exception as exc:  # noqa: BLE001
+        graph_err = str(exc)
 
     news_items = []
     if isinstance(news.get("data"), dict):
         news_items = list(news["data"].get("items") or [])
 
+    ann_items = []
+    if isinstance(announcements.get("data"), dict):
+        ann_items = list(announcements["data"].get("items") or [])
+    # Soft-fail: never block overview
+    if announcements.get("source") == "announcement.unavailable" or announcements.get("ok") is False:
+        announcements = {
+            **announcements,
+            "ok": False,
+            "unavailable_hint": announcements.get("summary")
+            or announcements.get("error")
+            or "公告源暂不可用",
+            "items": [],
+        }
+    else:
+        announcements = {**announcements, "items": ann_items, "ok": True}
+
+    disclosure_items = []
+    if isinstance(disclosure.get("data"), dict):
+        disclosure_items = list(disclosure["data"].get("items") or [])
+    if disclosure.get("source") == "disclosure.unavailable" or (
+        isinstance(disclosure.get("data"), dict) and disclosure["data"].get("unavailable")
+    ):
+        disclosure = {
+            **disclosure,
+            "ok": False,
+            "items": [],
+            "unavailable_hint": disclosure.get("summary")
+            or "披露预约暂不可用（巨潮业绩预告与预约接口均失败）",
+        }
+    else:
+        disclosure = {**disclosure, "items": disclosure_items, "ok": True}
+
+    classification: dict[str, Any] = {"boards": [], "tags": [], "industry": industry}
+    try:
+        from server.market import boards as board_svc
+        from server.market import tags as tag_svc
+
+        classification["boards"] = await board_svc.boards_for_symbol(sym)
+        classification["tags"] = await tag_svc.tags_for_symbol(sym)
+    except Exception as cexc:  # noqa: BLE001
+        logger.info("classification soft-fail: %s", cexc)
+
     return {
         "symbol": sym,
         "name": name,
         "quote": quote,
+        "classification": classification,
         "kline": kline,
         "indicators": {
             "ok": bool((series or {}).get("ok")),
@@ -402,6 +577,11 @@ async def build_overview(symbol: str, *, kline_source: str = "live") -> dict[str
             "bollinger_point": _point_from_series(
                 series, "bollinger", fallback_source="kline.bollinger"
             ),
+            "rsi_point": _point_from_series(series, "rsi", fallback_source="kline.rsi"),
+            "cci_point": _point_from_series(series, "cci", fallback_source="kline.cci"),
+            "mom_point": _point_from_series(series, "mom", fallback_source="kline.mom"),
+            "wmsr_point": _point_from_series(series, "wmsr", fallback_source="kline.wmsr"),
+            "kst_point": _point_from_series(series, "kst", fallback_source="kline.kst"),
             "unavailable_hint": None
             if (series or {}).get("ok")
             else (kline.get("error") or "指标依赖 K 线；K 线未就绪"),
@@ -427,13 +607,25 @@ async def build_overview(symbol: str, *, kline_source: str = "live") -> dict[str
             "nodes": graph_nodes,
             "edges": graph_edges,
             "source": "neo4j.neighborhood",
+            "rel_filter": ["BELONGS_TO", "SUPPLIES", "HOLDS"],
+            "industry": industry,
             "data_asof": datetime.now(timezone.utc).isoformat(),
-            "unavailable_hint": "图谱暂无该标的关联实体" if not graph_nodes else None,
+            "unavailable_hint": (
+                None
+                if graph_nodes
+                else (
+                    f"已写入所属行业「{industry}」，暂无其它供应链边"
+                    if industry
+                    else "图谱暂无该标的行业/供应链关联（非全库随机节点）"
+                )
+            ),
         },
         "news": {
             **news,
             "items": news_items,
         },
+        "announcements": announcements,
+        "disclosure_schedule": disclosure,
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "elapsed_s": round(time.monotonic() - t0, 2),
     }

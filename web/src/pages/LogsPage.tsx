@@ -130,7 +130,7 @@ export function LogsPage() {
   }, [lines, level]);
 
   return (
-    <div className="mx-auto flex max-w-[1200px] flex-col gap-4">
+    <div className="flex w-full flex-col gap-4">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-page font-semibold text-ink">日志</h1>

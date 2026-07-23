@@ -122,6 +122,15 @@ def _eps_ttm_from_em(df: pd.DataFrame, latest: pd.Series) -> float | None:
     return latest_eps
 
 
+def _levels_from_pairs(pairs: list[tuple[float | None, float | None]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for price, vol in pairs:
+        if price is None:
+            continue
+        out.append({"price": price, "volume": float(vol or 0)})
+    return out
+
+
 def _quote_payload(
     *,
     code: str,
@@ -134,15 +143,58 @@ def _quote_payload(
     volume: float | None,
     amount: float | None,
     pe: float | None = None,
+    pe_ttm: float | None = None,
+    pe_static: float | None = None,
     pb: float | None = None,
+    turnover_rate: float | None = None,
+    volume_ratio: float | None = None,
+    amplitude: float | None = None,
+    avg_price: float | None = None,
+    inner_vol: float | None = None,
+    outer_vol: float | None = None,
+    total_market_cap: float | None = None,
+    circ_market_cap: float | None = None,
+    high_52w: float | None = None,
+    low_52w: float | None = None,
+    limit_up: float | None = None,
+    limit_down: float | None = None,
+    weibi: float | None = None,
+    bids: list[dict[str, Any]] | None = None,
+    asks: list[dict[str, Any]] | None = None,
+    industry: str | None = None,
+    ps_ttm: float | None = None,
+    trade_time: datetime | None = None,
 ) -> dict[str, Any]:
+    from server.market.quote_fields import (
+        board_label,
+        calc_amplitude,
+        calc_avg_price,
+        calc_limit_prices,
+        calc_weibi,
+    )
+
     chg = None
     if last is not None and prev_close not in (None, 0):
         chg = round((last / prev_close - 1.0) * 100, 4)
+    if amplitude is None:
+        amplitude = calc_amplitude(high, low, prev_close)
+    if avg_price is None:
+        avg_price = calc_avg_price(amount, volume)
+    up, down = calc_limit_prices(prev_close, code)
+    if limit_up is None:
+        limit_up = up
+    if limit_down is None:
+        limit_down = down
+    bids = bids or []
+    asks = asks or []
+    if weibi is None and (bids or asks):
+        weibi = calc_weibi(bids, asks)
+    pe_ttm = pe_ttm if pe_ttm is not None else pe
     return {
         "symbol": code,
         "prefixed": to_prefixed(code),
         "name": name or code,
+        "board": board_label(code),
         "last": last,
         "change_pct": chg,
         "open": open_p,
@@ -151,17 +203,85 @@ def _quote_payload(
         "volume": volume,
         "amount": amount,
         "prev_close": prev_close,
-        "pe": pe,
+        "avg_price": avg_price,
+        "amplitude": amplitude,
+        "turnover_rate": turnover_rate,
+        "volume_ratio": volume_ratio,
+        "inner_vol": inner_vol,
+        "outer_vol": outer_vol,
+        "pe": pe_ttm,
+        "pe_ttm": pe_ttm,
+        "pe_static": pe_static,
         "pb": pb,
-        "bid_ask": {},
+        "ps_ttm": ps_ttm,
+        "total_market_cap": total_market_cap,
+        "circ_market_cap": circ_market_cap,
+        "high_52w": high_52w,
+        "low_52w": low_52w,
+        "limit_up": limit_up,
+        "limit_down": limit_down,
+        "weibi": weibi,
+        "industry": industry or "",
+        "bid_ask": {"bids": bids, "asks": asks},
+        "trade_time": trade_time.isoformat() if isinstance(trade_time, datetime) else trade_time,
     }
 
 
+def parse_trade_time(*parts: Any) -> datetime | None:
+    """Parse Sina/Tencent/EM trade timestamps into timezone-aware UTC datetime."""
+    chunks = [str(p).strip() for p in parts if p is not None and str(p).strip()]
+    if not chunks:
+        return None
+    joined = " ".join(chunks)
+    # YYYYMMDDHHMMSS
+    m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})", joined.replace(" ", "").replace("-", "").replace(":", ""))
+    if m and len(joined.replace(" ", "").replace("-", "").replace(":", "")) == 14:
+        y, mo, d, h, mi, s = (int(x) for x in m.groups())
+        try:
+            return datetime(y, mo, d, h, mi, s, tzinfo=CN_TZ).astimezone(timezone.utc)
+        except ValueError:
+            return None
+    # YYYY-MM-DD HH:MM:SS
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y%m%d %H%M%S"):
+        try:
+            return datetime.strptime(joined[:19], fmt).replace(tzinfo=CN_TZ).astimezone(timezone.utc)
+        except ValueError:
+            continue
+    # unix seconds
+    try:
+        ts = float(chunks[0])
+        if ts > 1e12:
+            ts /= 1000.0
+        if ts > 1e9:
+            return datetime.fromtimestamp(ts, tz=timezone.utc)
+    except (TypeError, ValueError, OSError):
+        pass
+    return None
+
+
+def asof_from_quote(data: dict[str, Any]) -> datetime | None:
+    tt = data.get("trade_time")
+    if isinstance(tt, datetime):
+        return tt if tt.tzinfo else tt.replace(tzinfo=timezone.utc)
+    if isinstance(tt, str) and tt:
+        try:
+            dt = datetime.fromisoformat(tt.replace("Z", "+00:00"))
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return parse_trade_time(tt)
+    return None
+
+
 def fetch_quote_em(symbol: str) -> dict[str, Any]:
-    """Eastmoney push2/push2delay single-stock quote."""
+    """Eastmoney push2 single-stock quote (full panel fields + 五档)."""
     code = normalize_symbol(symbol)
     secid = to_em_secid(code)
-    fields = "f43,f44,f45,f46,f47,f48,f57,f58,f60,f162,f167,f169,f170"
+    fields = (
+        "f43,f44,f45,f46,f47,f48,f49,f50,f51,f52,f57,f58,f60,f71,f86,"
+        "f116,f117,f127,f161,f162,f163,f164,f167,f168,f169,f170,f171,"
+        "f11,f12,f13,f14,f15,f16,f17,f18,f19,f20,"
+        "f31,f32,f33,f34,f35,f36,f37,f38,f39,f40"
+    )
     last_exc: BaseException | None = None
     for host in (
         "https://82.push2.eastmoney.com/api/qt/stock/get",
@@ -169,34 +289,65 @@ def fetch_quote_em(symbol: str) -> dict[str, Any]:
         "https://push2delay.eastmoney.com/api/qt/stock/get",
     ):
         try:
-            with httpx.Client(timeout=8.0, headers={**_HTTP_HEADERS, "Referer": "https://quote.eastmoney.com/"}) as client:
+            with httpx.Client(
+                timeout=8.0,
+                headers={**_HTTP_HEADERS, "Referer": "https://quote.eastmoney.com/"},
+            ) as client:
                 r = client.get(host, params={"secid": secid, "fields": fields, "fltt": "2"})
                 r.raise_for_status()
                 payload = r.json()
             data = (payload or {}).get("data") or {}
             if not data:
                 raise RuntimeError(f"empty EM quote from {host}")
-            # fltt=2 → already yuan; without fltt prices are in 厘
             last = _f(data.get("f43"))
             high = _f(data.get("f44"))
             low = _f(data.get("f45"))
             open_p = _f(data.get("f46"))
-            vol = _f(data.get("f47"))
+            vol_hand = _f(data.get("f47"))
             amount = _f(data.get("f48"))
             prev = _f(data.get("f60"))
-            # Some hosts return 厘 integers when fltt ignored
             if last is not None and last > 10000:
-                last, high, low, open_p, prev = (x / 100 if x is not None else None for x in (last, high, low, open_p, prev))
-            pe = _f(data.get("f162"))
+                last, high, low, open_p, prev = (
+                    x / 100 if x is not None else None for x in (last, high, low, open_p, prev)
+                )
+            vol = vol_hand * 100 if vol_hand is not None else None
+            pe_ttm = _f(data.get("f162"))
+            pe_static = _f(data.get("f163"))
             pb = _f(data.get("f167"))
-            if pe is not None and pe > 1000:
-                pe = pe / 100
+            if pe_ttm is not None and pe_ttm > 1000:
+                pe_ttm = pe_ttm / 100
+            if pe_static is not None and pe_static > 1000:
+                pe_static = pe_static / 100
             if pb is not None and pb > 100:
                 pb = pb / 100
-            name = str(data.get("f58") or code)
+            # bids: f19/f20 … f11/f12 ; asks: f39/f40 … f31/f32
+            bids = _levels_from_pairs(
+                [
+                    (_f(data.get("f19")), _f(data.get("f20"))),
+                    (_f(data.get("f17")), _f(data.get("f18"))),
+                    (_f(data.get("f15")), _f(data.get("f16"))),
+                    (_f(data.get("f13")), _f(data.get("f14"))),
+                    (_f(data.get("f11")), _f(data.get("f12"))),
+                ]
+            )
+            asks = _levels_from_pairs(
+                [
+                    (_f(data.get("f39")), _f(data.get("f40"))),
+                    (_f(data.get("f37")), _f(data.get("f38"))),
+                    (_f(data.get("f35")), _f(data.get("f36"))),
+                    (_f(data.get("f33")), _f(data.get("f34"))),
+                    (_f(data.get("f31")), _f(data.get("f32"))),
+                ]
+            )
+            # EM volume levels often in 手 → 股
+            for lv in bids + asks:
+                lv["volume"] = float(lv.get("volume") or 0) * 100
+            # f49 外盘 / f161 内盘（手）→ 股；f116/f117 总/流通市值（元）
+            outer_hand = _f(data.get("f49"))
+            inner_hand = _f(data.get("f161"))
             out = _quote_payload(
                 code=code,
-                name=name,
+                name=str(data.get("f58") or code),
                 last=last,
                 prev_close=prev,
                 open_p=open_p,
@@ -204,8 +355,24 @@ def fetch_quote_em(symbol: str) -> dict[str, Any]:
                 low=low,
                 volume=vol,
                 amount=amount,
-                pe=pe,
+                pe=pe_ttm,
+                pe_ttm=pe_ttm,
+                pe_static=pe_static,
                 pb=pb,
+                turnover_rate=_f(data.get("f168")),
+                volume_ratio=_f(data.get("f50")),
+                amplitude=_f(data.get("f171")),
+                avg_price=_f(data.get("f71")),
+                inner_vol=(inner_hand * 100) if inner_hand is not None else None,
+                outer_vol=(outer_hand * 100) if outer_hand is not None else None,
+                total_market_cap=_f(data.get("f116")),
+                circ_market_cap=_f(data.get("f117")),
+                limit_up=_f(data.get("f51")),
+                limit_down=_f(data.get("f52")),
+                industry=str(data.get("f127") or ""),
+                bids=bids,
+                asks=asks,
+                trade_time=parse_trade_time(data.get("f86")),
             )
             if out["last"] is None:
                 raise RuntimeError("EM quote missing last price")
@@ -218,7 +385,7 @@ def fetch_quote_em(symbol: str) -> dict[str, Any]:
 
 
 def fetch_quote_sina(symbol: str) -> dict[str, Any]:
-    """Sina hq.sinajs.cn realtime quote."""
+    """Sina hq.sinajs.cn realtime quote (price/volume; no depth/PE)."""
     code = normalize_symbol(symbol)
     pref = to_prefixed(code)
     url = f"https://hq.sinajs.cn/list={pref}"
@@ -226,31 +393,28 @@ def fetch_quote_sina(symbol: str) -> dict[str, Any]:
         r = client.get(url)
         r.raise_for_status()
         text = r.text
-    # var hq_str_sh600519="name,open,prev,last,high,low,...";
     m = re.search(r'="([^"]*)"', text)
     if not m or not m.group(1):
         raise RuntimeError("empty Sina quote")
     parts = m.group(1).split(",")
     if len(parts) < 10:
         raise RuntimeError(f"Sina quote malformed: {parts[:4]}")
-    name = parts[0]
-    open_p = _f(parts[1])
-    prev = _f(parts[2])
-    last = _f(parts[3])
-    high = _f(parts[4])
-    low = _f(parts[5])
-    vol = _f(parts[8])
-    amount = _f(parts[9])
     out = _quote_payload(
         code=code,
-        name=name,
-        last=last,
-        prev_close=prev,
-        open_p=open_p,
-        high=high,
-        low=low,
-        volume=vol,
-        amount=amount,
+        name=parts[0],
+        last=_f(parts[3]),
+        prev_close=_f(parts[2]),
+        open_p=_f(parts[1]),
+        high=_f(parts[4]),
+        low=_f(parts[5]),
+        volume=_f(parts[8]),
+        amount=_f(parts[9]),
+        bids=_levels_from_pairs([(_f(parts[11]) if len(parts) > 11 else None, _f(parts[10]) if len(parts) > 10 else None)]),
+        asks=_levels_from_pairs([(_f(parts[21]) if len(parts) > 21 else None, _f(parts[20]) if len(parts) > 20 else None)]),
+        trade_time=parse_trade_time(
+            parts[30] if len(parts) > 30 else None,
+            parts[31] if len(parts) > 31 else None,
+        ),
     )
     if out["last"] is None:
         raise RuntimeError("Sina quote missing last")
@@ -258,7 +422,7 @@ def fetch_quote_sina(symbol: str) -> dict[str, Any]:
 
 
 def fetch_quote_tencent(symbol: str) -> dict[str, Any]:
-    """Tencent qt.gtimg.cn realtime quote."""
+    """Tencent qt.gtimg.cn realtime quote — primary backup with full panel + 五档."""
     code = normalize_symbol(symbol)
     pref = to_prefixed(code)
     url = f"https://qt.gtimg.cn/q={pref}"
@@ -272,31 +436,64 @@ def fetch_quote_tencent(symbol: str) -> dict[str, Any]:
     p = m.group(1).split("~")
     if len(p) < 50:
         raise RuntimeError(f"Tencent quote short: len={len(p)}")
-    name = p[1]
-    last = _f(p[3])
-    prev = _f(p[4])
-    open_p = _f(p[5])
-    vol = _f(p[6])  # 手
-    if vol is not None:
-        vol = vol * 100  # → 股
-    high = _f(p[33]) if len(p) > 33 else None
-    low = _f(p[34]) if len(p) > 34 else None
-    amount = _f(p[37]) if len(p) > 37 else None
-    pe = _f(p[39]) if len(p) > 39 else None
-    # pb sometimes at 46
-    pb = _f(p[46]) if len(p) > 46 else None
+
+    def gp(i: int) -> float | None:
+        return _f(p[i]) if len(p) > i else None
+
+    vol_hand = gp(6)
+    vol = vol_hand * 100 if vol_hand is not None else None
+    amount = gp(37)
+    if amount is not None and amount < 1e8:
+        # 万元 → 元
+        amount = amount * 10000
+    # 五档：9..18 bid, 19..28 ask (price,vol pairs); vol in 手
+    bids = _levels_from_pairs(
+        [(gp(9), gp(10)), (gp(11), gp(12)), (gp(13), gp(14)), (gp(15), gp(16)), (gp(17), gp(18))]
+    )
+    asks = _levels_from_pairs(
+        [(gp(19), gp(20)), (gp(21), gp(22)), (gp(23), gp(24)), (gp(25), gp(26)), (gp(27), gp(28))]
+    )
+    for lv in bids + asks:
+        lv["volume"] = float(lv.get("volume") or 0) * 100
+    outer = gp(7)
+    inner = gp(8)
+    if outer is not None:
+        outer *= 100
+    if inner is not None:
+        inner *= 100
+    # 市值字段为亿元
+    circ_yi = gp(44)
+    total_yi = gp(45)
     out = _quote_payload(
         code=code,
-        name=name,
-        last=last,
-        prev_close=prev,
-        open_p=open_p,
-        high=high,
-        low=low,
+        name=p[1],
+        last=gp(3),
+        prev_close=gp(4),
+        open_p=gp(5),
+        high=gp(33),
+        low=gp(34),
         volume=vol,
         amount=amount,
-        pe=pe,
-        pb=pb,
+        pe=gp(52) or gp(39),
+        pe_ttm=gp(52) or gp(39),
+        pe_static=gp(53),
+        pb=gp(46),
+        turnover_rate=gp(38),
+        volume_ratio=gp(49),
+        amplitude=gp(43),
+        avg_price=gp(51),
+        inner_vol=inner,
+        outer_vol=outer,
+        total_market_cap=(total_yi * 1e8) if total_yi is not None else None,
+        circ_market_cap=(circ_yi * 1e8) if circ_yi is not None else None,
+        high_52w=gp(67),
+        low_52w=gp(68),
+        limit_up=gp(47),
+        limit_down=gp(48),
+        weibi=gp(50) if gp(50) is not None else gp(86),
+        bids=bids,
+        asks=asks,
+        trade_time=parse_trade_time(p[30] if len(p) > 30 else None),
     )
     if out["last"] is None:
         raise RuntimeError("Tencent quote missing last")
@@ -304,6 +501,8 @@ def fetch_quote_tencent(symbol: str) -> dict[str, Any]:
 
 
 def _normalize_bars(df: pd.DataFrame) -> list[dict[str, Any]]:
+    """Normalize A-share daily bars. EM has 成交额; Tencent amount is volume-in-hands."""
+    has_turnover = "成交额" in df.columns
     colmap: dict[str, str] = {}
     for src, dst in (
         ("日期", "date"),
@@ -318,32 +517,34 @@ def _normalize_bars(df: pd.DataFrame) -> list[dict[str, Any]]:
         ("low", "low"),
         ("成交量", "volume"),
         ("volume", "volume"),
-        ("amount", "amount"),
     ):
         if src in df.columns and dst not in colmap.values():
             colmap[src] = dst
+    if has_turnover:
+        colmap["成交额"] = "amount"
     d = df.rename(columns=colmap)
     bars: list[dict[str, Any]] = []
     for _, r in d.iterrows():
         vol = _f(r.get("volume"))
-        if vol is None:
-            # Tencent hist: amount is volume in 手
+        amt = _f(r.get("amount")) if has_turnover else None
+        if vol is None and not has_turnover:
             vtx = _f(r.get("amount"))
             vol = (vtx * 100) if vtx is not None else 0.0
         dt = str(r.get("date"))[:10]
         o, h, lo, c = _f(r.get("open")), _f(r.get("high")), _f(r.get("low")), _f(r.get("close"))
         if c is None:
             continue
-        bars.append(
-            {
-                "date": dt,
-                "open": o if o is not None else c,
-                "high": h if h is not None else c,
-                "low": lo if lo is not None else c,
-                "close": c,
-                "volume": float(vol or 0),
-            }
-        )
+        bar: dict[str, Any] = {
+            "date": dt,
+            "open": o if o is not None else c,
+            "high": h if h is not None else c,
+            "low": lo if lo is not None else c,
+            "close": c,
+            "volume": float(vol or 0),
+        }
+        if amt is not None:
+            bar["amount"] = float(amt)
+        bars.append(bar)
     if not bars:
         raise RuntimeError("empty kline bars")
     return bars

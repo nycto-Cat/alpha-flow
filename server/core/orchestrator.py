@@ -35,7 +35,6 @@ from server.core.stream import StreamEvent
 from server.core.tools import ToolResult, run_tool, summarize_for_llm
 from server.memory.retriever import format_context_for_llm
 from server.research import cases as case_svc
-from server.research import freshness as fresh_svc
 
 DemoMode = Literal["fabricate_numbers", "missing_evidence"] | None
 
@@ -44,7 +43,68 @@ PLAN_JSON_HINT = """只输出 JSON：
 约束：最多 6 步；role 必须是可调度专家；tool 可空。
 选股/筛选条件任务必须安排 data_analyst + tool=screen_stocks，arguments 填结构化区间。
 多标的对比/并排行情必须安排 data_analyst + tool=batch_query_quote，arguments.symbols 为代码列表。
+大盘/指数（上证、深证、创业板、科创、沪深300 等）必须安排 data_analyst + tool=query_index，arguments.code 为指数代码（如上证 000001、创业板 399006）。
+科技/AI/半导体/软件等主题若未给出具体代码：先 screen_stocks（可带 industry）再 batch_query_quote；禁止仅用默认茅台 600519 敷衍。
+无明确个股代码时，禁止默认只查 600519。
 """ + TOOL_NAME_HARD_RULE
+
+
+# Curated liquid-ish theme pools when user says 科技/AI without a ticker list.
+_THEME_POOLS: dict[str, dict[str, Any]] = {
+    "ai": {
+        "label": "科技/AI",
+        "symbols": [
+            "002230",  # 科大讯飞
+            "603019",  # 中科曙光
+            "000977",  # 浪潮信息
+            "002415",  # 海康威视
+            "300033",  # 同花顺
+            "688981",  # 中芯国际
+            "002371",  # 北方华创
+            "300474",  # 景嘉微
+            "300782",  # 卓胜微
+            "688111",  # 金山办公
+        ],
+        "industry": "半导体",
+    },
+    "semiconductor": {
+        "label": "半导体/芯片",
+        "symbols": [
+            "688981",
+            "002371",
+            "300782",
+            "688012",  # 中微公司
+            "002049",  # 紫光国微
+            "603501",  # 韦尔股份
+            "688008",  # 澜起科技
+            "300661",  # 圣邦股份
+        ],
+        "industry": "半导体",
+    },
+    "software": {
+        "label": "软件/信创",
+        "symbols": [
+            "688111",
+            "002230",
+            "600570",  # 恒生电子
+            "300033",
+            "002410",  # 广联达
+            "603019",
+            "000977",
+        ],
+        "industry": "软件开发",
+    },
+}
+
+_INDEX_ALIASES: tuple[tuple[tuple[str, ...], str, str], ...] = (
+    (("上证指数", "上证综指", "沪指"), "000001", "上证指数"),
+    (("深证成指", "深成指", "深证指数"), "399001", "深证成指"),
+    (("创业板指", "创业板指数", "创指"), "399006", "创业板指"),
+    (("科创50", "科创板50", "科创指数"), "000688", "科创50"),
+    (("沪深300", "沪深 300"), "000300", "沪深300"),
+    (("中证500", "中证 500"), "000905", "中证500"),
+    (("中证1000", "中证 1000"), "000852", "中证1000"),
+)
 
 
 @dataclass
@@ -93,6 +153,97 @@ def _guess_symbol(task: str) -> str:
         if name in task:
             return code
     return "600519"
+
+
+def _has_explicit_symbol(task: str) -> bool:
+    if re.search(r"\b(\d{6})\b", task):
+        return True
+    return any(n in task for n, _ in (("茅台", "600519"), ("宁德", "300750"), ("平安", "601318")))
+
+
+def _guess_indices(task: str) -> list[tuple[str, str]]:
+    """Return [(code, label), ...] for market/index intents."""
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for aliases, code, label in _INDEX_ALIASES:
+        if any(a in task for a in aliases):
+            if code not in seen:
+                seen.add(code)
+                found.append((code, label))
+    # Generic 大盘 / 指数 without a named board → 上证 + 创业板
+    generic = any(h in task for h in ("大盘", "指数", "大盘走势", "市场行情", "主板"))
+    if generic and not found:
+        found = [("000001", "上证指数"), ("399006", "创业板指")]
+    elif generic and len(found) == 1 and found[0][0] == "000001":
+        # 大盘 often implies breadth — add创业板 as satellite
+        if "399006" not in seen and any(h in task for h in ("大盘", "市场")):
+            found.append(("399006", "创业板指"))
+    return found[:3]
+
+
+def _guess_theme(task: str) -> dict[str, Any] | None:
+    """Map NL theme words → curated pool + optional industry screen."""
+    t = task.lower()
+    if any(h in task for h in ("半导体", "芯片", "集成电路")) or "semiconductor" in t:
+        return dict(_THEME_POOLS["semiconductor"])
+    if any(h in task for h in ("软件", "信创", "saas", "SaaS")):
+        return dict(_THEME_POOLS["software"])
+    if any(
+        h in task
+        for h in (
+            "人工智能",
+            "大模型",
+            "算力",
+            "科技股",
+            "科技方向",
+            "科技板块",
+            "科技AI",
+            "AI股",
+            "AI方向",
+            "AI板块",
+        )
+    ) or re.search(r"(?<![A-Za-z])AI(?![A-Za-z])", task) or "ai" in t.split():
+        return dict(_THEME_POOLS["ai"])
+    if "科技" in task and any(h in task for h in ("方向", "板块", "主题", "概念", "分析", "推荐", "关注", "选")):
+        return dict(_THEME_POOLS["ai"])
+    return None
+
+
+def _plan_covers_index_theme(steps: list[OrchStep], task: str) -> bool:
+    tools = {s.tool for s in steps if s.tool}
+    indices = _guess_indices(task)
+    theme = _guess_theme(task)
+    if indices and "query_index" not in tools:
+        return False
+    if theme and not (tools & {"screen_stocks", "batch_query_quote"}):
+        return False
+    # Reject moutai-only plans when task is clearly index/theme without explicit 茅台
+    if (indices or theme) and not _has_explicit_symbol(task):
+        only_moutai = True
+        for s in steps:
+            if not s.tool:
+                continue
+            args = s.arguments or {}
+            sym = str(args.get("symbol") or "")
+            codes = args.get("symbols") or []
+            if s.tool == "query_index":
+                only_moutai = False
+                break
+            if s.tool in {"screen_stocks", "batch_query_quote", "query_macro"}:
+                only_moutai = False
+                break
+            if sym and sym != "600519":
+                only_moutai = False
+                break
+            if isinstance(codes, list) and any(str(c) != "600519" for c in codes):
+                only_moutai = False
+                break
+        if only_moutai and any(
+            s.tool in {"query_quote", "query_financials", "calc_macd", "calc_ma", "query_kline"}
+            for s in steps
+        ):
+            return False
+    return True
 
 
 def _parse_screen_args(task: str) -> dict[str, Any]:
@@ -146,6 +297,81 @@ def _parse_screen_args(task: str) -> dict[str, Any]:
 def _default_plan(task: str) -> list[OrchStep]:
     symbols = _guess_symbols(task)
     symbol = symbols[0]
+    indices = _guess_indices(task)
+    theme = _guess_theme(task)
+
+    # Market index + optional theme (科技/AI) — before moutai fallback
+    if indices or theme:
+        steps: list[OrchStep] = []
+        step_id = 1
+        for code, label in indices:
+            steps.append(
+                OrchStep(
+                    step_id,
+                    f"拉取{label}",
+                    "data_analyst",
+                    "query_index",
+                    {"code": code},
+                )
+            )
+            step_id += 1
+            if step_id > 6:
+                return steps
+        if theme:
+            industry = theme.get("industry")
+            pool = list(theme.get("symbols") or [])[:20]
+            label = str(theme.get("label") or "主题")
+            if industry and step_id <= 6:
+                screen_args = _parse_screen_args(task)
+                screen_args["industry"] = industry
+                screen_args.setdefault("top_n", 15)
+                steps.append(
+                    OrchStep(
+                        step_id,
+                        f"{label}行业筛选（{industry}）",
+                        "data_analyst",
+                        "screen_stocks",
+                        screen_args,
+                    )
+                )
+                step_id += 1
+            if pool and step_id <= 6:
+                steps.append(
+                    OrchStep(
+                        step_id,
+                        f"{label}关注池行情",
+                        "data_analyst",
+                        "batch_query_quote",
+                        {"symbols": pool},
+                    )
+                )
+                step_id += 1
+            # Optional tech on first pool name (evidence, not 茅台)
+            focus = pool[0] if pool else None
+            if focus and step_id <= 5:
+                steps.append(
+                    OrchStep(
+                        step_id,
+                        f"样例标的技术面（{focus}）",
+                        "technical_analyst",
+                        "calc_macd",
+                        {"symbol": focus},
+                    )
+                )
+                step_id += 1
+                steps.append(
+                    OrchStep(
+                        step_id,
+                        f"样例标的财务快照（{focus}）",
+                        "fundamental_researcher",
+                        "query_financials",
+                        {"symbol": focus},
+                    )
+                )
+        return steps or [
+            OrchStep(1, "拉取上证指数", "data_analyst", "query_index", {"code": "000001"}),
+        ]
+
     # Multi-symbol compare → batch_query_quote once
     compare_hints = ("对比", "比较", "并排", "vs", "VS", "相比", "两者", "两只", "多只")
     if len(symbols) >= 2 and (
@@ -179,9 +405,10 @@ def _default_plan(task: str) -> list[OrchStep]:
         "PB",
         "pb",
         "screen",
+        "行业",
     )
     if any(h in task for h in screen_hints) and any(
-        x in task for x in ("选", "找", "筛", "大于", "小于", "超过", "以下", "以上", "%", "亿")
+        x in task for x in ("选", "找", "筛", "大于", "小于", "超过", "以下", "以上", "%", "亿", "行业")
     ):
         args = _parse_screen_args(task)
         return [
@@ -402,6 +629,18 @@ async def run_orchestrator(
         except ModelProviderError:
             steps = _default_plan(task)
 
+        # Heuristic override: LLM often falls back to 600519 for 大盘/科技主题
+        if (_guess_indices(task) or _guess_theme(task)) and not _plan_covers_index_theme(
+            steps, task
+        ):
+            steps = _default_plan(task)
+            yield se.token_event(
+                sid,
+                sm.id,
+                "已按大盘/主题意图改用指数与关注池计划（避免默认单标的）。\n",
+                phase="plan",
+            )
+
         plan_issues = validate_plan_tools(steps)
         if plan_issues:
             bad = "、".join(sorted({i.tool for i in plan_issues}))
@@ -426,6 +665,10 @@ async def run_orchestrator(
                 )
                 steps = _parse_plan(plan_data2, task)
             except ModelProviderError:
+                steps = _default_plan(task)
+            if (_guess_indices(task) or _guess_theme(task)) and not _plan_covers_index_theme(
+                steps, task
+            ):
                 steps = _default_plan(task)
             # Second pass: still-illegal → mark failed (no silent skip)
             for iss in validate_plan_tools(steps):
@@ -599,6 +842,8 @@ async def run_orchestrator(
                 break
         if demo != "missing_evidence":
             screen_cards = _build_screen_cards(task, tool_results, draft)
+            if not screen_cards:
+                screen_cards = _build_factor_rank_cards(task, tool_results, draft)
             if screen_cards:
                 evidence_ids = [c["id"] for c in screen_cards]
                 card = screen_cards[0]
@@ -714,13 +959,23 @@ async def run_orchestrator(
             i.code in {"freshness", "report_stale"}
             for i in ((gate.issues if gate else []) or [])
         )
-        try:
-            stale_scan = await fresh_svc.list_source_status()
-            if stale_scan.get("any_stale"):
-                data_stale = True
-        except Exception:  # noqa: BLE001
-            pass
+        # Global list_source_status.any_stale must NOT guilt-trip this answer —
+        # only tools actually used in this turn feed data_stale (via check_freshness).
+        stale_reasons = [
+            i.message
+            for i in ((gate.issues if gate else []) or [])
+            if i.code in {"freshness", "report_stale"}
+        ]
+        asof_badge = next(
+            (
+                i.message
+                for i in ((gate.issues if gate else []) or [])
+                if i.code == "asof_close"
+            ),
+            None,
+        )
 
+        factor_ids = _extract_factor_ids(tool_results)
         is_selection = any(h in final_text for h in SELECTION_HINTS) or card is not None
         is_strategy = any(h in final_text for h in STRATEGY_HINTS)
         if demo != "missing_evidence" and is_selection and (screen_cards or card is not None):
@@ -739,12 +994,13 @@ async def run_orchestrator(
             try:
                 if screen_cards:
                     for sc in screen_cards:
+                        sc_fids = list(sc.get("factor_ids") or factor_ids)
                         case_payload = await case_svc.create_selection_case(
                             symbol=str(sc.get("symbol") or ""),
                             stance=str(sc.get("view") or "关注"),
                             thesis=str(sc.get("excerpt") or final_text[:800]),
                             evidence_card_ids=[str(sc["id"])],
-                            factor_ids=[],
+                            factor_ids=sc_fids,
                             backtest_id=None,
                             risks=risks,
                             data_asof=asof,
@@ -753,8 +1009,11 @@ async def run_orchestrator(
                             meta={
                                 "task": task[:200],
                                 "data_stale": data_stale,
+                                "data_stale_reason": "；".join(stale_reasons) if stale_reasons else None,
+                                "data_asof_badge": asof_badge,
                                 "screen": True,
                                 "matched_rules": sc.get("matched_rules") or [],
+                                "factor_rank": bool(sc.get("factor_ids")),
                             },
                         )
                         yield se.case_new_event(sid, case=case_payload)
@@ -764,13 +1023,18 @@ async def run_orchestrator(
                         stance=str(card.get("view") or "关注"),
                         thesis=(final_text[:800] if final_text else str(card.get("excerpt") or "")),
                         evidence_card_ids=list(evidence_ids),
-                        factor_ids=[],
+                        factor_ids=list(factor_ids),
                         backtest_id=backtest_id,
                         risks=risks,
                         data_asof=asof,
                         created_by="strategy_manager",
                         session_id=sid,
-                        meta={"task": task[:200], "data_stale": data_stale},
+                        meta={
+                            "task": task[:200],
+                            "data_stale": data_stale,
+                            "data_stale_reason": "；".join(stale_reasons) if stale_reasons else None,
+                            "data_asof_badge": asof_badge,
+                        },
                     )
                     yield se.case_new_event(sid, case=case_payload)
             except Exception:  # noqa: BLE001
@@ -785,6 +1049,8 @@ async def run_orchestrator(
                 else ("untested" if (is_selection or is_strategy) else None)
             ),
             "data_stale": data_stale,
+            "data_stale_reason": "；".join(stale_reasons) if stale_reasons else None,
+            "data_asof_badge": asof_badge,
             "demo_data": is_demo_data_batch(tool_results),
             "is_selection": is_selection,
             "is_strategy": is_strategy,
@@ -973,6 +1239,78 @@ def _deterministic_draft(task: str, tool_results: list[ToolResult]) -> str:
             lines.append(f"- [{tr.source}] {tr.summary}")
     lines.append("以上为研究辅助材料，不构成投资建议。")
     return "\n".join(lines)
+
+
+def _extract_factor_ids(tool_results: list[ToolResult]) -> list[str]:
+    ids: list[str] = []
+    for tr in tool_results:
+        data = tr.data if isinstance(tr.data, dict) else {}
+        fid = data.get("factor_id")
+        if fid:
+            ids.append(str(fid))
+        for x in data.get("factor_ids") or []:
+            ids.append(str(x))
+        for it in data.get("items") or []:
+            if isinstance(it, dict) and it.get("id") and data.get("count") is not None and "latest_ic" in it:
+                ids.append(str(it["id"]))
+    # de-dupe preserve order
+    seen: set[str] = set()
+    out: list[str] = []
+    for i in ids:
+        if i and i not in seen:
+            seen.add(i)
+            out.append(i)
+    return out
+
+
+def _build_factor_rank_cards(
+    task: str, tool_results: list[ToolResult], draft: str
+) -> list[dict[str, Any]]:
+    rank = next(
+        (
+            tr
+            for tr in tool_results
+            if isinstance(tr.data, dict)
+            and tr.data.get("factor_id")
+            and isinstance(tr.data.get("items"), list)
+            and "hit_count" not in tr.data
+        ),
+        None,
+    )
+    if rank is None:
+        return []
+    data = rank.data if isinstance(rank.data, dict) else {}
+    fid = str(data.get("factor_id") or "")
+    fname = str(data.get("factor_name") or fid)
+    items = list(data.get("items") or [])[:10]
+    asof = rank.data_asof.isoformat()
+    cards: list[dict[str, Any]] = []
+    for it in items:
+        sym = str(it.get("symbol") or "")
+        if not sym:
+            continue
+        score = it.get("score")
+        rnk = it.get("rank")
+        evidence_lines = [
+            f"[{rank.source}, {asof}] 因子 {fname}({fid}) 排名第 {rnk}，得分 {score}",
+            f"[{rank.source}, {asof}] 选股日期 {data.get('date')}，公式 {data.get('formula')}",
+        ]
+        cards.append(
+            {
+                "id": uuid4().hex,
+                "symbol": sym,
+                "title": f"{sym} 因子排名 #{rnk}",
+                "view": "关注",
+                "evidence": evidence_lines,
+                "confidence": 0.7,
+                "created_by": "strategy_manager",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "excerpt": f"{sym} 由有效因子 {fname} 打分排名第 {rnk}（score={score}）。",
+                "matched_rules": [f"rank_stocks_by_factor:{fid}"],
+                "factor_ids": [fid] if fid else [],
+            }
+        )
+    return cards
 
 
 def _build_screen_cards(

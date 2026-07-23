@@ -4,7 +4,7 @@ builtin: true
 description: 因子构建与评估、策略回测与组合分析；因子须附 IC/ICIR，策略须附回测指标。
 system_prompt_file: prompts/quant_researcher.md
 model: null
-allowed_tools: [list_instruments, query_dataset_features, data_coverage, calc_ic, calc_icir, calc_layer_returns, run_factor_backtest]
+allowed_tools: [list_instruments, query_dataset_features, data_coverage, calc_ic, calc_icir, calc_layer_returns, mine_factors, evaluate_factor, list_valid_factors, rank_stocks_by_factor, run_factor_backtest, query_boards, query_board_members, assign_tag, remove_tag, query_tags, query_by_tag]
 memory_policy:
   read: [working, cards, knowledge]
   write: [cards]

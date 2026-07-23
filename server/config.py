@@ -66,9 +66,11 @@ class Settings(BaseSettings):
     scheduler_enabled: bool = Field(default=True, alias="ALPHAFLOW_SCHEDULER_ENABLED")
     timezone: str = Field(default="Asia/Shanghai", alias="ALPHAFLOW_TIMEZONE")
 
-    # Freshness thresholds (minutes)
+    # Freshness thresholds
     freshness_quote_min: int = Field(default=15, alias="ALPHAFLOW_FRESHNESS_QUOTE_MIN")
     freshness_news_min: int = Field(default=120, alias="ALPHAFLOW_FRESHNESS_NEWS_MIN")
+    freshness_daily_days: int = Field(default=1, alias="ALPHAFLOW_FRESHNESS_DAILY_DAYS")
+    freshness_slow_days: int = Field(default=7, alias="ALPHAFLOW_FRESHNESS_SLOW_DAYS")
 
     # Risk
     risk_gate_enabled: bool = Field(default=True, alias="ALPHAFLOW_RISK_GATE_ENABLED")

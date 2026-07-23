@@ -158,7 +158,7 @@ export function JobsPage() {
   const pushHint = PUSH_MODE_OPTIONS.find((o) => o.value === form.push_mode)?.hint;
 
   return (
-    <div className="mx-auto max-w-6xl space-y-4">
+    <div className="w-full space-y-4">
       <div className="flex items-end justify-between gap-3">
         <div>
           <h1 className="text-page font-semibold text-ink">任务</h1>

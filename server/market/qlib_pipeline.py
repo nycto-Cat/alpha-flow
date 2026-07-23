@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 sched_log = logging.getLogger("alphaflow.scheduler")
 
 META_NAME = ".alphaflow_qlib_meta.json"
-INCLUDE_FIELDS = "open,high,low,close,volume,factor"
+INCLUDE_FIELDS = "open,high,low,close,volume,amount,vwap,factor"
 DEFAULT_START = "2008-01-01"
 SOURCE_LABELS = {
     "akshare.kline.em": "东财",
@@ -170,7 +170,7 @@ def bars_to_frame(bars: list[dict[str, Any]]) -> pd.DataFrame:
     if df.empty:
         return df
     df["date"] = pd.to_datetime(df["date"])
-    for col in ("open", "high", "low", "close", "volume"):
+    for col in ("open", "high", "low", "close", "volume", "amount"):
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
     return df.dropna(subset=["date", "close"]).sort_values("date")
@@ -210,6 +210,19 @@ def build_symbol_csv(
             factor = 1.0
         else:
             factor = float(qc) / close if abs(close) > 1e-12 else 1.0
+        vol = float(r["volume"] or 0)
+        amt_raw = r.get("amount") if "amount" in raw_df.columns else None
+        try:
+            amount = float(amt_raw) if amt_raw is not None and amt_raw == amt_raw else None
+        except (TypeError, ValueError):
+            amount = None
+        if amount is None or amount <= 0:
+            # typical price × volume fallback when 成交额 missing
+            o = float(r["open"]) if r["open"] == r["open"] else close
+            h = float(r["high"]) if r["high"] == r["high"] else close
+            lo = float(r["low"]) if r["low"] == r["low"] else close
+            amount = ((o + h + lo + close) / 4.0) * vol if vol > 0 else 0.0
+        vwap = (amount / vol) if vol > 1e-12 else close
         rows.append(
             {
                 "symbol": qsym,
@@ -218,7 +231,9 @@ def build_symbol_csv(
                 "high": float(r["high"]) if r["high"] == r["high"] else close,
                 "low": float(r["low"]) if r["low"] == r["low"] else close,
                 "close": close,
-                "volume": float(r["volume"] or 0),
+                "volume": vol,
+                "amount": round(float(amount), 4),
+                "vwap": round(float(vwap), 6),
                 "factor": round(factor, 8),
             }
         )
@@ -748,7 +763,7 @@ def query_kline_from_qlib(
     start_d = date.fromisoformat(start) if start else end_d - timedelta(days=180)
     df = D.features(
         [code],
-        ["$open", "$high", "$low", "$close", "$volume", "$factor"],
+        ["$open", "$high", "$low", "$close", "$volume", "$amount", "$vwap", "$factor"],
         start_time=start_d.isoformat(),
         end_time=end_d.isoformat(),
     )

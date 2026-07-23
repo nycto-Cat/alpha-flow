@@ -4,6 +4,7 @@ import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 const NAV: { to: string; label: string; end?: boolean }[] = [
   { to: "/", label: "工作台", end: true },
   { to: "/stocks", label: "行情" },
+  { to: "/tags", label: "标签" },
   { to: "/chat", label: "会话" },
   { to: "/roles", label: "角色" },
   { to: "/memory", label: "记忆" },

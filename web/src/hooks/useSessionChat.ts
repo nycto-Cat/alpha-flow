@@ -376,6 +376,10 @@ export function useSessionChat() {
               backtest_status: c.backtest_id ? "tested" : "untested",
               is_selection: true,
               data_stale: Boolean((c.meta as { data_stale?: boolean } | undefined)?.data_stale),
+              data_stale_reason: (c.meta as { data_stale_reason?: string } | undefined)
+                ?.data_stale_reason,
+              data_asof_badge: (c.meta as { data_asof_badge?: string } | undefined)
+                ?.data_asof_badge,
             }),
           );
           break;
@@ -395,6 +399,8 @@ export function useSessionChat() {
               backtest_id: payload.backtest_id,
               backtest_status: payload.backtest_status,
               data_stale: payload.data_stale,
+              data_stale_reason: payload.data_stale_reason,
+              data_asof_badge: payload.data_asof_badge,
               demo_data: payload.demo_data,
               is_selection: payload.is_selection,
               is_strategy: payload.is_strategy,

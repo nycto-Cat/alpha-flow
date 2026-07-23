@@ -145,7 +145,7 @@ async def job_news_ingest(job_id: str, **_kw: Any) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         rss = []
         rss_err = str(exc)
-    anns = await ann_conn.ingest_announcements()
+    anns = await ann_conn.ingest_announcements(days=1, auto_pdf=False)
     ok_rss = sum(1 for r in rss if isinstance(r, dict) and r.get("ok") is not False and not r.get("error"))
     fail_rss = sum(1 for r in rss if isinstance(r, dict) and (r.get("ok") is False or r.get("error")))
     body = (
@@ -241,13 +241,39 @@ async def job_factor_eval(job_id: str, **_kw: Any) -> dict[str, Any]:
     result = await run_factor_eval_job()
     n = int(result.get("evaluations_written") or 0)
     body = (
-        f"【因子评估】已写入 {n} 条 factor_evaluation（IC/ICIR/分层/多空夏普/换手）。"
-        f"链路：qlib_bridge.query_dataset_features → factor_toolkit。"
-        f"记录 ID：{', '.join(result.get('evaluation_ids') or [])}。"
+        f"【因子评估】本批处理 {result.get('processed')} 个因子，"
+        f"写入 {n} 条 factor_evaluation（按 family 分批，batch={result.get('batch_size')}）。"
+        f"链路：qlib 表达式 → 三段 IC/ICIR/分层。"
     )
     pub = await publish_proactive(
         job_id=job_id,
         title="因子评估巡检",
+        body=body,
+        role_id="quant_researcher",
+    )
+    return {**pub, **result}
+
+
+async def job_factor_mining(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """22:00 自主因子挖掘闭环：mine → evaluate → 去重入库。"""
+    from server.research.factor_mining import run_mining_job
+
+    result = await run_mining_job(max_candidates=20, family="all")
+    health = result.get("health") or {}
+    accepted = int(result.get("accepted") or 0)
+    rejected = int(result.get("rejected") or 0) + int(result.get("invalid") or 0)
+    duplicates = int(result.get("duplicates") or 0)
+    body = (
+        f"【因子挖掘】本轮候选 {result.get('candidates')} 个；"
+        f"新增有效因子 {accepted} 个 / 淘汰（未达标）{rejected} 个 / 重复拒绝 {duplicates} 个。\n"
+        f"当前因子库健康度：有效 {health.get('valid')}/{health.get('total')} "
+        f"（占比 {health.get('valid_ratio')}），衰减 {health.get('decayed')}，"
+        f"未评估 {health.get('unevaluated')}。\n"
+        f"job_run_id={result.get('job_run_id')}"
+    )
+    pub = await publish_proactive(
+        job_id=job_id,
+        title="因子挖掘",
         body=body,
         role_id="quant_researcher",
     )
@@ -398,6 +424,12 @@ async def job_stock_snapshot_refresh(job_id: str, **_kw: Any) -> dict[str, Any]:
             role_id="data_analyst",
         )
     result = await snap.refresh_snapshots(force=True)
+    try:
+        from server.market import instrument_registry as ireg
+
+        ireg.refresh_from_akshare(force=False)
+    except Exception as reg_exc:  # noqa: BLE001
+        logger.info("instrument registry refresh soft-fail: %s", reg_exc)
     body = (
         f"【全市场快照】写入 {result.get('count') or 0} 只；"
         f"截至 {result.get('snapshot_time') or '—'}；"
@@ -425,6 +457,12 @@ async def job_close_snapshot(job_id: str, **_kw: Any) -> dict[str, Any]:
     from server.market import snapshots as snap
 
     result = await snap.refresh_snapshots(force=True, archive_daily=True)
+    try:
+        from server.market import instrument_registry as ireg
+
+        ireg.refresh_from_akshare(force=True)
+    except Exception as reg_exc:  # noqa: BLE001
+        logger.info("instrument registry refresh soft-fail: %s", reg_exc)
     n = int(result.get("count") or 0)
     archived = int(result.get("archived") or 0)
     td = result.get("trade_date") or "—"
@@ -451,6 +489,73 @@ async def job_close_snapshot(job_id: str, **_kw: Any) -> dict[str, Any]:
     )
 
 
+async def job_announcement_ingest(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """Daily 17:30 — query announcements for watchlist+positions; ingest PDFs; push majors."""
+    from server.knowledge.connectors import announcement as ann_conn
+    from server.plugins.announcement_crawler import is_major_announcement
+
+    symbols = await ann_conn.watchlist_and_position_symbols()
+    results = await ann_conn.ingest_announcements(symbols, days=14, auto_pdf=True, max_pdf_per_symbol=2)
+    total = sum(int(r.get("count") or 0) for r in results)
+    ingested_n = sum(len(r.get("ingested") or []) for r in results)
+    major_lines: list[str] = []
+    for r in results:
+        for it in r.get("major") or []:
+            if not is_major_announcement(it):
+                continue
+            major_lines.append(
+                f"- {r.get('symbol')} [{it.get('category')}] {it.get('title')} "
+                f"（{it.get('published_at') or '—'}）"
+            )
+    body = (
+        f"【公告抓取】自选/持仓 {len(symbols)} 只，近14日公告合计 {total} 条，"
+        f"PDF 入库尝试 {ingested_n} 次。\n"
+        + "\n".join(f"- {r.get('symbol')}: {r.get('summary')}" for r in results[:12])
+    )
+    pub = await publish_proactive(
+        job_id=job_id,
+        title="公告抓取入库",
+        body=body,
+        role_id="data_analyst",
+    )
+    # 重大公告即时推送舆情监控员
+    if major_lines:
+        await publish_proactive(
+            job_id=job_id,
+            title="重大公告摘要",
+            body="【舆情监控】检测到重大/业绩类公告：\n" + "\n".join(major_lines[:20]),
+            role_id="sentiment_monitor",
+        )
+    return {**pub, "symbols": symbols, "total": total, "ingested": ingested_n, "major": len(major_lines)}
+
+
+async def job_board_sync(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """16:30 板块同步：同花顺概念(+东财并集) + 风格规则 → boards/board_members + Neo4j."""
+    from server.market import boards as board_svc
+
+    result = await board_svc.sync_boards_job()
+    concept_n = int(result.get("concept_boards") or 0)
+    member_n = int(result.get("memberships") or 0)
+    src = result.get("source_label") or "未知"
+    deg = "（降级）" if result.get("degraded") else ""
+    diff = result.get("diff") or {}
+    body = (
+        f"【板块同步】{deg}来源={src}\n"
+        f"板块库 {concept_n} 个概念板块 / {member_n} 条归属关系；"
+        f"风格 {result.get('style_boards')} 个；"
+        f"变更 +{diff.get('added', 0)}/-{diff.get('removed', 0)}。\n"
+        f"{result.get('region_note') or ''}\n"
+        f"状态：{result.get('source_status')}"
+    )
+    pub = await publish_proactive(
+        job_id=job_id,
+        title="板块同步",
+        body=body,
+        role_id="data_analyst",
+    )
+    return {**pub, **result}
+
+
 HANDLERS: dict[str, Any] = {
     "premarket_brief": job_premarket_brief,
     "close_review": job_close_review,
@@ -459,9 +564,12 @@ HANDLERS: dict[str, Any] = {
     "news_ingest": job_news_ingest,
     "freshness_scan": job_freshness_scan,
     "factor_eval": job_factor_eval,
+    "factor_mining": job_factor_mining,
     "qlib_data_update": job_qlib_data_update,
     "weekly_evolution": job_weekly_evolution,
     "macro_ingest": job_macro_ingest,
+    "announcement_ingest": job_announcement_ingest,
+    "board_sync": job_board_sync,
     "stock_snapshot_refresh": job_stock_snapshot_refresh,
     "close_snapshot": job_close_snapshot,
     "custom": job_custom,
@@ -532,6 +640,15 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "push_mode": "job_session",
     },
     {
+        "id": "builtin_factor_mining",
+        "name": "因子挖掘",
+        "cron": "0 22 * * *",
+        "role_id": "quant_researcher",
+        "handler": "factor_mining",
+        "prompt": "自主挖因子→三段评估→去重入库（每晚限20候选）",
+        "push_mode": "job_session",
+    },
+    {
         "id": "builtin_qlib_data_update",
         "name": "Qlib 数据增量更新",
         "cron": "35 18 * * mon-fri",
@@ -548,6 +665,24 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "handler": "macro_ingest",
         "prompt": "抓取中国宏观指标并自动入库",
         "push_mode": "timeline_only",
+    },
+    {
+        "id": "builtin_announcement_ingest",
+        "name": "公告抓取",
+        "cron": "30 17 * * *",
+        "role_id": "sentiment_monitor",
+        "handler": "announcement_ingest",
+        "prompt": "自选股+持仓股公告抓取入库，重大公告推送舆情摘要",
+        "push_mode": "job_session",
+    },
+    {
+        "id": "builtin_board_sync",
+        "name": "板块同步",
+        "cron": "30 16 * * *",
+        "role_id": "data_analyst",
+        "handler": "board_sync",
+        "prompt": "同花顺/东财概念板块+风格规则全量刷新 boards/board_members",
+        "push_mode": "job_session",
     },
     {
         "id": "builtin_stock_snapshot_refresh",

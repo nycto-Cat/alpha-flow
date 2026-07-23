@@ -65,51 +65,6 @@ class TushareBridgePlugin(AlphaFlowPlugin):
         )
 
 
-class AnnouncementCrawlerPlugin(AlphaFlowPlugin):
-    spec = PluginSpec(
-        name="announcement_crawler",
-        version="0.0.1",
-        category="data",
-        description="交易所公告爬虫（接知识库自动入库）",
-        env_keys=[],
-        status="planned",
-    )
-
-    def tools(self) -> list[Tool]:
-        return [
-            Tool(
-                name="query_announcements",
-                description="查询标的公告（planned，可走演示入库连接器）。",
-                parameters={
-                    "type": "object",
-                    "properties": {"symbol": {"type": "string"}},
-                    "required": ["symbol"],
-                },
-            ),
-        ]
-
-    def handlers(self) -> dict[str, ToolHandler]:
-        def query_announcements(symbol: str = "600519", **_kw: Any) -> ToolResult:
-            return _stub_result(
-                "query_announcements",
-                f"announcement_crawler planned：{symbol} 请用知识库公告入库演示",
-                "plugin.announcement_crawler",
-            )
-
-        return {"query_announcements": query_announcements}
-
-    def healthcheck(self) -> bool:
-        return False
-
-    def freshness(self) -> FreshnessReport:
-        return FreshnessReport(
-            source="plugin.announcement_crawler",
-            category="announcement",
-            status="down",
-            detail="planned",
-        )
-
-
 class RssNewsPlugin(AlphaFlowPlugin):
     spec = PluginSpec(
         name="rss_news",

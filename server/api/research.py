@@ -94,8 +94,39 @@ async def api_create_case(body: CaseCreateBody) -> dict[str, Any]:
 
 
 @router.get("/factors")
-async def api_list_factors(limit: int = 100, offset: int = 0) -> dict[str, Any]:
-    return await factor_svc.list_factors(limit=limit, offset=offset)
+async def api_list_factors(
+    limit: int = 200,
+    offset: int = 0,
+    origin: str | None = None,
+    family: str | None = None,
+    status: str | None = None,
+    sort: str = "abs_ic",
+) -> dict[str, Any]:
+    return await factor_svc.list_factors(
+        limit=limit, offset=offset, origin=origin, family=family, status=status, sort=sort
+    )
+
+
+@router.get("/factors/overview")
+async def api_factors_overview() -> dict[str, Any]:
+    return await factor_svc.factors_overview()
+
+
+@router.get("/factors/mining-logs")
+async def api_list_mining_logs(
+    limit: int = 100,
+    offset: int = 0,
+    job_run_id: str | None = None,
+) -> dict[str, Any]:
+    from server.research.factor_mining import list_mining_logs
+
+    return await list_mining_logs(limit=limit, offset=offset, job_run_id=job_run_id)
+
+
+@router.get("/factors/hit-stats")
+async def api_factor_hit_stats() -> dict[str, Any]:
+    """案例回检结果按因子维度统计命中率。"""
+    return await case_svc.factor_hit_stats()
 
 
 @router.get("/factors/{factor_id}")

@@ -20,7 +20,7 @@ export function MemoryPage() {
   const [error, setError] = useState<string | null>(null);
 
   return (
-    <div className="mx-auto flex h-full max-w-7xl flex-col gap-4 px-1">
+    <div className="flex h-full w-full flex-col gap-4">
       <header className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-page font-semibold text-ink">记忆与知识库</h1>

@@ -32,6 +32,17 @@ type StockRow = {
   industry: string;
   snapshot_time: string | null;
   source: string;
+  boards?: { id: string; name: string; type: string }[];
+  tags?: { id: string; name: string; color?: string | null }[];
+};
+
+type BoardOpt = { id: string; name: string; type: string; member_count?: number };
+type TagOpt = { id: string; name: string; color?: string | null; member_count?: number };
+
+const BOARD_TYPE_LABEL: Record<string, string> = {
+  concept: "概念",
+  region: "地域",
+  style: "风格",
 };
 
 type Chip = {
@@ -92,6 +103,8 @@ const COLS: {
     limitedField: "total_market_cap",
   },
   { key: "industry", label: "行业", hint: "所属行业分类", limitedField: "industry" },
+  { key: "boards", label: "板块", hint: "概念/地域/风格板块" },
+  { key: "tags", label: "标签", hint: "自定义标签" },
 ];
 
 type SourceCapabilities = {
@@ -125,6 +138,10 @@ export function StocksPage() {
   const [keyword, setKeyword] = useState("");
   const [industry, setIndustry] = useState("");
   const [industries, setIndustries] = useState<{ industry: string; count: number }[]>([]);
+  const [boardOpts, setBoardOpts] = useState<BoardOpt[]>([]);
+  const [tagOpts, setTagOpts] = useState<TagOpt[]>([]);
+  const [selectedBoards, setSelectedBoards] = useState<string[]>([]);
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [activeChips, setActiveChips] = useState<Set<string>>(new Set());
   const [sort, setSort] = useState("change_pct");
   const [order, setOrder] = useState<"asc" | "desc">("desc");
@@ -185,6 +202,22 @@ export function StocksPage() {
     setIndustries(data.items || []);
   }, [asOf]);
 
+  const loadClassificationOpts = useCallback(async () => {
+    try {
+      const [bRes, tRes] = await Promise.all([fetch("/api/boards"), fetch("/api/tags")]);
+      if (bRes.ok) {
+        const b = await bRes.json();
+        setBoardOpts(b.items || []);
+      }
+      if (tRes.ok) {
+        const t = await tRes.json();
+        setTagOpts(t.items || []);
+      }
+    } catch {
+      /* soft */
+    }
+  }, []);
+
   const loadTradeDates = useCallback(async () => {
     const res = await fetch("/api/stocks/trade-dates?limit=60");
     if (!res.ok) return;
@@ -232,6 +265,8 @@ export function StocksPage() {
       if (quiet) qs.set("skip_refresh", "1");
       if (keyword.trim()) qs.set("keyword", keyword.trim());
       if (industry) qs.set("industry", industry);
+      if (selectedBoards.length) qs.set("boards", selectedBoards.join(","));
+      if (selectedTags.length) qs.set("tags", selectedTags.join(","));
       if (asOf) qs.set("as_of", asOf);
       for (const [k, v] of Object.entries(chipFilters)) {
         qs.set(k, String(v));
@@ -283,7 +318,19 @@ export function StocksPage() {
       setLastRefreshError(null);
       setPhase("failed");
     }
-  }, [page, size, sort, order, keyword, industry, chipFilters, asOf, applyUnsupportedChipStrip]);
+  }, [
+    page,
+    size,
+    sort,
+    order,
+    keyword,
+    industry,
+    selectedBoards,
+    selectedTags,
+    chipFilters,
+    asOf,
+    applyUnsupportedChipStrip,
+  ]);
 
   const startRefreshPolling = useCallback(() => {
     stopPolling();
@@ -336,6 +383,10 @@ export function StocksPage() {
   useEffect(() => {
     void loadIndustries();
   }, [loadIndustries]);
+
+  useEffect(() => {
+    void loadClassificationOpts();
+  }, [loadClassificationOpts]);
 
   useEffect(() => {
     void loadTradeDates();
@@ -443,6 +494,7 @@ export function StocksPage() {
   };
 
   const toggleSort = (key: string) => {
+    if (key === "boards" || key === "tags") return;
     if (sort === key) {
       setOrder((o) => (o === "desc" ? "asc" : "desc"));
     } else {
@@ -491,6 +543,51 @@ export function StocksPage() {
     }
   };
 
+  const assignTagToSymbols = async (symbols: string[], preset?: string) => {
+    if (symbols.length === 0) return;
+    const tag = (preset ?? window.prompt("标签名称（不存在则自动创建）", ""))?.trim();
+    if (!tag) return;
+    setBatchBusy(true);
+    try {
+      const res = await fetch("/api/tags/assign", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          symbols,
+          tag,
+          reason: "行情中心手动打标",
+          created_by: "user",
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          (typeof data.detail === "string" && data.detail) ||
+            (typeof data.error === "string" && data.error) ||
+            (await res.text().catch(() => `HTTP ${res.status}`)),
+        );
+      }
+      window.alert(
+        `已为 ${Array.isArray(data.assigned) ? data.assigned.length : symbols.length} 只股票打上「${tag}」`,
+      );
+      await loadClassificationOpts();
+      await load({ quiet: true });
+    } catch (e) {
+      window.alert(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const boardsByType = useMemo(() => {
+    const g: Record<string, BoardOpt[]> = { concept: [], region: [], style: [] };
+    for (const b of boardOpts) {
+      const t = b.type in g ? b.type : "concept";
+      g[t].push(b);
+    }
+    return g;
+  }, [boardOpts]);
+
   const openChat = (message: string) => {
     navigate(`/chat?q=${encodeURIComponent(message)}`);
   };
@@ -515,7 +612,7 @@ export function StocksPage() {
   })();
 
   return (
-    <div className="mx-auto flex max-w-[1400px] flex-col gap-4 lg:flex-row">
+    <div className="flex w-full flex-col gap-4 lg:flex-row">
       <div className="min-w-0 flex-1 space-y-4">
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
@@ -600,7 +697,6 @@ export function StocksPage() {
                 <Button
                   size="sm"
                   variant="secondary"
-                  disabled={phase === "refreshing"}
                   onClick={() => void manualRefresh()}
                 >
                   手动刷新
@@ -686,6 +782,50 @@ export function StocksPage() {
                 </option>
               ))}
             </select>
+            <select
+              multiple
+              value={selectedBoards}
+              onChange={(e) => {
+                const vals = Array.from(e.target.selectedOptions).map((o) => o.value);
+                setSelectedBoards(vals);
+                setPage(1);
+              }}
+              title="板块（多选，按住 Ctrl/Cmd）"
+              className="min-w-[140px] max-w-[220px] rounded-[8px] border border-line bg-elevated px-2 py-1 text-[12px] text-ink"
+              size={Math.min(6, Math.max(3, 1 + Object.values(boardsByType).reduce((n, a) => n + a.length, 0) > 0 ? 5 : 3))}
+            >
+              {(["concept", "region", "style"] as const).map((t) =>
+                boardsByType[t]?.length ? (
+                  <optgroup key={t} label={BOARD_TYPE_LABEL[t] || t}>
+                    {boardsByType[t].map((b) => (
+                      <option key={b.id} value={b.name}>
+                        {b.name}
+                        {b.member_count != null ? ` (${b.member_count})` : ""}
+                      </option>
+                    ))}
+                  </optgroup>
+                ) : null,
+              )}
+            </select>
+            <select
+              multiple
+              value={selectedTags}
+              onChange={(e) => {
+                const vals = Array.from(e.target.selectedOptions).map((o) => o.value);
+                setSelectedTags(vals);
+                setPage(1);
+              }}
+              title="标签（多选）"
+              className="min-w-[120px] max-w-[180px] rounded-[8px] border border-line bg-elevated px-2 py-1 text-[12px] text-ink"
+              size={Math.min(5, Math.max(3, tagOpts.length || 3))}
+            >
+              {tagOpts.map((t) => (
+                <option key={t.id} value={t.name}>
+                  {t.name}
+                  {t.member_count != null ? ` (${t.member_count})` : ""}
+                </option>
+              ))}
+            </select>
             <Button
               size="sm"
               variant="secondary"
@@ -694,7 +834,53 @@ export function StocksPage() {
             >
               批量加自选 ({selected.size})
             </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={selected.size === 0 || batchBusy}
+              onClick={() => void assignTagToSymbols([...selected])}
+            >
+              批量加标签 ({selected.size})
+            </Button>
+            <Link
+              to="/tags"
+              className="inline-flex items-center rounded-[8px] border border-line px-2.5 py-1 text-[12px] text-accent hover:border-accent-dim"
+            >
+              标签管理
+            </Link>
           </div>
+          {(selectedBoards.length > 0 || selectedTags.length > 0) && (
+            <div className="flex flex-wrap gap-1.5 text-[11px] text-muted">
+              {selectedBoards.map((n) => (
+                <button
+                  key={`b-${n}`}
+                  type="button"
+                  className="rounded border border-accent-dim bg-elevated px-1.5 py-0.5 text-accent"
+                  onClick={() => {
+                    setSelectedBoards((prev) => prev.filter((x) => x !== n));
+                    setPage(1);
+                  }}
+                  title="移除板块筛选"
+                >
+                  板块:{n} ×
+                </button>
+              ))}
+              {selectedTags.map((n) => (
+                <button
+                  key={`t-${n}`}
+                  type="button"
+                  className="rounded border border-line bg-elevated px-1.5 py-0.5"
+                  onClick={() => {
+                    setSelectedTags((prev) => prev.filter((x) => x !== n));
+                    setPage(1);
+                  }}
+                  title="移除标签筛选"
+                >
+                  标签:{n} ×
+                </button>
+              ))}
+            </div>
+          )}
           <div className="flex flex-wrap gap-1.5">
             {CHIPS.map((c) => {
               const disabled = Boolean(
@@ -744,11 +930,13 @@ export function StocksPage() {
                 {COLS.map((c) => {
                   const limited =
                     Boolean(c.limitedField) && unsupportedFields.has(c.limitedField!);
+                  const sortable = c.key !== "boards" && c.key !== "tags";
                   return (
                     <TH
                       key={c.key}
                       className={[
-                        c.numeric ? "cursor-pointer text-right" : "cursor-pointer",
+                        c.numeric ? "text-right" : "",
+                        sortable ? "cursor-pointer" : "",
                         limited ? "text-muted/55" : "",
                       ].join(" ")}
                       title={
@@ -756,11 +944,12 @@ export function StocksPage() {
                           ? `${c.hint || c.label}（当前数据源暂不提供，后台补全中）`
                           : c.hint || c.label
                       }
-                      onClick={() => toggleSort(c.key)}
+                      onClick={() => sortable && toggleSort(c.key)}
                     >
                       {limited ? `${c.label}¹` : c.label}
-                      {sort === c.key ||
-                      (c.key === "total_market_cap_yi" && sort === "total_market_cap")
+                      {sortable &&
+                      (sort === c.key ||
+                        (c.key === "total_market_cap_yi" && sort === "total_market_cap"))
                         ? order === "desc"
                           ? " ↓"
                           : " ↑"
@@ -879,6 +1068,57 @@ export function StocksPage() {
                         : unsupportedFields.has("industry")
                           ? "—"
                           : "—"}
+                    </TD>
+                    <TD
+                      onClick={(e) => e.stopPropagation()}
+                      className="max-w-[180px]"
+                    >
+                      <div className="flex flex-wrap gap-1">
+                        {(row.boards || []).slice(0, 4).map((b) => (
+                          <span
+                            key={b.id || b.name}
+                            className="rounded border border-line bg-elevated px-1 py-0.5 text-[10px] text-muted"
+                            title={`${BOARD_TYPE_LABEL[b.type] || b.type}: ${b.name}`}
+                          >
+                            {b.name}
+                          </span>
+                        ))}
+                        {(row.boards || []).length > 4 ? (
+                          <span className="text-[10px] text-muted">
+                            +{(row.boards || []).length - 4}
+                          </span>
+                        ) : null}
+                        {(row.boards || []).length === 0 ? (
+                          <span className="text-[11px] text-muted">—</span>
+                        ) : null}
+                      </div>
+                    </TD>
+                    <TD
+                      onClick={(e) => e.stopPropagation()}
+                      className="max-w-[160px]"
+                    >
+                      <div className="flex flex-wrap items-center gap-1">
+                        {(row.tags || []).slice(0, 4).map((t) => (
+                          <span
+                            key={t.id || t.name}
+                            className="rounded px-1 py-0.5 text-[10px] text-ink"
+                            style={{
+                              backgroundColor: t.color ? `${t.color}33` : undefined,
+                              border: `1px solid ${t.color || "var(--line, #ccc)"}`,
+                            }}
+                          >
+                            {t.name}
+                          </span>
+                        ))}
+                        <button
+                          type="button"
+                          className="rounded border border-dashed border-line px-1 text-[11px] text-accent hover:border-accent-dim"
+                          title="打标签"
+                          onClick={() => void assignTagToSymbols([row.symbol])}
+                        >
+                          +
+                        </button>
+                      </div>
                     </TD>
                   </TR>
                 );

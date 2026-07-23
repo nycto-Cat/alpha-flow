@@ -15,6 +15,7 @@ REL_TYPES = (
     "MENTIONED_IN",
     "ABOUT",
     "PUBLISHED",
+    "DISCLOSES",
 )
 
 
@@ -132,7 +133,11 @@ def neighborhood(
     rel_filter: list[str] | None = None,
     limit: int = 80,
 ) -> dict[str, Any]:
-    """1-hop neighborhood for force-directed viz; edge.type = relationship label text."""
+    """1-hop neighborhood for force-directed viz; edge.type = relationship label text.
+
+    If the seed entity does not exist, returns an empty graph (does **not** fall back to
+    global overview — that falsely implied unrelated stocks were connected).
+    """
     driver = get_neo4j_driver()
     params: dict[str, Any] = {"name": name, "limit": limit}
     rel_clause = ""
@@ -151,7 +156,7 @@ def neighborhood(
             name=name,
         ).single()
         if not seed:
-            return overview(limit=limit, rel_filter=rel_filter)
+            return {"nodes": [], "edges": [], "stats": stats(), "seed_missing": True}
         nodes[str(seed["id"])] = {
             "id": str(seed["id"]),
             "name": seed["name"],
@@ -183,6 +188,133 @@ def neighborhood(
                 }
             )
     return {"nodes": list(nodes.values()), "edges": edges, "stats": stats()}
+
+
+def ensure_stock_graph(
+    symbol: str,
+    *,
+    name: str | None = None,
+    industry: str | None = None,
+) -> dict[str, Any]:
+    """Upsert Company node and optional BELONGS_TO Industry (from snapshot, not NLP)."""
+    code = re.search(r"(\d{6})", str(symbol) or "")
+    sym = code.group(1) if code else str(symbol or "").strip()
+    if not sym:
+        return {"ok": False}
+    company = f"公司_{sym}"
+    props: dict[str, Any] = {"symbol": sym}
+    if name:
+        props["display_name"] = str(name)[:64]
+    merge_node("Company", company, props)
+    wrote_ind = False
+    ind = (industry or "").strip()
+    if ind and ind not in ("nan", "None", "-"):
+        merge_node("Industry", ind[:64])
+        merge_rel(
+            "Company",
+            company,
+            "BELONGS_TO",
+            "Industry",
+            ind[:64],
+            {"source": "snapshot.industry"},
+        )
+        wrote_ind = True
+    return {"ok": True, "company": company, "industry": ind if wrote_ind else None}
+
+
+def _norm_industry_row(r: dict[str, Any]) -> dict[str, str] | None:
+    raw_sym = str(r.get("symbol") or r.get("代码") or "").strip()
+    m = re.search(r"(\d{6})", raw_sym)
+    sym = m.group(1) if m else ""
+    ind = str(r.get("industry") or r.get("所属行业") or "").strip()
+    if not sym or not ind or ind in ("nan", "None", "-", ""):
+        return None
+    name = str(r.get("name") or r.get("名称") or "").strip()[:64]
+    return {
+        "symbol": sym,
+        "company": f"公司_{sym}",
+        "industry": ind[:64],
+        "name": name,
+    }
+
+
+def sync_stock_industries(
+    rows: list[dict[str, Any]] | None,
+    *,
+    chunk_size: int = 400,
+) -> dict[str, Any]:
+    """Batch upsert Company -[:BELONGS_TO]-> Industry for full A-share board.
+
+    Idempotent MERGE; safe to call after every snapshot refresh / industry backfill.
+    """
+    batch_in: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for r in rows or []:
+        item = _norm_industry_row(r if isinstance(r, dict) else {})
+        if not item or item["symbol"] in seen:
+            continue
+        seen.add(item["symbol"])
+        batch_in.append(item)
+    if not batch_in:
+        return {"ok": True, "synced": 0, "industries": 0}
+
+    driver = get_neo4j_driver()
+    synced = 0
+    industries: set[str] = set()
+    cypher = """
+    UNWIND $batch AS row
+    MERGE (c:Company {name: row.company})
+    SET c.symbol = row.symbol,
+        c.display_name = CASE WHEN row.name <> '' THEN row.name ELSE c.display_name END
+    WITH c, row
+    OPTIONAL MATCH (c)-[old:BELONGS_TO]->(:Industry)
+    DELETE old
+    WITH c, row
+    MERGE (i:Industry {name: row.industry})
+    MERGE (c)-[r:BELONGS_TO]->(i)
+    SET r.source = 'snapshot.industry',
+        r.updated_at = datetime()
+    RETURN count(*) AS c
+    """
+    with driver.session() as session:
+        for i in range(0, len(batch_in), max(1, chunk_size)):
+            part = batch_in[i : i + chunk_size]
+            rec = session.run(cypher, batch=part).single()
+            synced += int(rec["c"] if rec else len(part))
+            for row in part:
+                industries.add(row["industry"])
+    return {
+        "ok": True,
+        "synced": synced,
+        "companies": len(batch_in),
+        "industries": len(industries),
+    }
+
+
+async def sync_stock_industries_from_db(*, chunk_size: int = 400) -> dict[str, Any]:
+    """Load all non-empty industries from stock_snapshots and sync to Neo4j."""
+    from sqlalchemy import select
+
+    from server.storage.db import get_session_factory
+    from server.storage.models import StockSnapshot
+
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(
+                    StockSnapshot.symbol,
+                    StockSnapshot.name,
+                    StockSnapshot.industry,
+                ).where(StockSnapshot.industry != "")
+            )
+        ).all()
+    payload = [
+        {"symbol": s, "name": n or "", "industry": i}
+        for s, n, i in rows
+        if i
+    ]
+    return sync_stock_industries(payload, chunk_size=chunk_size)
 
 
 def expand_node(node_id: str, *, limit: int = 40) -> dict[str, Any]:

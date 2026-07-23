@@ -71,12 +71,14 @@ async def start_scheduler(settings: Settings | None = None) -> AsyncIOScheduler 
     sched = AsyncIOScheduler(
         jobstores=jobstores,
         timezone=ZoneInfo(settings.timezone),
-        job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 300},
+        job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 60},
     )
-    sched.start(paused=False)
+    # Start paused so missed jobs don't block FastAPI lifespan / health port bind
+    sched.start(paused=True)
     _scheduler = sched
     await ensure_builtins(settings)
     await reconcile_jobs(settings)
+    sched.resume()
     logger.info("APScheduler started tz=%s", settings.timezone)
     return sched
 

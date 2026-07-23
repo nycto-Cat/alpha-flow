@@ -1,37 +1,81 @@
-"""Exchange announcement connector (demo + watchlist-driven)."""
+"""Exchange announcement connector — cninfo-backed ingest for watchlist/positions."""
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Any
 
-from server.knowledge.ingest import enqueue_ingest, process_ingest_job
+from server.core.tools import run_tool
 from server.memory import working
+from server.plugins.announcement_crawler import fetch_announcement_pdf, is_major_announcement
+
+logger = logging.getLogger(__name__)
 
 
-async def ingest_announcements(symbols: list[str] | None = None) -> list[dict[str, Any]]:
+async def ingest_announcements(
+    symbols: list[str] | None = None,
+    *,
+    days: int = 7,
+    auto_pdf: bool = True,
+    max_pdf_per_symbol: int = 3,
+) -> list[dict[str, Any]]:
+    """Query recent announcements and optionally ingest PDFs for new items."""
     if not symbols:
         wl = await working.list_watchlist()
-        symbols = [w["symbol"] for w in wl] or ["600519"]
-    results = []
-    now = datetime.now(timezone.utc)
-    for sym in symbols:
-        title = f"{sym} 董事会决议公告（演示）"
-        body = (
-            f"【交易所公告演示】公司_{sym} 发布董事会决议，涉及回购与现金流安排。"
-            f"标的 {sym}。本条由 announcement_crawler 演示连接器写入自动入库流水线。"
-        )
-        source = f"announcement:demo:{sym}:{now.date().isoformat()}"
-        jid = await enqueue_ingest(
-            "announcement",
+        pos = await working.list_positions()
+        symbols = sorted(
             {
-                "title": title,
-                "body": body,
-                "source": source,
-                "data_asof": now.isoformat(),
-                "symbols": [sym],
-                "meta": {"exchange": "demo"},
-            },
-        )
-        results.append(await process_ingest_job(jid))
+                *(w["symbol"] for w in wl if w.get("symbol")),
+                *(p["symbol"] for p in pos if p.get("symbol")),
+            }
+        ) or ["600519"]
+
+    results: list[dict[str, Any]] = []
+    for sym in symbols:
+        tr = run_tool("query_announcements", {"symbol": sym, "days": days})
+        items = list((tr.data or {}).get("items") or [])
+        entry: dict[str, Any] = {
+            "symbol": sym,
+            "count": len(items),
+            "summary": tr.summary,
+            "source": tr.source,
+            "ok": tr.source != "announcement.unavailable",
+            "items": items,
+            "ingested": [],
+            "major": [x for x in items if is_major_announcement(x)],
+        }
+        if auto_pdf and entry["ok"]:
+            for it in items[:max_pdf_per_symbol]:
+                pdf = it.get("pdf_url")
+                if not pdf:
+                    continue
+                try:
+                    pdf_tr = fetch_announcement_pdf(
+                        str(pdf),
+                        symbol=sym,
+                        title=str(it.get("title") or ""),
+                    )
+                    entry["ingested"].append(
+                        {
+                            "title": it.get("title"),
+                            "source": pdf_tr.source,
+                            "summary": pdf_tr.summary,
+                            "data": pdf_tr.data,
+                        }
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.info("pdf ingest soft-fail %s: %s", sym, exc)
+        results.append(entry)
     return results
+
+
+async def watchlist_and_position_symbols() -> list[str]:
+    wl = await working.list_watchlist()
+    pos = await working.list_positions()
+    return sorted(
+        {
+            *(str(w["symbol"]) for w in wl if w.get("symbol")),
+            *(str(p["symbol"]) for p in pos if p.get("symbol")),
+        }
+    )

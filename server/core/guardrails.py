@@ -61,7 +61,7 @@ _LIST_MARK_RE = re.compile(r"(?m)^\s*\d{1,2}[\.、)]\s+")
 class GateIssue:
     code: str
     message: str
-    severity: Literal["veto", "warn"] = "veto"
+    severity: Literal["veto", "warn", "info"] = "veto"
 
 
 @dataclass
@@ -235,49 +235,25 @@ def check_freshness(
     *,
     settings: Settings | None = None,
 ) -> list[GateIssue]:
+    """Granularity × trading calendar freshness (see server.core.freshness_policy)."""
+    from server.core.freshness_policy import evaluate_tool_freshness
+
     settings = settings or get_settings()
-    now = datetime.now(timezone.utc)
     issues: list[GateIssue] = []
+    seen_asof_close = False
     for tr in tool_results:
-        src = (tr.source or "").lower()
-        data = tr.data if isinstance(tr.data, dict) else {}
-
-        # Financials: A-share report disclosure calendar (not minute-age)
-        if "financial" in src or data.get("report_stale") is not None:
-            if data.get("report_stale") is True:
-                got = data.get("report_period_label") or data.get("report_date") or "未知"
-                exp = data.get("expected_period_label") or data.get("expected_period") or "应披露期"
-                issues.append(
-                    GateIssue(
-                        code="report_stale",
-                        message=(
-                            f"财报数据滞后：最新可得 {got}，应披露 {exp}"
-                            f"（源 `{tr.source}`）"
-                        ),
-                        severity="warn",
-                    )
-                )
-            continue
-
-        asof = tr.data_asof
-        if asof.tzinfo is None:
-            asof = asof.replace(tzinfo=timezone.utc)
-        age_min = (now - asof).total_seconds() / 60.0
-        if "news" in src or "rss" in src or "sentiment" in src:
-            limit = settings.freshness_news_min
-            kind = "news"
-        else:
-            limit = settings.freshness_quote_min
-            kind = "quote"
-        if age_min > limit:
+        for raw in evaluate_tool_freshness(tr, settings=settings):
+            code = str(raw["code"])
+            # One gray session-close badge per answer is enough
+            if code == "asof_close":
+                if seen_asof_close:
+                    continue
+                seen_asof_close = True
             issues.append(
                 GateIssue(
-                    code="freshness",
-                    message=(
-                        f"数据源 `{tr.source}` 已过期 {age_min:.0f} 分钟"
-                        f"（阈值 {limit} 分钟，类型 {kind}），须警示或打回"
-                    ),
-                    severity="warn",
+                    code=code,
+                    message=str(raw["message"]),
+                    severity=raw.get("severity") or "warn",  # type: ignore[arg-type]
                 )
             )
     return issues
@@ -395,7 +371,9 @@ async def risk_officer_review(
                     "content": (
                         "你是风控官。判断对外输出是否合规。"
                         '只输出 JSON：{"decision":"PASS"或"VETO","reason":"..."}。'
-                        "关注：风险揭示、是否像荐股、数字是否离谱。"
+                        "关注：风险揭示、是否像荐股、数字是否离谱、"
+                        "标的名称是否与工具一致（如 000688 股票=国城矿业，"
+                        "若正文当科创50指数处理则 VETO）。"
                     ),
                 },
                 {
@@ -475,11 +453,14 @@ async def run_risk_gate(
                 risk_officer=officer,
             )
 
-    # Annotate stale quote/news vs financial report calendar lag
-    if any(i.code == "report_stale" for i in issues):
-        sanitized = "⚠️ 财报数据滞后\n\n" + sanitized
-    elif any(i.code == "freshness" for i in issues):
-        sanitized = "⚠️ 数据可能过期\n\n" + sanitized
+    # Annotate true stale only (session-close asof_close is info → gray badge, not yellow)
+    stale_issues = [i for i in issues if i.code in {"freshness", "report_stale"}]
+    if any(i.code == "report_stale" for i in stale_issues):
+        reasons = "；".join(i.message for i in stale_issues if i.code == "report_stale")
+        sanitized = f"⚠️ 财报数据滞后\n{reasons}\n\n" + sanitized
+    elif stale_issues:
+        reasons = "；".join(i.message for i in stale_issues)
+        sanitized = f"⚠️ 数据可能过期\n{reasons}\n\n" + sanitized
 
     return GateResult(
         decision="pass",

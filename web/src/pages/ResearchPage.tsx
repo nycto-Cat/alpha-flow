@@ -57,7 +57,7 @@ export function ResearchPage({
   }, [initialCaseId]);
 
   return (
-    <div className="mx-auto flex h-full max-w-7xl flex-col gap-4 px-1">
+    <div className="flex h-full w-full flex-col gap-4">
       <header className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-page font-semibold text-ink">研究验证</h1>
@@ -353,19 +353,54 @@ function MissingHint({ label }: { label: string }) {
 
 function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
   const { tokens, themeId } = useThemeTokens();
+  const [sub, setSub] = useState<"library" | "mining">("library");
   const [items, setItems] = useState<any[]>([]);
   const [selected, setSelected] = useState<any | null>(null);
+  const [logs, setLogs] = useState<any[]>([]);
+  const [hitStats, setHitStats] = useState<any[]>([]);
+  const [overview, setOverview] = useState<any | null>(null);
+  const [originFilter, setOriginFilter] = useState<string>("all");
 
   const load = useCallback(async () => {
-    const res = await fetch("/api/factors");
+    const q = new URLSearchParams({ limit: "500", sort: "abs_ic" });
+    if (originFilter && originFilter !== "all") q.set("origin", originFilter);
+    const res = await fetch(`/api/factors?${q}`);
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
     setItems(data.items || []);
+  }, [originFilter]);
+
+  const loadOverview = useCallback(async () => {
+    const res = await fetch("/api/factors/overview");
+    if (!res.ok) throw new Error(await res.text());
+    setOverview(await res.json());
+  }, []);
+
+  const loadLogs = useCallback(async () => {
+    const res = await fetch("/api/factors/mining-logs?limit=100");
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    setLogs(data.items || []);
+  }, []);
+
+  const loadHits = useCallback(async () => {
+    const res = await fetch("/api/factors/hit-stats");
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    setHitStats(data.items || []);
   }, []);
 
   useEffect(() => {
     void load().catch((e: Error) => onError(e.message));
-  }, [load, onError]);
+    void loadOverview().catch(() => undefined);
+    void loadHits().catch(() => undefined);
+  }, [load, loadOverview, loadHits, onError]);
+
+  useEffect(() => {
+    if (sub === "mining") {
+      void loadLogs().catch((e: Error) => onError(e.message));
+    }
+  }, [sub, loadLogs, onError]);
 
   const openFactor = async (id: string) => {
     const res = await fetch(`/api/factors/${id}`);
@@ -379,7 +414,85 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
     return "muted";
   };
 
-  const latest = selected?.evaluations?.[0];
+  const originTone = (o: string): "fresh" | "warn" | "muted" | "info" => {
+    if (o === "auto_mined") return "fresh";
+    if (o === "qlib_builtin") return "info";
+    return "muted";
+  };
+
+  const familyGroups = useMemo(() => {
+    const order = ["KBAR", "Price", "Volume", "Rolling"];
+    const map: Record<string, any[]> = {};
+    for (const f of items) {
+      const fam = String(f.family || f.category || "other");
+      (map[fam] ||= []).push(f);
+    }
+    const keys = [
+      ...order.filter((k) => map[k]?.length),
+      ...Object.keys(map).filter((k) => !order.includes(k)).sort(),
+    ];
+    return keys.map((k) => {
+      const list = map[k] || [];
+      return {
+        key: k,
+        label: list[0]?.family_label || overview?.by_family?.[k] || k,
+        items: list,
+        valid: list.filter((x) => x.status === "valid").length,
+        decayed: list.filter((x) => x.status === "decayed").length,
+      };
+    });
+  }, [items, overview]);
+
+  const splitEvals = useMemo(() => {
+    const evs = selected?.evaluations || [];
+    const bySplit: Record<string, any> = {};
+    for (const e of evs) {
+      const split = e?.meta?.split;
+      if (split) bySplit[split] = e;
+    }
+    return bySplit;
+  }, [selected]);
+
+  const latest =
+    splitEvals.test ||
+    (selected?.evaluations || []).find((e: any) => e?.meta?.primary) ||
+    selected?.evaluations?.[0];
+
+  const splitCurveOption = useMemo(() => {
+    const splits = ["train", "valid", "test"] as const;
+    const colors = [tokens.text.muted, tokens.warn || "#c9a227", tokens.accent];
+    const series = splits.map((name, idx) => {
+      const ev = splitEvals[name];
+      const seriesPts = ev?.ic_series || [];
+      return {
+        name: name === "train" ? "训练" : name === "valid" ? "验证" : "测试",
+        type: "line" as const,
+        data: seriesPts.map((p: any) => [p.date, p.ic]),
+        smooth: true,
+        showSymbol: false,
+        lineStyle: { color: colors[idx], width: name === "test" ? 2.5 : 1.5 },
+      };
+    });
+    return {
+      backgroundColor: "transparent",
+      textStyle: { color: tokens.text.primary, fontFamily: "IBM Plex Mono, monospace" },
+      legend: { textStyle: { color: tokens.text.muted, fontSize: 11 }, top: 0 },
+      grid: { left: 40, right: 16, top: 36, bottom: 28 },
+      tooltip: { trigger: "axis" },
+      xAxis: {
+        type: "category",
+        axisLabel: { color: tokens.text.muted, fontSize: 10 },
+        axisLine: { lineStyle: { color: tokens.border.line } },
+      },
+      yAxis: {
+        type: "value",
+        axisLabel: { color: tokens.text.muted, fontSize: 10 },
+        splitLine: { lineStyle: { color: tokens.border.line } },
+      },
+      series,
+    };
+  }, [splitEvals, tokens, themeId]);
+
   const icOption = useMemo(() => {
     const series = latest?.ic_series || [];
     return {
@@ -442,91 +555,277 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
     };
   }, [latest, tokens, themeId]);
 
+  const logStatusLabel = (s: string) =>
+    ({ accepted: "通过", rejected: "拒绝", duplicate: "重复", invalid: "非法" } as Record<string, string>)[s] || s;
+
   return (
-    <div className="grid gap-4 lg:grid-cols-[1fr_1.2fr]">
-      <div className="space-y-2">
-        {items.length === 0 ? (
-          <p className="py-12 text-center text-[13px] text-muted">暂无因子。可导入评估或等待因子评估任务写入。</p>
-        ) : (
-          items.map((f) => (
+    <div className="space-y-3">
+      {overview ? (
+        <Card className="p-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-[13px] font-semibold text-ink">因子库概览</h3>
+              <p className="mt-1 text-[12px] text-muted">
+                有效 {overview.valid}（builtin {overview.builtin_valid}/{overview.builtin_total} · mined{" "}
+                {overview.mined_valid}/{overview.mined_total}）· 合计 {overview.total}
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {(overview.top5 || []).map((t: any, i: number) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => void openFactor(t.id).catch((e: Error) => onError(e.message))}
+                  className="rounded border border-line px-2 py-1 text-left text-[11px] text-muted hover:border-accent-dim"
+                >
+                  Top{i + 1} {t.name} · |IC| {(t.abs_ic ?? 0).toFixed?.(4) ?? t.abs_ic}
+                </button>
+              ))}
+            </div>
+          </div>
+        </Card>
+      ) : null}
+
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap gap-1 rounded-[8px] border border-line bg-panel p-1 w-fit">
+          {(
+            [
+              { id: "library" as const, label: "因子库" },
+              { id: "mining" as const, label: "挖掘记录" },
+            ] as const
+          ).map((t) => (
             <button
-              key={f.id}
+              key={t.id}
               type="button"
-              onClick={() => void openFactor(f.id).catch((e: Error) => onError(e.message))}
+              onClick={() => setSub(t.id)}
               className={[
-                "flex w-full items-center justify-between gap-3 rounded-[8px] border px-4 py-3 text-left transition-colors",
-                selected?.id === f.id ? "border-accent-dim bg-elevated" : "border-line bg-panel hover:border-accent-dim",
+                "rounded-[6px] px-3 py-1.5 text-[12px] transition-colors",
+                sub === t.id ? "bg-elevated text-accent" : "text-muted hover:text-ink",
               ].join(" ")}
             >
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="text-[14px] text-ink">{f.name}</span>
-                  <Badge tone={statusTone(f.status)}>{f.status_label || f.status}</Badge>
-                </div>
-                <p className="mt-1 text-[12px] text-muted">
-                  {f.category} · {f.universe} · {f.frequency}
-                </p>
-              </div>
-              <div className="text-right font-mono text-[12px] text-muted">
-                <div>IC {f.latest_ic ?? "—"}</div>
-                <div>ICIR {f.latest_icir ?? "—"}</div>
-              </div>
+              {t.label}
             </button>
-          ))
-        )}
+          ))}
+        </div>
+        {sub === "library" ? (
+          <div className="flex flex-wrap gap-1 rounded-[8px] border border-line bg-panel p-1">
+            {(
+              [
+                { id: "all", label: "全部" },
+                { id: "qlib_builtin", label: "qlib内置" },
+                { id: "auto_mined", label: "自动挖掘" },
+                { id: "manual", label: "人工" },
+              ] as const
+            ).map((o) => (
+              <button
+                key={o.id}
+                type="button"
+                onClick={() => setOriginFilter(o.id)}
+                className={[
+                  "rounded-[6px] px-2.5 py-1 text-[11px]",
+                  originFilter === o.id ? "bg-elevated text-accent" : "text-muted hover:text-ink",
+                ].join(" ")}
+              >
+                {o.label}
+              </button>
+            ))}
+          </div>
+        ) : null}
       </div>
 
-      <div className="space-y-4">
-        {!selected ? (
-          <p className="py-16 text-center text-[13px] text-muted">选择因子查看 IC 时序与分层收益</p>
-        ) : (
-          <>
-            <Card className="p-4">
-              <h3 className="text-[13px] font-semibold text-ink">{selected.name} · IC 时序</h3>
-              {latest?.ic_series?.length ? (
-                <ReactECharts option={icOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
+      {sub === "mining" ? (
+        <Card className="p-0">
+          <div className="border-b border-line px-4 py-3 text-[13px] font-semibold text-ink">
+            每晚挖掘候选 / 通过 / 拒绝清单
+          </div>
+          <Table>
+            <THead>
+              <TR>
+                <TH>时间</TH>
+                <TH>表达式</TH>
+                <TH>状态</TH>
+                <TH>原因</TH>
+                <TH>思路</TH>
+              </TR>
+            </THead>
+            <TBody>
+              {logs.length === 0 ? (
+                <TR>
+                  <TD colSpan={5} className="py-8 text-center text-muted">
+                    暂无挖掘记录。等待 22:00 任务或手动触发因子挖掘。
+                  </TD>
+                </TR>
               ) : (
-                <p className="py-8 text-center text-[12px] text-muted">无 IC 序列</p>
-              )}
-            </Card>
-            <Card className="p-4">
-              <h3 className="text-[13px] font-semibold text-ink">分层年化收益</h3>
-              {latest?.layer_annual?.length ? (
-                <ReactECharts option={layerOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
-              ) : (
-                <p className="py-8 text-center text-[12px] text-muted">无分层数据</p>
-              )}
-            </Card>
-            <Card className="p-0">
-              <div className="border-b border-line px-4 py-3 text-[13px] font-semibold text-ink">评估历史</div>
-              <Table>
-                <THead>
-                  <TR>
-                    <TH>区间</TH>
-                    <TH>IC</TH>
-                    <TH>ICIR</TH>
-                    <TH>胜率</TH>
-                    <TH>多空夏普</TH>
+                logs.map((l) => (
+                  <TR key={l.id}>
+                    <TD className="font-mono text-[11px] whitespace-nowrap">
+                      {(l.created_at || "").slice(0, 19)}
+                    </TD>
+                    <TD className="font-mono text-[11px] max-w-[220px] truncate" title={l.expression}>
+                      {l.expression}
+                    </TD>
+                    <TD>
+                      <Badge tone={l.status === "accepted" ? "fresh" : l.status === "duplicate" ? "warn" : "muted"}>
+                        {logStatusLabel(l.status)}
+                      </Badge>
+                    </TD>
+                    <TD className="text-[11px] text-muted max-w-[240px]">{l.reason || "—"}</TD>
+                    <TD className="text-[11px] text-muted max-w-[200px] truncate" title={l.rationale || ""}>
+                      {l.rationale || "—"}
+                    </TD>
                   </TR>
-                </THead>
-                <TBody>
-                  {(selected.evaluations || []).map((e: any) => (
-                    <TR key={e.id}>
-                      <TD className="font-mono text-[11px]">
-                        {e.start_date}→{e.end_date}
-                      </TD>
-                      <TD>{e.ic}</TD>
-                      <TD>{e.icir}</TD>
-                      <TD>{e.ic_win_rate}</TD>
-                      <TD>{e.long_short_sharpe}</TD>
-                    </TR>
+                ))
+              )}
+            </TBody>
+          </Table>
+          {hitStats.length > 0 ? (
+            <div className="border-t border-line px-4 py-3">
+              <h4 className="mb-2 text-[12px] font-semibold text-ink">案例回检 · 因子命中率</h4>
+              <div className="flex flex-wrap gap-2">
+                {hitStats.map((h) => (
+                  <span key={h.factor_id} className="rounded border border-line px-2 py-1 text-[11px] text-muted">
+                    {h.factor_name}: {h.hit_rate == null ? "未回检" : `${(h.hit_rate * 100).toFixed(0)}%`}（{h.cases} 案）
+                  </span>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </Card>
+      ) : (
+        <div className="grid gap-4 lg:grid-cols-[1fr_1.2fr]">
+          <div className="space-y-4 max-h-[70vh] overflow-y-auto pr-1">
+            {familyGroups.length === 0 ? (
+              <p className="py-12 text-center text-[13px] text-muted">
+                暂无因子。可执行 scripts/seed_alpha158.py 导入 Alpha158。
+              </p>
+            ) : (
+              familyGroups.map((g) => (
+                <div key={g.key} className="space-y-2">
+                  <div className="flex items-center justify-between px-1">
+                    <h4 className="text-[12px] font-semibold text-ink">
+                      {g.label}
+                      <span className="ml-2 font-normal text-muted">
+                        有效 {g.valid} / 衰减 {g.decayed} / {g.items.length}
+                      </span>
+                    </h4>
+                  </div>
+                  {g.items.map((f: any) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => void openFactor(f.id).catch((e: Error) => onError(e.message))}
+                      className={[
+                        "flex w-full items-center justify-between gap-3 rounded-[8px] border px-4 py-3 text-left transition-colors",
+                        selected?.id === f.id
+                          ? "border-accent-dim bg-elevated"
+                          : "border-line bg-panel hover:border-accent-dim",
+                      ].join(" ")}
+                    >
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[14px] text-ink">{f.name}</span>
+                          <Badge tone={statusTone(f.status)}>{f.status_label || f.status}</Badge>
+                          <Badge tone={originTone(f.origin || "manual")}>
+                            {f.origin_label || f.origin}
+                          </Badge>
+                          {f.beats_benchmark ? <Badge tone="fresh">超越基准</Badge> : null}
+                        </div>
+                        <p className="mt-1 text-[12px] text-muted truncate max-w-[320px]">
+                          {f.formula || f.expression || "—"}
+                        </p>
+                      </div>
+                      <div className="text-right font-mono text-[12px] text-muted">
+                        <div>|IC| {f.latest_abs_ic ?? "—"}</div>
+                        <div>ICIR {f.latest_icir ?? "—"}</div>
+                      </div>
+                    </button>
                   ))}
-                </TBody>
-              </Table>
-            </Card>
-          </>
-        )}
-      </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="space-y-4">
+            {!selected ? (
+              <p className="py-16 text-center text-[13px] text-muted">选择因子查看挖掘理由与三段评估曲线</p>
+            ) : (
+              <>
+                {(selected.rationale || selected.description || selected.meta?.description) && (
+                  <Card className="p-4">
+                    <h3 className="text-[13px] font-semibold text-ink">中文解读</h3>
+                    <p className="mt-2 text-[13px] text-muted leading-relaxed">
+                      {selected.description || selected.rationale || selected.meta?.description}
+                    </p>
+                    {selected.formula ? (
+                      <p className="mt-3 font-mono text-[11px] text-ink break-all">
+                        qlib 表达式：{selected.formula}
+                      </p>
+                    ) : null}
+                    {selected.beats_benchmark ? (
+                      <p className="mt-2 text-[12px] text-fresh">
+                        {selected.meta?.benchmark_note || "已超越同家族 Alpha158 基准"}
+                      </p>
+                    ) : null}
+                  </Card>
+                )}
+                {!selected.rationale && !selected.description && !selected.meta?.description && selected.formula ? (
+                  <Card className="p-4">
+                    <h3 className="text-[13px] font-semibold text-ink">qlib 表达式</h3>
+                    <p className="mt-2 font-mono text-[11px] text-ink break-all">{selected.formula}</p>
+                  </Card>
+                ) : null}
+                <Card className="p-4">
+                  <h3 className="text-[13px] font-semibold text-ink">{selected.name} · 三段 IC 曲线</h3>
+                  {Object.keys(splitEvals).length >= 2 ? (
+                    <ReactECharts option={splitCurveOption} style={{ height: 240 }} opts={{ renderer: "canvas" }} />
+                  ) : latest?.ic_series?.length ? (
+                    <ReactECharts option={icOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
+                  ) : (
+                    <p className="py-8 text-center text-[12px] text-muted">无 IC 序列</p>
+                  )}
+                </Card>
+                <Card className="p-4">
+                  <h3 className="text-[13px] font-semibold text-ink">分层年化收益（测试段优先）</h3>
+                  {latest?.layer_annual?.length ? (
+                    <ReactECharts option={layerOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
+                  ) : (
+                    <p className="py-8 text-center text-[12px] text-muted">无分层数据</p>
+                  )}
+                </Card>
+                <Card className="p-0">
+                  <div className="border-b border-line px-4 py-3 text-[13px] font-semibold text-ink">评估历史</div>
+                  <Table>
+                    <THead>
+                      <TR>
+                        <TH>分段</TH>
+                        <TH>区间</TH>
+                        <TH>IC</TH>
+                        <TH>ICIR</TH>
+                        <TH>胜率</TH>
+                        <TH>多空夏普</TH>
+                      </TR>
+                    </THead>
+                    <TBody>
+                      {(selected.evaluations || []).map((e: any) => (
+                        <TR key={e.id}>
+                          <TD className="text-[11px]">{e.meta?.split || "—"}</TD>
+                          <TD className="font-mono text-[11px]">
+                            {e.start_date}→{e.end_date}
+                          </TD>
+                          <TD>{e.ic}</TD>
+                          <TD>{e.icir}</TD>
+                          <TD>{e.ic_win_rate}</TD>
+                          <TD>{e.long_short_sharpe}</TD>
+                        </TR>
+                      ))}
+                    </TBody>
+                  </Table>
+                </Card>
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

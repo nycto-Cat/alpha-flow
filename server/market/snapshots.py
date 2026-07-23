@@ -223,7 +223,23 @@ async def backfill_snapshot_industries(*, force_map: bool = False) -> dict[str, 
             updated += int(res.rowcount or 0)
         await db.commit()
     logger.info("backfill snapshot industries updated=%d map_size=%d", updated, len(m))
-    return {"ok": True, "updated": updated, "map_size": len(m)}
+
+    graph_stat: dict[str, Any] = {}
+    try:
+        from server.memory import graph as kg
+
+        # Sync ALL non-empty industries in DB (not only newly filled)
+        graph_stat = await kg.sync_stock_industries_from_db()
+        logger.info(
+            "graph industry sync after backfill companies=%s industries=%s",
+            graph_stat.get("companies"),
+            graph_stat.get("industries"),
+        )
+    except Exception as gexc:  # noqa: BLE001
+        logger.warning("graph industry sync after backfill soft-fail: %s", gexc)
+        graph_stat = {"ok": False, "error": str(gexc)}
+
+    return {"ok": True, "updated": updated, "map_size": len(m), "graph": graph_stat}
 
 
 _industry_backfill_task: Any = None
@@ -318,6 +334,19 @@ async def refresh_snapshots(
             await db.execute(delete(StockSnapshot))
             db.add_all([StockSnapshot(**r) for r in rows])
             await db.commit()
+
+        # Full-board industry → Neo4j (structural BELONGS_TO); soft-fail
+        try:
+            from server.memory import graph as kg
+
+            gstat = await asyncio.to_thread(kg.sync_stock_industries, rows)
+            logger.info(
+                "graph industry sync companies=%s industries=%s",
+                gstat.get("companies"),
+                gstat.get("industries"),
+            )
+        except Exception as gexc:  # noqa: BLE001
+            logger.warning("graph industry sync soft-fail: %s", gexc)
 
         archived = 0
         td = trade_date
@@ -651,6 +680,8 @@ async def list_stocks(
     *,
     keyword: str | None = None,
     industry: str | None = None,
+    boards: list[str] | None = None,
+    tags: list[str] | None = None,
     change_pct_min: float | None = None,
     change_pct_max: float | None = None,
     turnover_rate_min: float | None = None,
@@ -671,11 +702,23 @@ async def list_stocks(
     skip_refresh: bool = False,
 ) -> dict[str, Any]:
     td = _parse_as_of(as_of)
+    symbol_filter: set[str] | None = None
+    if boards:
+        from server.market import boards as board_svc
+
+        symbol_filter = await board_svc.symbols_for_boards(boards)
+    if tags:
+        from server.market import tags as tag_svc
+
+        tag_syms = await tag_svc.symbols_for_tags(tags)
+        symbol_filter = tag_syms if symbol_filter is None else (symbol_filter & tag_syms)
+
     if td is not None:
         return await _list_daily(
             trade_date=td,
             keyword=keyword,
             industry=industry,
+            symbol_filter=symbol_filter,
             change_pct_min=change_pct_min,
             change_pct_max=change_pct_max,
             turnover_rate_min=turnover_rate_min,
@@ -764,6 +807,7 @@ async def list_stocks(
                 pb_max=pb_max,
                 volume_ratio_min=volume_ratio_min,
                 volume_ratio_max=volume_ratio_max,
+                symbol_filter=symbol_filter,
             )
 
         stmt = _apply(stmt)
@@ -775,6 +819,19 @@ async def list_stocks(
 
     meta = meta_early
     items = [snapshot_to_dict(r) for r in rows]
+    # Attach boards / tags for page (lightweight)
+    try:
+        from server.market import boards as board_svc
+        from server.market import tags as tag_svc
+
+        for it in items:
+            sym = str(it.get("symbol") or "")
+            it["boards"] = await board_svc.boards_for_symbol(sym)
+            it["tags"] = await tag_svc.tags_for_symbol(sym)
+    except Exception:  # noqa: BLE001
+        for it in items:
+            it.setdefault("boards", [])
+            it.setdefault("tags", [])
     from server.market.source_capabilities import classify_source, is_limited_source
     from server.market.snapshot_enrich import (
         annotate_items,
@@ -880,7 +937,13 @@ def _apply_board_filters(  # noqa: ANN001, N803
     pb_max: float | None,
     volume_ratio_min: float | None,
     volume_ratio_max: float | None,
+    symbol_filter: set[str] | None = None,
 ):
+    if symbol_filter is not None:
+        if not symbol_filter:
+            s = s.where(Model.symbol == "__none__")
+        else:
+            s = s.where(Model.symbol.in_(list(symbol_filter)))
     if keyword:
         kw = f"%{keyword.strip()}%"
         s = s.where(or_(Model.symbol.ilike(kw), Model.name.ilike(kw)))
@@ -920,6 +983,7 @@ async def _list_daily(
     trade_date: date,
     keyword: str | None = None,
     industry: str | None = None,
+    symbol_filter: set[str] | None = None,
     change_pct_min: float | None = None,
     change_pct_max: float | None = None,
     turnover_rate_min: float | None = None,
@@ -973,6 +1037,7 @@ async def _list_daily(
                 pb_max=pb_max,
                 volume_ratio_min=volume_ratio_min,
                 volume_ratio_max=volume_ratio_max,
+                symbol_filter=symbol_filter,
             )
 
         stmt = _apply(stmt)

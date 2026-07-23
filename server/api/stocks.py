@@ -16,6 +16,8 @@ router = APIRouter(prefix="/api", tags=["stocks"])
 async def api_list_stocks(
     keyword: str | None = None,
     industry: str | None = None,
+    boards: str | None = Query(None, description="comma-separated board names"),
+    tags: str | None = Query(None, description="comma-separated tag names"),
     change_pct_min: float | None = None,
     change_pct_max: float | None = None,
     turnover_rate_min: float | None = None,
@@ -38,9 +40,13 @@ async def api_list_stocks(
         description="Skip ensure_fresh kick (quiet UI polls / enrichment reload)",
     ),
 ) -> dict[str, Any]:
+    board_list = [x.strip() for x in (boards or "").split(",") if x.strip()] or None
+    tag_list = [x.strip() for x in (tags or "").split(",") if x.strip()] or None
     return await snap.list_stocks(
         keyword=keyword,
         industry=industry,
+        boards=board_list,
+        tags=tag_list,
         change_pct_min=change_pct_min,
         change_pct_max=change_pct_max,
         turnover_rate_min=turnover_rate_min,
@@ -92,11 +98,17 @@ async def api_stock_overview(
         "live",
         description="live=akshare 多源；qlib=本地 Qlib 二进制（可断网）",
     ),
+    kline_period: str = Query(
+        "day",
+        description="day|week|month|quarter|year|minute|minute5d",
+    ),
 ) -> dict[str, Any]:
     """Aggregate quote / kline / indicators / financials / cards / cases / graph / news."""
     if not symbol or symbol in ("industries", "refresh", "trade-dates", "refresh-status"):
         raise HTTPException(404, "not found")
     try:
-        return await overview_svc.build_overview(symbol, kline_source=kline_source)
+        return await overview_svc.build_overview(
+            symbol, kline_source=kline_source, kline_period=kline_period
+        )
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(500, f"overview failed: {exc}") from exc

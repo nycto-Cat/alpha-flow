@@ -15,6 +15,8 @@ from server.storage.models import Factor, FactorEvaluation
 STATUS_VALID = "valid"
 STATUS_DECAYED = "decayed"
 STATUS_UNEVALUATED = "unevaluated"
+STATUS_PENDING_DATA = "待数据"
+STATUS_FAILED = "failed"  # 未通过评估门槛
 
 
 def _status_from_eval(ev: FactorEvaluation | None) -> str:
@@ -26,26 +28,57 @@ def _status_from_eval(ev: FactorEvaluation | None) -> str:
     return STATUS_VALID
 
 
+def _status_label(status: str) -> str:
+    return {
+        STATUS_VALID: "有效",
+        STATUS_DECAYED: "衰减",
+        STATUS_UNEVALUATED: "未评估",
+        STATUS_PENDING_DATA: "待数据",
+        STATUS_FAILED: "未通过",
+        "pending_data": "待数据",
+    }.get(status, status)
+
+
 def factor_to_dict(row: Factor, *, latest: FactorEvaluation | None = None) -> dict[str, Any]:
+    origin = getattr(row, "origin", None) or (row.meta or {}).get("origin") or "manual"
+    meta = dict(row.meta or {})
+    family = meta.get("family") or row.category
     return {
         "id": row.id,
         "name": row.name,
         "category": row.category,
+        "family": family,
+        "family_label": meta.get("family_label")
+        or {
+            "KBAR": "K线形态",
+            "Price": "价格",
+            "Volume": "成交量",
+            "Rolling": "滚动统计",
+        }.get(str(family), str(family)),
         "formula": row.formula,
+        "expression": row.formula,
         "universe": row.universe,
         "frequency": row.frequency,
         "status": row.status,
-        "meta": dict(row.meta or {}),
+        "origin": origin,
+        "origin_label": {
+            "auto_mined": "自动挖掘",
+            "manual": "人工",
+            "builtin": "内置",
+            "qlib_builtin": "qlib内置",
+            "import": "导入",
+        }.get(str(origin), str(origin)),
+        "meta": meta,
+        "description": meta.get("description"),
+        "rationale": meta.get("rationale") or meta.get("description"),
+        "beats_benchmark": bool(meta.get("beats_benchmark")),
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         "latest_ic": float(latest.ic) if latest else None,
         "latest_icir": float(latest.icir) if latest else None,
+        "latest_abs_ic": abs(float(latest.ic)) if latest else None,
         "latest_evaluation_id": latest.id if latest else None,
-        "status_label": {
-            STATUS_VALID: "有效",
-            STATUS_DECAYED: "衰减",
-            STATUS_UNEVALUATED: "未评估",
-        }.get(row.status, row.status),
+        "status_label": _status_label(row.status),
     }
 
 
@@ -76,8 +109,10 @@ async def upsert_factor(
     frequency: str = "daily",
     meta: dict[str, Any] | None = None,
     factor_id: str | None = None,
+    origin: str | None = None,
 ) -> dict[str, Any]:
     factory = get_session_factory()
+    resolved_origin = origin or (meta or {}).get("origin") or "manual"
     async with factory() as db:
         q = select(Factor).where(Factor.name == name)
         existing = (await db.execute(q)).scalar_one_or_none()
@@ -86,6 +121,8 @@ async def upsert_factor(
             existing.formula = formula
             existing.universe = universe
             existing.frequency = frequency
+            if hasattr(existing, "origin") and origin:
+                existing.origin = str(resolved_origin)
             if meta:
                 existing.meta = {**(existing.meta or {}), **meta}
             await db.commit()
@@ -99,6 +136,7 @@ async def upsert_factor(
             universe=universe,
             frequency=frequency,
             status=STATUS_UNEVALUATED,
+            origin=str(resolved_origin),
             meta=dict(meta or {}),
         )
         db.add(row)
@@ -170,14 +208,26 @@ async def import_evaluation(
         return {"factor": factor_to_dict(factor, latest=ev), "evaluation": eval_to_dict(ev)}
 
 
-async def list_factors(*, limit: int = 100, offset: int = 0) -> dict[str, Any]:
+async def list_factors(
+    *,
+    limit: int = 100,
+    offset: int = 0,
+    origin: str | None = None,
+    family: str | None = None,
+    status: str | None = None,
+    sort: str = "abs_ic",
+) -> dict[str, Any]:
     factory = get_session_factory()
     async with factory() as db:
-        rows = (
-            await db.execute(
-                select(Factor).order_by(Factor.updated_at.desc()).offset(offset).limit(min(limit, 200))
-            )
-        ).scalars().all()
+        q = select(Factor)
+        if origin and origin not in ("all", "*", ""):
+            q = q.where(Factor.origin == origin)
+        if status and status not in ("all", "*", ""):
+            q = q.where(Factor.status == status)
+        if family and family not in ("all", "*", ""):
+            # category stores Alpha158 family
+            q = q.where(Factor.category == family)
+        rows = (await db.execute(q.limit(2000))).scalars().all()
         items: list[dict[str, Any]] = []
         for f in rows:
             latest = (
@@ -188,8 +238,74 @@ async def list_factors(*, limit: int = 100, offset: int = 0) -> dict[str, Any]:
                     .limit(1)
                 )
             ).scalar_one_or_none()
+            # Prefer test-split evaluation when present
+            test_ev = (
+                await db.execute(
+                    select(FactorEvaluation)
+                    .where(FactorEvaluation.factor_id == f.id)
+                    .order_by(FactorEvaluation.created_at.desc())
+                    .limit(20)
+                )
+            ).scalars().all()
+            for ev in test_ev:
+                if (ev.meta or {}).get("split") == "test" or (ev.meta or {}).get("primary"):
+                    latest = ev
+                    break
             items.append(factor_to_dict(f, latest=latest))
-        return {"items": items, "count": len(items)}
+
+        if sort in ("abs_ic", "|ic|", "ic_abs"):
+            items.sort(key=lambda x: (x.get("latest_abs_ic") is None, -(x.get("latest_abs_ic") or -1)))
+        elif sort == "ic":
+            items.sort(key=lambda x: (x.get("latest_ic") is None, -(x.get("latest_ic") or -999)))
+        elif sort == "name":
+            items.sort(key=lambda x: str(x.get("name") or ""))
+        else:
+            items.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
+
+        sliced = items[offset : offset + min(max(limit, 1), 500)]
+        return {"items": sliced, "count": len(items), "total": len(items)}
+
+
+async def factors_overview() -> dict[str, Any]:
+    data = await list_factors(limit=500, offset=0, sort="abs_ic")
+    items = data.get("items") or []
+    builtin = [x for x in items if x.get("origin") == "qlib_builtin"]
+    mined = [x for x in items if x.get("origin") == "auto_mined"]
+    valid = [x for x in items if x.get("status") == STATUS_VALID]
+    by_family: dict[str, dict[str, int]] = {}
+    for x in items:
+        fam = str(x.get("family") or x.get("category") or "other")
+        bucket = by_family.setdefault(fam, {"total": 0, "valid": 0, "decayed": 0, "pending": 0})
+        bucket["total"] += 1
+        if x.get("status") == STATUS_VALID:
+            bucket["valid"] += 1
+        elif x.get("status") == STATUS_DECAYED:
+            bucket["decayed"] += 1
+        elif x.get("status") in (STATUS_PENDING_DATA, "pending_data"):
+            bucket["pending"] += 1
+    top5 = [
+        {
+            "id": x["id"],
+            "name": x["name"],
+            "origin": x.get("origin"),
+            "family": x.get("family"),
+            "ic": x.get("latest_ic"),
+            "icir": x.get("latest_icir"),
+            "abs_ic": x.get("latest_abs_ic"),
+        }
+        for x in items
+        if x.get("latest_ic") is not None
+    ][:5]
+    return {
+        "total": len(items),
+        "valid": len(valid),
+        "builtin_valid": sum(1 for x in builtin if x.get("status") == STATUS_VALID),
+        "builtin_total": len(builtin),
+        "mined_valid": sum(1 for x in mined if x.get("status") == STATUS_VALID),
+        "mined_total": len(mined),
+        "by_family": by_family,
+        "top5": top5,
+    }
 
 
 async def get_factor(factor_id: str) -> dict[str, Any] | None:
@@ -247,98 +363,236 @@ def synthesize_evaluation_metrics(name: str) -> dict[str, Any]:
 
 
 def evaluate_factor_via_toolkit(name: str, formula: str) -> dict[str, Any]:
-    """Real eval path: qlib_bridge panel → factor_toolkit IC/ICIR/分层."""
-    from server.core.tools import run_tool
+    """Evaluate expression via mining 3-way split (qlib_bridge panel)."""
+    from server.research.factor_mining import evaluate_expression
 
-    # Ensure dataset features are warm (factor toolkit pulls the same tool)
-    ds = run_tool(
-        "query_dataset_features",
-        {
-            "instruments": "csi300",
-            "fields": ["$close", "$volume", "$factor"],
-        },
-    )
-    ic_r = run_tool("calc_ic", {"window": 60, "instruments": "csi300", "factor_field": "$factor"})
-    icir_r = run_tool(
-        "calc_icir",
-        {"window": 60, "rolling": 20, "instruments": "csi300", "factor_field": "$factor"},
-    )
-    layer_r = run_tool(
-        "calc_layer_returns",
-        {"layers": 5, "window": 60, "instruments": "csi300", "factor_field": "$factor"},
-    )
+    if not formula or not str(formula).strip():
+        return synthesize_evaluation_metrics(name)
 
-    ic = float((ic_r.data or {}).get("ic") or 0.0)
-    icir = float((icir_r.data or {}).get("icir") or 0.0)
-    layer_rets = list((layer_r.data or {}).get("layer_returns") or [])
-    # Annualize-ish placeholder from mean layer returns
-    layer_annual = [round(float(x) * 252, 4) for x in layer_rets] if layer_rets else [0.0] * 5
-    long_short = float((layer_r.data or {}).get("long_short") or 0.0)
-    sharpe = round(long_short / (abs(ic) + 1e-6) * math.sqrt(252), 3) if ic else 0.0
-    win = 0.5 + max(-0.2, min(0.2, ic * 5))
-    today = date.today()
-    mode = (ds.data or {}).get("mode") or "unknown"
-    series = []
-    for i in range(12):
-        d = (today - timedelta(days=30 * (11 - i))).isoformat()
-        series.append({"date": d, "ic": round(ic + 0.01 * math.sin(i), 4)})
+    ev = evaluate_expression(str(formula), universe="CSI300", horizon=5)
+    if not ev.get("ok"):
+        from server.core.tools import run_tool
+
+        ds = run_tool(
+            "query_dataset_features",
+            {"instruments": "csi300", "fields": ["$close", "$volume", "$factor"]},
+        )
+        ic_r = run_tool("calc_ic", {"window": 60, "instruments": "csi300", "factor_field": "$factor"})
+        icir_r = run_tool(
+            "calc_icir", {"window": 60, "rolling": 20, "instruments": "csi300", "factor_field": "$factor"}
+        )
+        layer_r = run_tool(
+            "calc_layer_returns",
+            {"layers": 5, "window": 60, "instruments": "csi300", "factor_field": "$factor"},
+        )
+        ic = float((ic_r.data or {}).get("ic") or 0.0)
+        icir = float((icir_r.data or {}).get("icir") or 0.0)
+        layer_rets = list((layer_r.data or {}).get("layer_returns") or [])
+        layer_annual = [round(float(x) * 252, 4) for x in layer_rets] if layer_rets else [0.0] * 5
+        long_short = float((layer_r.data or {}).get("long_short") or 0.0)
+        sharpe = round(long_short / (abs(ic) + 1e-6) * math.sqrt(252), 3) if ic else 0.0
+        today = date.today()
+        return {
+            "start_date": (today - timedelta(days=365)).isoformat(),
+            "end_date": today.isoformat(),
+            "ic": round(ic, 4),
+            "icir": round(icir, 4),
+            "ic_win_rate": 0.5,
+            "layer_annual": layer_annual,
+            "long_short_sharpe": sharpe,
+            "turnover": 0.2,
+            "ic_series": [],
+            "meta_source": "qlib_bridge+factor_toolkit.fallback",
+            "dataset_mode": (ds.data or {}).get("mode"),
+            "formula": formula,
+            "factor_name": name,
+            "passed": abs(ic) >= 0.02 and icir >= 0.3,
+            "splits": {},
+        }
+
+    test = (ev.get("splits") or {}).get("test") or {}
     return {
-        "start_date": (today - timedelta(days=365)).isoformat(),
-        "end_date": today.isoformat(),
-        "ic": round(ic, 4),
-        "icir": round(icir, 4),
-        "ic_win_rate": round(win, 4),
-        "layer_annual": layer_annual,
-        "long_short_sharpe": sharpe,
-        "turnover": 0.2,
-        "ic_series": series,
-        "meta_source": "qlib_bridge+factor_toolkit",
-        "dataset_mode": mode,
+        "start_date": ev.get("start_date"),
+        "end_date": ev.get("end_date"),
+        "ic": ev.get("ic"),
+        "icir": ev.get("icir"),
+        "ic_win_rate": ev.get("ic_win_rate"),
+        "layer_annual": ev.get("layer_annual"),
+        "long_short_sharpe": ev.get("long_short_sharpe"),
+        "turnover": ev.get("turnover", 0.25),
+        "ic_series": ev.get("ic_series") or [],
+        "meta_source": "factor_mining.evaluate_expression",
+        "dataset_mode": ev.get("dataset_mode"),
         "formula": formula,
         "factor_name": name,
-        "tool_summaries": {
-            "dataset": ds.summary,
-            "ic": ic_r.summary,
-            "icir": icir_r.summary,
-            "layer": layer_r.summary,
-        },
+        "passed": bool(ev.get("passed")),
+        "splits": ev.get("splits") or {},
+        "fail_reason": ev.get("fail_reason"),
+        "monotonic": test.get("monotonic"),
     }
 
 
-async def run_factor_eval_job() -> dict[str, Any]:
-    """Job-driven evaluation via qlib_bridge → factor_toolkit."""
-    from server.plugins.registry import get_plugins
+async def evaluate_and_store_factor(
+    factor: dict[str, Any] | Factor,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Evaluate one factor and write evaluation + status transition."""
+    if isinstance(factor, Factor):
+        fid = factor.id
+        name = factor.name
+        formula = factor.formula or ""
+        status = factor.status
+    else:
+        fid = str(factor["id"])
+        name = str(factor["name"])
+        formula = str(factor.get("formula") or factor.get("expression") or "")
+        status = str(factor.get("status") or "")
 
-    get_plugins(force=False)
+    if status in (STATUS_PENDING_DATA, "pending_data") and not force:
+        return {"skipped": True, "reason": "pending_data", "factor_id": fid, "name": name}
 
-    defaults = [
-        ("mom_20d", "momentum", "close / close.shift(20) - 1"),
-        ("value_ep", "value", "1 / pe_ttm"),
-        ("quality_roe", "quality", "roe_ttm"),
-    ]
+    try:
+        metrics = evaluate_factor_via_toolkit(name, formula)
+    except Exception:  # noqa: BLE001
+        metrics = synthesize_evaluation_metrics(name)
+        metrics["passed"] = False
+
+    splits = metrics.pop("splits", None) or {}
     written: list[str] = []
-    for name, cat, formula in defaults:
-        f = await upsert_factor(name=name, category=cat, formula=formula)
-        try:
-            metrics = evaluate_factor_via_toolkit(name, formula)
-        except Exception:  # noqa: BLE001
-            metrics = synthesize_evaluation_metrics(name)
+    if splits:
+        for split_name in ("train", "valid", "test"):
+            sp = splits.get(split_name) or {}
+            result = await import_evaluation(
+                factor_id=fid,
+                start_date=str(metrics.get("start_date")),
+                end_date=str(metrics.get("end_date")),
+                ic=float(sp.get("ic") or 0),
+                icir=float(sp.get("icir") or 0),
+                ic_win_rate=float(sp.get("ic_win_rate") or 0),
+                layer_annual=list(sp.get("layer_annual") or []),
+                long_short_sharpe=float(sp.get("long_short_sharpe") or 0),
+                turnover=float(metrics.get("turnover") or 0.25),
+                ic_series=list(sp.get("ic_series") or []),
+                meta={
+                    "split": split_name,
+                    "primary": split_name == "test",
+                    "source": "evaluate_and_store",
+                    "dataset_mode": metrics.get("dataset_mode"),
+                    "pipeline": metrics.get("meta_source"),
+                },
+            )
+            written.append(result["evaluation"]["id"])
+    else:
         meta = {
-            "source": "job_factor_eval",
+            "source": "evaluate_and_store",
             "asof": datetime.now(timezone.utc).isoformat(),
             "pipeline": metrics.pop("meta_source", "unknown"),
             "dataset_mode": metrics.pop("dataset_mode", None),
-            "tool_summaries": metrics.pop("tool_summaries", None),
-            "formula": metrics.pop("formula", formula),
-            "factor_name": metrics.pop("factor_name", name),
+            "formula": formula,
+            "factor_name": name,
+            "primary": True,
         }
         result = await import_evaluation(
-            factor_id=f["id"],
+            factor_id=fid,
             meta=meta,
-            **{k: v for k, v in metrics.items() if k in {
-                "start_date", "end_date", "ic", "icir", "ic_win_rate",
-                "layer_annual", "long_short_sharpe", "turnover", "ic_series",
-            }},
+            **{
+                k: v
+                for k, v in metrics.items()
+                if k
+                in {
+                    "start_date",
+                    "end_date",
+                    "ic",
+                    "icir",
+                    "ic_win_rate",
+                    "layer_annual",
+                    "long_short_sharpe",
+                    "turnover",
+                    "ic_series",
+                }
+            },
         )
         written.append(result["evaluation"]["id"])
-    return {"evaluations_written": len(written), "evaluation_ids": written}
+
+    factory = get_session_factory()
+    async with factory() as db:
+        row = await db.get(Factor, fid)
+        if row is not None and row.status not in (STATUS_PENDING_DATA, "pending_data"):
+            ic = float(metrics.get("ic") or 0)
+            icir = float(metrics.get("icir") or 0)
+            if abs(ic) >= 0.02 and icir >= 0.3:
+                row.status = STATUS_VALID
+            elif abs(ic) >= 0.005:
+                row.status = STATUS_DECAYED
+            else:
+                row.status = STATUS_FAILED
+            await db.commit()
+            status_out = row.status
+        else:
+            status_out = status
+
+    return {
+        "factor_id": fid,
+        "name": name,
+        "evaluation_ids": written,
+        "ic": metrics.get("ic"),
+        "icir": metrics.get("icir"),
+        "status": status_out,
+        "passed": metrics.get("passed"),
+    }
+
+
+async def run_factor_eval_job(*, batch_size: int = 20, family: str | None = None) -> dict[str, Any]:
+    """Job-driven evaluation: batch of 20, grouped by family."""
+    from server.plugins.registry import get_plugins
+
+    get_plugins(force=False)
+    batch_size = max(1, min(int(batch_size), 50))
+
+    factory = get_session_factory()
+    async with factory() as db:
+        q = select(Factor).where(Factor.status.notin_([STATUS_PENDING_DATA]))
+        if family:
+            q = q.where(Factor.category == family)
+        rows = (await db.execute(q.order_by(Factor.updated_at.asc()).limit(500))).scalars().all()
+
+    groups: dict[str, list[Factor]] = {}
+    for r in rows:
+        fam = r.category or "other"
+        groups.setdefault(fam, []).append(r)
+
+    selected: list[Factor] = []
+    fam_keys = sorted(groups.keys())
+    idx_map = {k: 0 for k in fam_keys}
+    while len(selected) < batch_size and fam_keys:
+        progressed = False
+        for k in list(fam_keys):
+            i = idx_map[k]
+            bucket = groups[k]
+            if i >= len(bucket):
+                fam_keys.remove(k)
+                continue
+            selected.append(bucket[i])
+            idx_map[k] = i + 1
+            progressed = True
+            if len(selected) >= batch_size:
+                break
+        if not progressed:
+            break
+
+    written: list[str] = []
+    details: list[dict[str, Any]] = []
+    for f in selected:
+        res = await evaluate_and_store_factor(f)
+        details.append(res)
+        written.extend(res.get("evaluation_ids") or [])
+
+    return {
+        "evaluations_written": len(written),
+        "evaluation_ids": written,
+        "batch_size": batch_size,
+        "processed": len(selected),
+        "by_family": {k: len(v) for k, v in groups.items()},
+        "details": details,
+    }

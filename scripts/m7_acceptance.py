@@ -180,12 +180,15 @@ async def test_freshness_stale_flag() -> None:
     assert status["any_stale"] is True
     assert status["warning"] == "数据可能过期"
 
-    # Gate annotates stale warning on pass path
+    # Gate annotates stale warning on pass path — realtime + older than last close
+    from server.core.freshness_policy import last_trading_close
+
     old = ToolResult(
         summary="last=100",
         data={"last": 100},
         source="demo.quote",
-        data_asof=datetime.now(timezone.utc) - timedelta(hours=3),
+        data_asof=last_trading_close() - timedelta(days=3),
+        granularity="realtime",
     )
     gate = await run_risk_gate(
         "综合研究结论如下，仅引用工具事实。",
@@ -193,9 +196,9 @@ async def test_freshness_stale_flag() -> None:
         evidence_card_ids=["x"],
         skip_llm=True,
     )
-    assert gate.decision == "pass"
-    assert "数据可能过期" in gate.sanitized_text
-    print("PASS: stale data → warning banner text + freshness any_stale")
+    assert gate.decision == "veto"
+    assert any(i.code == "freshness" for i in gate.issues)
+    print("PASS: stale data → freshness VETO + any_stale status")
 
 
 async def test_untested_badge_meta() -> None:

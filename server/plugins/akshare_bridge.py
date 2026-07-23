@@ -165,7 +165,11 @@ def is_cn_a_session(now: datetime | None = None) -> bool:
 
 
 def last_session_close_asof(now: datetime | None = None) -> datetime:
-    """Approximate last regular close (15:00 CN) as UTC."""
+    """Last *completed* regular close (15:00 CN) as UTC.
+
+    Before today's 15:00 (pre-open, lunch, or morning/afternoon session),
+    returns the previous weekday's close — never a future timestamp.
+    """
     now = now or _now_cn()
     if now.tzinfo is None:
         now = now.replace(tzinfo=CN_TZ)
@@ -176,8 +180,8 @@ def last_session_close_asof(now: datetime | None = None) -> datetime:
     while d.weekday() >= 5:
         d = d - timedelta(days=1)
     close_cn = datetime(d.year, d.month, d.day, 15, 0, tzinfo=CN_TZ)
-    if now < close_cn and not is_cn_a_session(now):
-        # before open → previous weekday close
+    if now < close_cn:
+        # Today's cash auction not finished → previous weekday close
         d = d - timedelta(days=1)
         while d.weekday() >= 5:
             d = d - timedelta(days=1)
@@ -673,11 +677,19 @@ def _pull_spot_board_failover() -> tuple[pd.DataFrame, str]:
 def _get_spot_board() -> pd.DataFrame:
     global _SPOT_SOURCE
 
-    key = "stock_zh_a_spot_board"
+    # Cache key includes last completed session close date so after-hours
+    # boards never span across trading days.
+    close_key = last_session_close_asof().astimezone(CN_TZ).strftime("%Y%m%d")
+    key = f"stock_zh_a_spot_board:{close_key}"
     now_m = time.monotonic()
     hit = _SPOT_CACHE.get(key)
     if hit and (now_m - hit[0]) < SPOT_CACHE_TTL_S:
         return hit[1]
+
+    # Drop stale keys from other close dates
+    for k in list(_SPOT_CACHE.keys()):
+        if k.startswith("stock_zh_a_spot_board:") and k != key:
+            _SPOT_CACHE.pop(k, None)
 
     df, source = _pull_spot_board_failover()
     if df is None or getattr(df, "empty", True):
@@ -704,29 +716,127 @@ def _row_float(row: Any, *keys: str, default: float | None = None) -> float | No
 
 
 def query_quote(symbol: str = "600519", **_extra: Any) -> ToolResult:
-    """Realtime quote: EM push2 → Sina hq → Tencent gtimg."""
+    """Realtime quote: EM push2 → Tencent gtimg → Sina hq (same chain as spot board)."""
     from server.market.failover import SourceSpec, run_chain
+    from server.market import instrument_registry as ireg
     from server.market import symbol_sources as ss
+    from server.market.quote_fields import annotate_quote_fields
 
-    code = normalize_symbol(symbol)
+    try:
+        resolved = ireg.resolve_stock(symbol)
+    except ValueError as exc:
+        return ToolResult(
+            data={"ok": False, "error": str(exc), "symbol": symbol},
+            summary=str(exc),
+            source="akshare.quote.resolve",
+            data_asof=_now(),
+            granularity="realtime",
+        )
+    code = resolved["code"]
     try:
         data, tag = run_chain(
             f"quote:{code}",
             [
                 SourceSpec("em", "akshare.quote.em", 8.0, lambda: ss.fetch_quote_em(code)),
-                SourceSpec("sina", "sina.hq", 8.0, lambda: ss.fetch_quote_sina(code)),
                 SourceSpec("tencent", "tencent.gtimg", 8.0, lambda: ss.fetch_quote_tencent(code)),
+                SourceSpec("sina", "sina.hq", 8.0, lambda: ss.fetch_quote_sina(code)),
             ],
         )
-        asof = _now() if is_cn_a_session() else last_session_close_asof()
+        # Prefer exchange trade time; fall back to session-aware close/now
+        asof = ss.asof_from_quote(data)
+        if asof is None:
+            asof = _now() if is_cn_a_session() else last_session_close_asof()
+        try:
+            ireg.assert_name_matches_stock(
+                code=code,
+                got_name=str(data.get("name") or ""),
+                expected_name=resolved.get("name"),
+            )
+        except ValueError as nexc:
+            return ToolResult(
+                data={"ok": False, "error": str(nexc), "symbol": code, "got_name": data.get("name")},
+                summary=str(nexc),
+                source=tag,
+                data_asof=asof,
+                granularity="realtime",
+            )
+        data["symbol"] = code
+        data["prefixed"] = resolved["prefixed"]
+        if resolved.get("name") and not data.get("name"):
+            data["name"] = resolved["name"]
         _touch("quote", asof)
+        asof_s = asof.isoformat() if hasattr(asof, "isoformat") else str(asof)
+        missing: dict[str, str] = {}
+        field_sources: dict[str, str] = {}
+        field_asof: dict[str, str | None] = {}
+
+        # EM primary may omit depth/caps after hours — backfill those fields from Tencent
+        if tag.startswith("akshare.quote.em") or tag.endswith(".em"):
+            try:
+                from server.market.quote_fields import backfill_quote_from_tencent
+
+                tx = ss.fetch_quote_tencent(code)
+                data, field_sources, field_asof = backfill_quote_from_tencent(
+                    data, tencent=tx, asof=asof_s
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Fill 52w from local daily kline (~250 bars) when source omitted
+        if data.get("high_52w") is None or data.get("low_52w") is None:
+            try:
+                from server.market.kline_periods import week52_from_daily
+
+                h52, l52 = week52_from_daily(code)
+                if data.get("high_52w") is None and h52 is not None:
+                    data["high_52w"] = h52
+                    field_sources["high_52w"] = "kline.local.52w"
+                    field_asof["high_52w"] = asof_s
+                if data.get("low_52w") is None and l52 is not None:
+                    data["low_52w"] = l52
+                    field_sources["low_52w"] = "kline.local.52w"
+                    field_asof["low_52w"] = asof_s
+                if data.get("high_52w") is None:
+                    missing["high_52w"] = "本地日K不足或拉取失败，无法计算52周最高"
+                if data.get("low_52w") is None:
+                    missing["low_52w"] = "本地日K不足或拉取失败，无法计算52周最低"
+            except Exception:  # noqa: BLE001
+                missing["high_52w"] = "本地日K不足或拉取失败，无法计算52周最高"
+                missing["low_52w"] = "本地日K不足或拉取失败，无法计算52周最低"
+        if data.get("ps_ttm") is None:
+            missing["ps_ttm"] = "市销率需营收TTM，当前未接入业绩口径"
+        if tag.startswith("sina"):
+            for k in (
+                "turnover_rate",
+                "volume_ratio",
+                "pe_ttm",
+                "pe_static",
+                "pb",
+                "total_market_cap",
+                "circ_market_cap",
+                "inner_vol",
+                "outer_vol",
+            ):
+                if data.get(k) is None:
+                    missing.setdefault(k, "新浪单票接口未提供该字段")
+        data = annotate_quote_fields(
+            data,
+            source=tag,
+            data_asof=asof_s,
+            missing_map=missing,
+            field_sources=field_sources,
+            field_asof=field_asof,
+        )
         name = data.get("name") or code
+        ba = data.get("bid_ask") or {}
+        depth_n = len(ba.get("bids") or [])
         summary = (
             f"{name}({code}) 最新价 {data.get('last')}，涨跌幅 {data.get('change_pct')}%；"
             f"今开 {data.get('open')} 最高 {data.get('high')} 最低 {data.get('low')} "
-            f"[{tag} {asof.astimezone(CN_TZ).strftime('%Y-%m-%d %H:%M')}]"
+            f"换手 {data.get('turnover_rate')}% 量比 {data.get('volume_ratio')} "
+            f"五档{depth_n}档 [{tag} {asof.astimezone(CN_TZ).strftime('%Y-%m-%d %H:%M')}]"
         )
-        return ToolResult(data=data, summary=summary, source=tag, data_asof=asof)
+        return ToolResult(data=data, summary=summary, source=tag, data_asof=asof, granularity="realtime")
     except Exception as exc:  # noqa: BLE001
         return _err_result("quote", f"akshare.quote.{code}", exc, symbol=code)
 
@@ -736,13 +846,74 @@ def query_kline(
     start: str | None = None,
     end: str | None = None,
     adjust: str = "qfq",
+    period: str = "day",
     **_extra: Any,
 ) -> ToolResult:
-    """Daily OHLCV: EM hist → Tencent hist_tx → Sina daily."""
+    """OHLCV: day (EM→TX→Sina); week/month/quarter/year resample; minute/minute5d."""
     from server.market.failover import SourceSpec, run_chain
+    from server.market import instrument_registry as ireg
     from server.market import symbol_sources as ss
 
-    code = normalize_symbol(symbol)
+    try:
+        resolved = ireg.resolve_stock(symbol)
+        code = resolved["code"]
+    except ValueError as exc:
+        return ToolResult(
+            data={"ok": False, "error": str(exc), "symbol": symbol},
+            summary=str(exc),
+            source="akshare.kline.resolve",
+            data_asof=_now(),
+            granularity="daily",
+        )
+    period = (period or "day").lower().strip()
+    if period in {"1d", "daily", "d"}:
+        period = "day"
+    if period in {"1w", "weekly", "w"}:
+        period = "week"
+    if period in {"1m", "monthly", "mon"}:
+        period = "month"
+    if period in {"1q", "quarterly", "q"}:
+        period = "quarter"
+    if period in {"1y", "yearly", "y"}:
+        period = "year"
+    if period in {"min", "1min", "intraday"}:
+        period = "minute"
+    if period in {"5d", "5day", "five"}:
+        period = "minute5d"
+
+    if period in {"week", "month", "quarter", "year", "minute", "minute5d"}:
+        try:
+            from server.market.kline_periods import bars_for_period
+
+            bars, tag = bars_for_period(code, period)  # type: ignore[arg-type]
+            if not bars:
+                raise RuntimeError(f"empty {period} bars for {code}")
+            first, last = bars[0], bars[-1]
+            asof = ss.asof_from_bar_date(str(last.get("date") or "")[:10]) if period not in {
+                "minute",
+                "minute5d",
+            } else _now()
+            _touch("kline", asof)
+            return ToolResult(
+                data={
+                    "symbol": code,
+                    "prefixed": to_prefixed(code),
+                    "period": period,
+                    "start": first.get("date"),
+                    "end": last.get("date"),
+                    "adjust": adjust if period not in {"minute", "minute5d"} else "",
+                    "bars": bars,
+                    "bar_count": len(bars),
+                    "last_close": last.get("close"),
+                },
+                summary=f"{code} {period} K线 {len(bars)} 根 [{tag}]",
+                source=tag,
+                data_asof=asof,
+                granularity="realtime" if period in {"minute", "minute5d"} else "daily",
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _err_result("kline", f"akshare.kline.{period}.{code}", exc, symbol=code)
+
     adjust = adjust or "qfq"
     if start and end:
         start_s = start.replace("-", "")[:8]
@@ -791,6 +962,7 @@ def query_kline(
             data={
                 "symbol": code,
                 "prefixed": to_prefixed(code),
+                "period": "day",
                 "start": first["date"],
                 "end": last["date"],
                 "adjust": adjust,
@@ -802,23 +974,42 @@ def query_kline(
             summary=summary,
             source=tag,
             data_asof=asof,
+            granularity="daily",
         )
     except Exception as exc:  # noqa: BLE001
         return _err_result("kline", f"akshare.kline.{code}", exc, symbol=code)
 
 
 def query_news(symbol: str = "600519", limit: int = 20, **_extra: Any) -> ToolResult:
-    """Per-symbol news via stock_news_em; EM failure → empty list (non-blocking)."""
+    """Per-symbol news: EM → Sina → CNINFO announcements-as-news; mark degraded source."""
     import akshare as ak
 
-    code = normalize_symbol(symbol)
-    source = "akshare.news.em"
+    from server.market import instrument_registry as ireg
+
+    try:
+        resolved = ireg.resolve_stock(symbol)
+        code = resolved["code"]
+        expect_name = resolved.get("name")
+        idx_name = resolved.get("index_name")
+    except ValueError as exc:
+        return ToolResult(
+            data={"ok": False, "error": str(exc), "symbol": symbol},
+            summary=str(exc),
+            source="akshare.news.resolve",
+            data_asof=_now(),
+            granularity="daily",
+        )
     limit = max(1, min(int(limit or 20), 50))
+    errors: list[str] = []
+    items: list[dict[str, Any]] = []
+    source = "akshare.news.em"
+    degraded = False
+
+    # --- EM ---
     try:
         df = _ak_call(ak.stock_news_em, symbol=code)
         if df is None or df.empty:
             raise RuntimeError("empty news")
-        items: list[dict[str, Any]] = []
         for _, r in df.head(limit).iterrows():
             title = str(r.get("新闻标题") or r.get("标题") or "")
             pub = r.get("发布时间") or r.get("时间")
@@ -833,63 +1024,148 @@ def query_news(symbol: str = "600519", limit: int = 20, **_extra: Any) -> ToolRe
                     "url": link,
                 }
             )
-        asof = _to_dt(items[0]["published_at"]) if items else _now()
-        _touch("news", asof)
-        ingested = 0
-        skip_ingest = bool(_extra.get("skip_ingest"))
-        if not skip_ingest:
-            try:
-                from server.knowledge.ingest import ingest_document
-
-                async def _ingest_all() -> int:
-                    n = 0
-                    for it in items[:5]:
-                        await ingest_document(
-                            title=it["title"] or f"{code} 新闻",
-                            body=it.get("content") or it["title"],
-                            source=source,
-                            source_type="tool",
-                            data_asof=_to_dt(it["published_at"]),
-                            symbols=[code],
-                            meta={"url": it.get("url"), "plugin": "akshare_bridge"},
-                        )
-                        n += 1
-                    return n
-
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    ingested = pool.submit(lambda: asyncio.run(_ingest_all())).result(timeout=45)
-            except Exception as ing_exc:  # noqa: BLE001
-                logger.warning("news ingest skipped: %s", ing_exc)
-
-        titles = "；".join(it["title"][:40] for it in items[:5])
-        summary = (
-            f"{code} 最新新闻 {len(items)} 条"
-            + (f"（已入库 {ingested}）" if ingested else "")
-            + f"：{titles}"
-        )
-        return ToolResult(
-            data={"symbol": code, "items": items, "ingested": ingested},
-            summary=summary,
-            source=source,
-            data_asof=asof,
-            persist=False,
-        )
+        source = "akshare.news.em"
     except Exception as exc:  # noqa: BLE001
-        _fail("news", str(exc))
-        # Graceful degrade — do not block overview
+        errors.append(f"em:{exc}")
+        items = []
+
+    # --- Sina bulletins fallback ---
+    if not items:
+        try:
+            from server.market import cninfo as cninfo_svc
+
+            anns = cninfo_svc.fetch_sina_bulletins(code, limit=limit)
+            for it in anns[:limit]:
+                title = str(it.get("title") or "")
+                if expect_name and idx_name and idx_name in title and expect_name not in title:
+                    continue
+                pub = it.get("published_at")
+                asof_i = _to_dt(pub) or _now()
+                items.append(
+                    {
+                        "title": title,
+                        "published_at": asof_i.isoformat() if hasattr(asof_i, "isoformat") else str(asof_i),
+                        "content": title[:2000],
+                        "url": str(it.get("url") or ""),
+                    }
+                )
+            if items:
+                source = "sina.bulletin.degraded"
+                degraded = True
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"sina:{exc}")
+
+    # --- CNINFO announcements as news proxy ---
+    if not items:
+        try:
+            from server.market import cninfo as cninfo_svc
+            from server.market.org_map import get_org_map_sync
+
+            org = get_org_map_sync(code)
+            org_id = str(org.get("org_id") or "")
+            if not org_id:
+                raise RuntimeError("no cninfo org_id")
+            payload = cninfo_svc.query_announcements_cninfo(code, org_id=org_id, days=60, page_size=limit)
+            for it in payload.get("items") or []:
+                title = str(it.get("title") or "")
+                if expect_name and idx_name and idx_name in title and expect_name not in title:
+                    continue
+                pub = it.get("published_at")
+                asof_i = _to_dt(pub) or _now()
+                items.append(
+                    {
+                        "title": title,
+                        "published_at": asof_i.isoformat() if hasattr(asof_i, "isoformat") else str(asof_i),
+                        "content": title[:2000],
+                        "url": str(it.get("pdf_url") or ""),
+                    }
+                )
+            if items:
+                source = "cninfo.announcement.degraded"
+                degraded = True
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"cninfo:{exc}")
+
+    if not items:
+        _fail("news", "; ".join(errors) or "empty")
         return ToolResult(
             data={
                 "symbol": code,
+                "name": expect_name,
                 "items": [],
                 "ingested": 0,
                 "degraded": True,
-                "error": None,
+                "error": "; ".join(errors) or "news unavailable",
             },
-            summary="新闻源（东财）暂不可用",
-            source=source,
+            summary=f"新闻源暂不可用（已尝试东财/新浪/巨潮）[{'; '.join(errors)[:120]}]",
+            source="akshare.news.degraded",
             data_asof=_now(),
             persist=False,
+            granularity="daily",
         )
+
+    # Name consistency: reject batch if titles clearly about index twin
+    if expect_name and idx_name and idx_name != expect_name:
+        cleaned = [
+            it
+            for it in items
+            if not (
+                idx_name in (it.get("title") or "")
+                and expect_name not in (it.get("title") or "")
+            )
+        ]
+        if cleaned:
+            items = cleaned
+
+    asof = _to_dt(items[0]["published_at"]) if items else _now()
+    _touch("news", asof)
+    ingested = 0
+    skip_ingest = bool(_extra.get("skip_ingest"))
+    if not skip_ingest:
+        try:
+            from server.knowledge.ingest import ingest_document
+
+            async def _ingest_all() -> int:
+                n = 0
+                for it in items[:5]:
+                    await ingest_document(
+                        title=it["title"] or f"{code} 新闻",
+                        body=it.get("content") or it["title"],
+                        source=source,
+                        source_type="tool",
+                        data_asof=_to_dt(it["published_at"]),
+                        symbols=[code],
+                        meta={"url": it.get("url"), "plugin": "akshare_bridge", "degraded": degraded},
+                    )
+                    n += 1
+                return n
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                ingested = pool.submit(lambda: asyncio.run(_ingest_all())).result(timeout=45)
+        except Exception as ing_exc:  # noqa: BLE001
+            logger.warning("news ingest skipped: %s", ing_exc)
+
+    titles = "；".join(it["title"][:40] for it in items[:5])
+    deg_note = "（降级）" if degraded else ""
+    summary = (
+        f"{expect_name or code}({code}) 最新新闻 {len(items)} 条{deg_note}"
+        + (f"（已入库 {ingested}）" if ingested else "")
+        + f"：{titles} [{source}]"
+    )
+    return ToolResult(
+        data={
+            "symbol": code,
+            "name": expect_name,
+            "items": items,
+            "ingested": ingested,
+            "degraded": degraded,
+        },
+        summary=summary,
+        source=source,
+        data_asof=asof,
+        persist=False,
+        granularity="daily",
+    )
 
 
 def query_financials(symbol: str = "600519", **_extra: Any) -> ToolResult:
@@ -1052,6 +1328,7 @@ def query_financials(symbol: str = "600519", **_extra: Any) -> ToolResult:
                     summary=_build_summary(data, tag, stale_meta=stale_meta),
                     source=tag,
                     data_asof=asof,
+                    granularity="report",
                 )
             # Stale vs calendar — keep newest among stale candidates, try next source
             try:
@@ -1082,6 +1359,7 @@ def query_financials(symbol: str = "600519", **_extra: Any) -> ToolResult:
                 summary=_build_summary(data, tag, stale_meta=stale_meta),
                 source=tag,
                 data_asof=asof,
+                granularity="report",
             )
 
         detail = "; ".join(f"{k}: {v}" for k, v in errors.items()) or "no source"
@@ -1376,33 +1654,67 @@ def query_macro(name: str = "all", **_extra: Any) -> ToolResult:
         source=source,
         data_asof=max(asofs) if asofs else _now(),
         persist=True,
+        granularity="slow",
     )
 
 
 def query_index(code: str = "000001", **_extra: Any) -> ToolResult:
+    """Index quote/daily. Dual-use codes require index:XXXX or Chinese alias (科创50)."""
     import akshare as ak
 
-    code = normalize_symbol(code)
-    prefixed = to_prefixed(code) if code.startswith("0") else f"sh{code}"
-    # indices: 000001 → sh000001
-    idx_symbol = f"sh{code}" if code.startswith("0") else to_prefixed(code)
+    from server.market import instrument_registry as ireg
+
+    try:
+        resolved = ireg.resolve_index(code)
+    except ValueError as exc:
+        return ToolResult(
+            data={"ok": False, "error": str(exc), "symbol": code},
+            summary=str(exc),
+            source="akshare.index.resolve",
+            data_asof=_now(),
+            granularity="realtime",
+        )
+    idx_code = resolved["code"]
+    idx_symbol = resolved["prefixed"]
     try:
         df = _ak_call(ak.stock_zh_index_daily, symbol=idx_symbol)
         if df is None or df.empty:
-            df = _ak_call(ak.stock_zh_index_daily, symbol="sh000001")
+            # try alternate prefix
+            alt = f"sz{idx_code}" if idx_symbol.startswith("sh") else f"sh{idx_code}"
+            df = _ak_call(ak.stock_zh_index_daily, symbol=alt)
+        if df is None or df.empty:
+            raise RuntimeError(f"empty index daily for {idx_symbol}")
         tail = df.tail(1).iloc[0]
         close = float(tail["close"])
         d = _to_dt(tail["date"] if "date" in df.columns else tail.name)
         asof = d or _now()
+        name = resolved.get("name") or idx_code
+        # Name consistency vs stock twin
+        stock_n = ireg.stock_name(idx_code)
+        if stock_n and name == stock_n:
+            return ToolResult(
+                data={"ok": False, "error": f"代码歧义：{idx_code} 命中股票而非指数", "symbol": idx_code},
+                summary=f"代码歧义：{idx_code} 命中股票「{stock_n}」而非指数",
+                source="akshare.index",
+                data_asof=asof,
+                granularity="realtime",
+            )
         _touch("index", asof)
         return ToolResult(
-            data={"code": code, "prefixed": prefixed, "close": close, "date": asof.date().isoformat()},
-            summary=f"指数 {code} 最新收盘 {close}（{asof.date().isoformat()}）",
+            data={
+                "code": idx_code,
+                "name": name,
+                "prefixed": idx_symbol,
+                "close": close,
+                "date": asof.date().isoformat() if hasattr(asof, "date") else str(asof)[:10],
+            },
+            summary=f"指数 {name}({idx_code}) 最新收盘 {close}（{asof.date().isoformat() if hasattr(asof, 'date') else asof}）",
             source="akshare.index",
             data_asof=asof,
+            granularity="daily",
         )
     except Exception as exc:  # noqa: BLE001
-        return _err_result("index", "akshare.index", exc, symbol=code)
+        return _err_result("index", "akshare.index", exc, symbol=idx_code)
 
 
 class AkshareBridgePlugin(AlphaFlowPlugin):
@@ -1428,7 +1740,7 @@ class AkshareBridgePlugin(AlphaFlowPlugin):
             ),
             Tool(
                 name="query_kline",
-                description="查询 A 股日线历史（可复权）。",
+                description="查询 A 股 K 线（日/周/月/季/年由日K重采样；分时/五日分钟线）。",
                 parameters={
                     "type": "object",
                     "properties": {
@@ -1436,6 +1748,11 @@ class AkshareBridgePlugin(AlphaFlowPlugin):
                         "start": {"type": "string", "description": "YYYY-MM-DD"},
                         "end": {"type": "string", "description": "YYYY-MM-DD"},
                         "adjust": {"type": "string", "default": "qfq", "description": "qfq/hfq/''"},
+                        "period": {
+                            "type": "string",
+                            "default": "day",
+                            "description": "day|week|month|quarter|year|minute|minute5d",
+                        },
                     },
                     "required": ["symbol"],
                 },

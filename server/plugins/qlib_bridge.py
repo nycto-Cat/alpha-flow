@@ -106,7 +106,14 @@ def ensure_qlib_init(*, force: bool = False) -> tuple[bool, str]:
             import qlib
             from qlib.constant import REG_CN
 
-            qlib.init(provider_uri=uri, region=REG_CN)
+            qlib.init(provider_uri=uri, region=REG_CN, kernels=1)
+            try:
+                from qlib.config import C
+
+                # Windows spawn + joblib process pool is fragile in tool handlers
+                C["joblib_backend"] = "threading"
+            except Exception:  # noqa: BLE001
+                pass
             _QLIB_INITED_URI = uri
             _QLIB_INIT_ERROR = None
             return True, "ok"
@@ -203,6 +210,8 @@ def _synthetic_panel(
             # approximate factor from sine + price path
             factor = round(0.02 * ((i + seed) % 11 - 5) + 0.01 * ((close / 50) - 1), 6)
             fwd = round(0.55 * factor + 0.002 * ((i % 5) - 2), 6)
+            amount = round(close * vol, 2)
+            vwap = round(amount / vol, 6) if vol else close
             row: dict[str, Any] = {
                 "date": day.isoformat(),
                 "instrument": inst,
@@ -211,6 +220,8 @@ def _synthetic_panel(
                 "$high": high,
                 "$low": low,
                 "$volume": float(vol),
+                "$amount": amount,
+                "$vwap": vwap,
                 "$factor": factor,
                 "factor": factor,
                 "label": fwd,
@@ -219,7 +230,12 @@ def _synthetic_panel(
             # Map requested fields if present
             for f in fields:
                 if f not in row and f.startswith("$"):
-                    row[f] = close if "close" in f else factor
+                    if "amount" in f:
+                        row[f] = amount
+                    elif "vwap" in f:
+                        row[f] = vwap
+                    else:
+                        row[f] = close if "close" in f or "open" in f or "high" in f or "low" in f else factor
             rows.append(row)
     return rows
 
@@ -320,11 +336,22 @@ def query_dataset_features(
                 "csiall",
                 "all",
             ):
-                inst_arg = D.instruments(instruments if instruments.lower() != "all" else "all")
+                # Prefer concrete list — D.instruments() returns a config dict on some setups
+                try:
+                    raw_inst = D.list_instruments(
+                        D.instruments(instruments if instruments.lower() != "all" else "all"),
+                        as_list=True,
+                    )
+                    inst_arg = list(raw_inst)[:80] if raw_inst else _normalize_instruments(instruments)
+                except Exception:  # noqa: BLE001
+                    inst_arg = _normalize_instruments(instruments)
             elif isinstance(instruments, str) and "," not in instruments and len(instruments) <= 12:
-                # single symbol or short universe name
                 if instruments.lower() in ("csi300", "csi500"):
-                    inst_arg = D.instruments(instruments)
+                    try:
+                        raw_inst = D.list_instruments(D.instruments(instruments), as_list=True)
+                        inst_arg = list(raw_inst)[:80] if raw_inst else _normalize_instruments(instruments)
+                    except Exception:  # noqa: BLE001
+                        inst_arg = _normalize_instruments(instruments)
                 else:
                     inst_arg = _normalize_instruments(instruments)
 
@@ -353,15 +380,28 @@ def query_dataset_features(
                     if str(col) in field_list or str(col).startswith("$"):
                         pass
                 records = reset.to_dict(orient="records")
+                base_fields = {
+                    "$close",
+                    "$open",
+                    "$high",
+                    "$low",
+                    "$volume",
+                    "$amount",
+                    "$vwap",
+                    "$factor",
+                }
+                expr_fields = [f for f in field_list if f not in base_fields]
                 for r in records:
-                    # Ensure factor / label for toolkit
-                    if "factor" not in r:
-                        for cand in ("$factor", field_list[0] if field_list else None):
-                            if cand and cand in r:
-                                r["factor"] = r[cand]
+                    # Prefer computed expression columns as factor
+                    if "factor" not in r or r.get("factor") is None:
+                        for cand in (*expr_fields, "$factor", field_list[0] if field_list else None):
+                            if cand and cand in r and r[cand] is not None:
+                                try:
+                                    r["factor"] = float(r[cand])
+                                except (TypeError, ValueError):
+                                    r["factor"] = r[cand]
                                 break
                     if "label" not in r and "fwd_ret" not in r:
-                        # leave empty — toolkit may synthesize from close
                         pass
                     panel.append({k: (None if (isinstance(v, float) and pd.isna(v)) else v) for k, v in r.items()})
             else:

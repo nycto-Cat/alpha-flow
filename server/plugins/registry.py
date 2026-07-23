@@ -14,7 +14,6 @@ from server.plugins.factor_toolkit import FactorToolkitPlugin
 from server.plugins.notifier_plugin import NotifierPlugin
 from server.plugins.qlib_bridge import QlibBridgePlugin
 from server.plugins.stubs import (
-    AnnouncementCrawlerPlugin,
     BrokerGatewayPlugin,
     MarketSentimentPlugin,
     PaperTradingPlugin,
@@ -22,6 +21,8 @@ from server.plugins.stubs import (
     TushareBridgePlugin,
     ValuationPlugin,
 )
+from server.plugins.announcement_crawler import AnnouncementCrawlerPlugin
+from server.plugins.classification import ClassificationPlugin
 from server.plugins.tech_indicators import TechIndicatorsPlugin
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,7 @@ def _build_plugins() -> list[AlphaFlowPlugin]:
         TushareBridgePlugin(),
         AkshareBridgePlugin(),
         AnnouncementCrawlerPlugin(),
+        ClassificationPlugin(),
         RssNewsPlugin(),
         MarketSentimentPlugin(),
         TechIndicatorsPlugin(),

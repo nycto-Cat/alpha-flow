@@ -32,6 +32,11 @@ type Overview = {
   symbol: string;
   name?: string | null;
   quote: Block;
+  classification?: {
+    industry?: string | null;
+    boards?: { id: string; name: string; type: string }[];
+    tags?: { id: string; name: string; color?: string | null; reason?: string | null }[];
+  };
   kline: Block & {
     indicators?: {
       ok?: boolean;
@@ -66,6 +71,8 @@ type Overview = {
   cases: Block;
   graph: Block;
   news: Block;
+  announcements?: Block;
+  disclosure_schedule?: Block;
 };
 
 function Prov({
@@ -150,6 +157,144 @@ function fmt(v: number | null | undefined, d = 2): string {
   return Number(v).toFixed(d);
 }
 
+function fmtYi(v: number | null | undefined): string {
+  if (v == null || Number.isNaN(Number(v))) return "—";
+  return `${(Number(v) / 1e8).toFixed(2)}亿`;
+}
+
+function fmtVol(v: number | null | undefined): string {
+  if (v == null || Number.isNaN(Number(v))) return "—";
+  const n = Number(v);
+  if (n >= 1e8) return `${(n / 1e8).toFixed(2)}亿`;
+  if (n >= 1e4) return `${(n / 1e4).toFixed(2)}万`;
+  return n.toFixed(0);
+}
+
+type FieldMeta = {
+  value?: unknown;
+  source?: string;
+  data_asof?: string | null;
+  missing?: boolean;
+  missing_reason?: string | null;
+};
+
+function MetricCell({
+  label,
+  value,
+  field,
+  fallbackSource,
+  fallbackAsof,
+  tone,
+}: {
+  label: string;
+  value: string;
+  field?: FieldMeta | null;
+  fallbackSource?: string | null;
+  fallbackAsof?: string | null;
+  tone?: string;
+}) {
+  const missing = field?.missing || value === "—";
+  const title = missing
+    ? field?.missing_reason || "当前数据源未提供该字段"
+    : [field?.source || fallbackSource, field?.data_asof || fallbackAsof]
+        .filter(Boolean)
+        .map((x) => (String(x).includes("T") ? formatDataAsOf(String(x)) : `来源 ${x}`))
+        .join(" · ");
+  return (
+    <div className="min-w-0" title={title}>
+      <p className="text-[11px] text-muted">{label}</p>
+      <p className={`font-num text-[14px] tabular-nums ${tone || "text-ink"} ${missing ? "text-muted" : ""}`}>
+        {value}
+      </p>
+    </div>
+  );
+}
+
+function OrderBook({
+  bidAsk,
+  last,
+  weibi,
+  source,
+  asof,
+}: {
+  bidAsk?: { bids?: { price: number; volume: number }[]; asks?: { price: number; volume: number }[] } | null;
+  last?: number | null;
+  weibi?: number | null;
+  source?: string | null;
+  asof?: string | null;
+}) {
+  const asks = [...(bidAsk?.asks || [])].slice(0, 5).reverse();
+  const bids = (bidAsk?.bids || []).slice(0, 5);
+  const maxVol = Math.max(
+    1,
+    ...asks.map((x) => x.volume || 0),
+    ...bids.map((x) => x.volume || 0),
+  );
+  if (!asks.length && !bids.length) {
+    return (
+      <div className="rounded-[8px] border border-line bg-panel p-3" title="五档盘口：当前源未返回买卖队列">
+        <p className="text-[12px] font-semibold text-muted">五档盘口</p>
+        <p className="mt-6 text-center text-[13px] text-muted">—</p>
+        <p className="mt-2 text-center text-[11px] text-muted">当前源未提供盘口</p>
+      </div>
+    );
+  }
+  const wb = weibi ?? 0;
+  return (
+    <div className="rounded-[8px] border border-line bg-panel p-3" title={[source, asof].filter(Boolean).join(" · ")}>
+      <div className="mb-2 flex items-center justify-between">
+        <p className="text-[12px] font-semibold text-muted">五档盘口</p>
+        <span className={`font-num text-[11px] ${wb >= 0 ? "text-up" : "text-down"}`}>
+          委比 {weibi == null ? "—" : `${wb.toFixed(2)}%`}
+        </span>
+      </div>
+      <ul className="space-y-1 text-[12px]">
+        {asks.map((a, i) => (
+          <li key={`a${i}`} className="relative flex justify-between gap-2">
+            <span className="text-muted">卖{asks.length - i}</span>
+            <span className="font-num text-down">{fmt(a.price)}</span>
+            <span className="font-num w-14 text-right text-muted">{fmtVol(a.volume)}</span>
+            <span
+              className="absolute inset-y-0 right-0 bg-down/10"
+              style={{ width: `${Math.min(100, ((a.volume || 0) / maxVol) * 100)}%` }}
+            />
+          </li>
+        ))}
+        <li className="border-y border-line py-1 text-center font-num text-[15px] text-ink">
+          {fmt(last)}
+        </li>
+        {bids.map((b, i) => (
+          <li key={`b${i}`} className="relative flex justify-between gap-2">
+            <span className="text-muted">买{i + 1}</span>
+            <span className="font-num text-up">{fmt(b.price)}</span>
+            <span className="font-num w-14 text-right text-muted">{fmtVol(b.volume)}</span>
+            <span
+              className="absolute inset-y-0 right-0 bg-up/10"
+              style={{ width: `${Math.min(100, ((b.volume || 0) / maxVol) * 100)}%` }}
+            />
+          </li>
+        ))}
+      </ul>
+      <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-elevated">
+        <div
+          className="h-full bg-up"
+          style={{ width: `${Math.max(0, Math.min(100, 50 + wb / 2))}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
+const PERIODS: { id: string; label: string }[] = [
+  { id: "minute", label: "分时" },
+  { id: "minute5d", label: "五日" },
+  { id: "day", label: "日K" },
+  { id: "week", label: "周K" },
+  { id: "month", label: "月K" },
+  { id: "quarter", label: "季K" },
+  { id: "year", label: "年K" },
+];
+
 export function StockPage() {
   const { symbol: raw = "" } = useParams();
   const symbol = raw;
@@ -159,13 +304,17 @@ export function StockPage() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [klineSource, setKlineSource] = useState<"live" | "qlib">("live");
+  const [klinePeriod, setKlinePeriod] = useState("day");
 
   const load = useCallback(async () => {
     if (!symbol) return;
     setLoading(true);
     setError(null);
     try {
-      const qs = new URLSearchParams({ kline_source: klineSource });
+      const qs = new URLSearchParams({
+        kline_source: klineSource,
+        kline_period: klinePeriod,
+      });
       const res = await fetch(
         `/api/stocks/${encodeURIComponent(symbol)}/overview?${qs.toString()}`,
       );
@@ -176,13 +325,14 @@ export function StockPage() {
     } finally {
       setLoading(false);
     }
-  }, [symbol, klineSource]);
+  }, [symbol, klineSource, klinePeriod]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
   const q = (ov?.quote?.data || {}) as Record<string, unknown>;
+  const fields = (q.fields || {}) as Record<string, FieldMeta>;
   const name = ov?.name || (q.name as string) || "";
   const last = q.last as number | undefined;
   const chg = q.change_pct as number | undefined;
@@ -190,6 +340,70 @@ export function StockPage() {
   const qSrc = ov?.quote?.source;
   const qAsOf = ov?.quote?.data_asof;
   const demo = Boolean(qSrc?.startsWith("alphaflow.demo"));
+  const board = String(q.board || "");
+  const bidAsk = q.bid_ask as
+    | { bids?: { price: number; volume: number }[]; asks?: { price: number; volume: number }[] }
+    | undefined;
+
+  const clsIndustry =
+    ov?.classification?.industry ||
+    (typeof q.industry === "string" ? q.industry : null) ||
+    null;
+  const clsBoards = ov?.classification?.boards || [];
+  const clsTags = ov?.classification?.tags || [];
+
+  const assignTagHere = async () => {
+    const tag = window.prompt("标签名称（不存在则自动创建）", "")?.trim();
+    if (!tag) return;
+    try {
+      const res = await fetch("/api/tags/assign", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          symbols: [symbol],
+          tag,
+          reason: "个股全景页手动打标",
+          created_by: "user",
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          (typeof data.detail === "string" && data.detail) ||
+            (typeof data.error === "string" && data.error) ||
+            `HTTP ${res.status}`,
+        );
+      }
+      await load();
+    } catch (e) {
+      window.alert(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const removeTagHere = async (tagName: string) => {
+    if (!window.confirm(`移除标签「${tagName}」？`)) return;
+    try {
+      const res = await fetch("/api/tags/remove", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ symbols: [symbol], tag: tagName }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      await load();
+    } catch (e) {
+      window.alert(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const num = (k: string) => {
+    const v = q[k];
+    return typeof v === "number" ? v : v == null ? null : Number(v);
+  };
+  const cell = (k: string, digits = 2, suffix = "") => {
+    const v = num(k);
+    if (v == null || Number.isNaN(v)) return "—";
+    return `${fmt(v, digits)}${suffix}`;
+  };
 
   const bars = ((ov?.kline?.data as { bars?: Array<Record<string, number | string>> })?.bars ||
     []) as Array<{
@@ -426,6 +640,64 @@ export function StockPage() {
     };
   }, [series, bars, tokens, themeId]);
 
+  const seriesAny = series as Record<string, any> | undefined;
+
+  const rsiOption = useMemo(() => {
+    const r = seriesAny?.rsi;
+    const dates = seriesAny?.dates || bars.map((b) => b.date);
+    if (!r) return null;
+    return {
+      backgroundColor: "transparent",
+      legend: { data: ["RSI6", "RSI12", "RSI24"], textStyle: { color: tokens.text.muted, fontSize: 11 } },
+      tooltip: { trigger: "axis" },
+      grid: { left: 48, right: 16, top: 28, bottom: 24 },
+      xAxis: {
+        type: "category",
+        data: dates,
+        axisLabel: { color: tokens.text.muted, fontSize: 10 },
+        axisLine: { lineStyle: { color: tokens.border.line } },
+      },
+      yAxis: {
+        min: 0,
+        max: 100,
+        splitLine: { lineStyle: { color: tokens.border.line } },
+        axisLabel: { color: tokens.text.muted, fontSize: 10 },
+      },
+      dataZoom: [{ type: "inside", start: 60, end: 100 }],
+      series: [
+        { name: "RSI6", type: "line", data: r.rsi6, showSymbol: false, lineStyle: { width: 1, color: tokens.accent } },
+        { name: "RSI12", type: "line", data: r.rsi12, showSymbol: false, lineStyle: { width: 1, color: tokens.info } },
+        { name: "RSI24", type: "line", data: r.rsi24, showSymbol: false, lineStyle: { width: 1, color: tokens.warn } },
+      ],
+    };
+  }, [seriesAny, bars, tokens, themeId]);
+
+  const cciOption = useMemo(() => {
+    const c = seriesAny?.cci;
+    const dates = seriesAny?.dates || bars.map((b) => b.date);
+    if (!c) return null;
+    return {
+      backgroundColor: "transparent",
+      legend: { data: ["CCI"], textStyle: { color: tokens.text.muted, fontSize: 11 } },
+      tooltip: { trigger: "axis" },
+      grid: { left: 48, right: 16, top: 28, bottom: 24 },
+      xAxis: {
+        type: "category",
+        data: dates,
+        axisLabel: { color: tokens.text.muted, fontSize: 10 },
+        axisLine: { lineStyle: { color: tokens.border.line } },
+      },
+      yAxis: {
+        splitLine: { lineStyle: { color: tokens.border.line } },
+        axisLabel: { color: tokens.text.muted, fontSize: 10 },
+      },
+      dataZoom: [{ type: "inside", start: 60, end: 100 }],
+      series: [
+        { name: "CCI", type: "line", data: c.values, showSymbol: false, lineStyle: { width: 1.2, color: tokens.accent } },
+      ],
+    };
+  }, [seriesAny, bars, tokens, themeId]);
+
   const addWatch = async () => {
     await fetch("/api/memory/watchlist", {
       method: "POST",
@@ -444,9 +716,13 @@ export function StockPage() {
   const cases = (ov?.cases?.items || []) as Array<Record<string, unknown>>;
   const nodes = (ov?.graph?.nodes || []) as Array<Record<string, unknown>>;
   const newsItems = (ov?.news?.items || []) as Array<Record<string, unknown>>;
+  const annItems = (ov?.announcements?.items || []) as Array<Record<string, unknown>>;
+  const disclosureItems = (ov?.disclosure_schedule?.items || []) as Array<
+    Record<string, unknown>
+  >;
 
   return (
-    <div className="mx-auto max-w-[1440px] space-y-4">
+    <div className="w-full space-y-4">
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
@@ -463,6 +739,7 @@ export function StockPage() {
                 <span className="ml-2 font-sans text-[18px] font-normal text-muted">{name}</span>
               ) : null}
             </h1>
+            {board ? <Badge tone="info">{board}</Badge> : null}
             <Prov
               source={qSrc}
               asof={qAsOf}
@@ -475,9 +752,7 @@ export function StockPage() {
               asof={qAsOf}
               className="font-num text-[16px]"
               tone={up ? "text-up" : "text-down"}
-              value={
-                chg == null ? "—" : `${chg >= 0 ? "+" : ""}${fmt(chg)}%`
-              }
+              value={chg == null ? "—" : `${chg >= 0 ? "+" : ""}${fmt(chg)}%`}
             />
             <Badge tone="muted">{formatDataAsOf(qAsOf)}</Badge>
             <SourceBadge source={qSrc} />
@@ -497,6 +772,119 @@ export function StockPage() {
         </div>
       </div>
 
+      {/* 行业 / 板块 / 标签 */}
+      <div className="rounded-[8px] border border-line bg-panel px-4 py-3">
+        <div className="flex flex-wrap items-start gap-x-6 gap-y-2 text-[12px]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-muted">所属行业</span>
+            {clsIndustry ? (
+              <Badge tone="info">{clsIndustry}</Badge>
+            ) : (
+              <span className="text-muted">—</span>
+            )}
+          </div>
+          <div className="flex max-w-full flex-wrap items-center gap-1.5">
+            <span className="shrink-0 text-muted">所属板块</span>
+            {clsBoards.length === 0 ? (
+              <span className="text-muted">—</span>
+            ) : (
+              clsBoards.map((b) => (
+                <Badge key={b.id || b.name} tone="muted" title={b.type}>
+                  {b.name}
+                </Badge>
+              ))
+            )}
+          </div>
+          <div className="flex max-w-full flex-wrap items-center gap-1.5">
+            <span className="shrink-0 text-muted">标签</span>
+            {clsTags.map((t) => (
+              <button
+                key={t.id || t.name}
+                type="button"
+                title={t.reason ? `reason: ${t.reason}（点击移除）` : "点击移除"}
+                onClick={() => void removeTagHere(t.name)}
+                className="inline-flex items-center gap-0.5 rounded-[4px] border px-1.5 py-0.5 text-[11px] hover:border-up/50"
+                style={
+                  t.color
+                    ? {
+                        backgroundColor: `${t.color}33`,
+                        borderColor: t.color,
+                      }
+                    : undefined
+                }
+              >
+                {t.name}
+                <span className="text-muted">×</span>
+              </button>
+            ))}
+            <button
+              type="button"
+              className="rounded border border-dashed border-line px-1.5 py-0.5 text-[11px] text-accent hover:border-accent-dim"
+              onClick={() => void assignTagHere()}
+            >
+              + 加标签
+            </button>
+            <Link to="/tags" className="text-[11px] text-muted hover:text-accent">
+              管理
+            </Link>
+          </div>
+        </div>
+      </div>
+
+      {/* Baidu-style metric grid + order book */}
+      <div className="grid gap-3 lg:grid-cols-[1fr_220px]">
+        <div className="rounded-[8px] border border-line bg-panel p-4">
+          <div className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-3 md:grid-cols-5">
+            {(
+              [
+                ["今开", cell("open"), "open"],
+                ["昨收", cell("prev_close"), "prev_close"],
+                ["最高", cell("high"), "high", up ? "text-up" : undefined],
+                ["最低", cell("low"), "low", up ? undefined : "text-down"],
+                ["均价", cell("avg_price"), "avg_price"],
+                ["振幅", cell("amplitude", 2, "%"), "amplitude"],
+                ["换手率", cell("turnover_rate", 2, "%"), "turnover_rate"],
+                ["量比", cell("volume_ratio"), "volume_ratio"],
+                ["成交量", fmtVol(num("volume")), "volume"],
+                ["成交额", fmtVol(num("amount")), "amount"],
+                ["内盘", fmtVol(num("inner_vol")), "inner_vol"],
+                ["外盘", fmtVol(num("outer_vol")), "outer_vol"],
+                ["市盈率(TTM)", cell("pe_ttm"), "pe_ttm"],
+                ["市盈率(静)", cell("pe_static"), "pe_static"],
+                ["市净率", cell("pb"), "pb"],
+                ["市销率", cell("ps_ttm"), "ps_ttm"],
+                ["总市值", fmtYi(num("total_market_cap")), "total_market_cap"],
+                ["流通市值", fmtYi(num("circ_market_cap")), "circ_market_cap"],
+                ["52周最高", cell("high_52w"), "high_52w"],
+                ["52周最低", cell("low_52w"), "low_52w"],
+                ["涨停价", cell("limit_up"), "limit_up", "text-up"],
+                ["跌停价", cell("limit_down"), "limit_down", "text-down"],
+                ["委比", cell("weibi", 2, "%"), "weibi"],
+                ["涨跌额", cell("last") === "—" || cell("prev_close") === "—" ? "—" : fmt((last || 0) - (num("prev_close") || 0)), "last", up ? "text-up" : "text-down"],
+                ["所属行业", String(q.industry || "—"), "industry"],
+              ] as [string, string, string, string?][]
+            ).map(([label, value, key, tone]) => (
+              <MetricCell
+                key={key + label}
+                label={label}
+                value={value}
+                field={fields[key]}
+                fallbackSource={qSrc}
+                fallbackAsof={qAsOf}
+                tone={tone}
+              />
+            ))}
+          </div>
+        </div>
+        <OrderBook
+          bidAsk={bidAsk}
+          last={last}
+          weibi={num("weibi")}
+          source={qSrc}
+          asof={qAsOf}
+        />
+      </div>
+
       {demo ? <DemoDataBanner /> : null}
       {error ? <p className="text-[13px] text-up">{error}</p> : null}
 
@@ -505,10 +893,25 @@ export function StockPage() {
           {/* K-line */}
           <Card className="hover:border-line">
             <CardHeader
-              title="日 K · MA5/10/20"
+              title={`${PERIODS.find((p) => p.id === klinePeriod)?.label || "K线"} · MA5/10/20`}
               subtitle={ov?.kline?.source || "query_kline"}
               action={
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex overflow-hidden rounded-[6px] border border-line text-[11px]">
+                    {PERIODS.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={[
+                          "border-l border-line px-2 py-0.5 first:border-l-0",
+                          klinePeriod === p.id ? "bg-elevated text-accent" : "text-muted",
+                        ].join(" ")}
+                        onClick={() => setKlinePeriod(p.id)}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
                   <div className="flex overflow-hidden rounded-[6px] border border-line text-[11px]">
                     <button
                       type="button"
@@ -587,6 +990,28 @@ export function StockPage() {
               empty={!bollOption}
             />
           </div>
+          <div className="grid gap-4 lg:grid-cols-2">
+            <IndCard
+              title="RSI(6/12/24)"
+              source={seriesAny?.source}
+              asof={seriesAny?.data_asof}
+              latest={seriesAny?.rsi?.latest}
+              labels={["RSI6", "RSI12", "RSI24"]}
+              keys={["rsi6", "rsi12", "rsi24"]}
+              option={rsiOption}
+              empty={!rsiOption}
+            />
+            <IndCard
+              title="CCI(14)"
+              source={seriesAny?.source}
+              asof={seriesAny?.data_asof}
+              latest={seriesAny?.cci?.latest}
+              labels={["CCI"]}
+              keys={["cci"]}
+              option={cciOption}
+              empty={!cciOption}
+            />
+          </div>
 
           {/* Fundamentals */}
           <Card className="hover:border-line">
@@ -620,9 +1045,14 @@ export function StockPage() {
                     ["营收同比%", fin.revenue_yoy, "营业收入同比增长率"],
                     ["净利同比%", fin.net_profit_yoy, "归母净利润同比增长率"],
                     ["报告期", fin.report_date, "最近财报报告期"],
+                    [
+                      "业绩预告",
+                      fin.forecast ?? fin.earnings_forecast ?? null,
+                      "当前未接入业绩预告数据源，故显示为缺省",
+                    ],
                   ] as [string, unknown, string][]
                 ).map(([label, val, hint]) => (
-                  <div key={label} title={hint}>
+                  <div key={label} title={val == null || val === "" ? hint : hint}>
                     <p className="text-[11px] text-muted">{label}</p>
                     <Prov
                       source={ov?.financials?.source}
@@ -689,16 +1119,118 @@ export function StockPage() {
           </Card>
 
           <Card className="hover:border-line">
-            <CardHeader title="图谱关联" subtitle="行业 / 供应链" />
+            <CardHeader title="图谱关联" subtitle="仅行业 / 供应链边（BELONGS_TO·SUPPLIES）" />
             {nodes.length === 0 ? (
               <EmptyBlock hint={ov?.graph?.unavailable_hint || "图谱暂无关联实体"} />
             ) : (
               <ul className="flex flex-wrap gap-1.5 px-4 py-3">
-                {nodes.slice(0, 24).map((n) => (
-                  <Badge key={String(n.id || n.name)} tone="muted" title={String(n.label || n.type || "")}>
-                    {String(n.name || n.id)}
-                  </Badge>
-                ))}
+                {nodes
+                  .filter((n) => String(n.name || "") !== `公司_${ov?.symbol || symbol}`)
+                  .slice(0, 24)
+                  .map((n) => {
+                    const edge = (ov?.graph?.edges || []).find((e) => {
+                      const er = e as Record<string, unknown>;
+                      return (
+                        String(er.source) === String(n.id) || String(er.target) === String(n.id)
+                      );
+                    }) as Record<string, unknown> | undefined;
+                    const rel = edge?.type ? String(edge.type) : String(n.label || "");
+                    return (
+                      <Badge
+                        key={String(n.id || n.name)}
+                        tone="muted"
+                        title={rel}
+                      >
+                        {rel === "BELONGS_TO" || String(n.label) === "Industry"
+                          ? `行业·${String(n.name || n.id)}`
+                          : String(n.name || n.id)}
+                      </Badge>
+                    );
+                  })}
+              </ul>
+            )}
+          </Card>
+
+          <Card className="hover:border-line">
+            <CardHeader
+              title="最新公告"
+              subtitle={ov?.announcements?.source || "cninfo"}
+              action={
+                <div className="flex items-center gap-1.5">
+                  <SourceBadge source={ov?.announcements?.source} />
+                  <Badge tone="muted">{formatDataAsOf(ov?.announcements?.data_asof)}</Badge>
+                </div>
+              }
+            />
+            {disclosureItems.length > 0 ? (
+              <div className="border-b border-line px-4 py-2">
+                <p className="text-[11px] text-muted">披露预约</p>
+                <ul className="mt-1 space-y-1">
+                  {disclosureItems.slice(0, 3).map((d, i) => (
+                    <li key={i} className="text-[12px] text-ink">
+                      {String(d.title || d.expected_hint || "预约披露")}
+                      {d.first_appointment || d.published_at ? (
+                        <span className="ml-1 text-[10px] text-muted">
+                          {String(d.first_appointment || d.published_at).slice(0, 10)}
+                        </span>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : ov?.disclosure_schedule?.unavailable_hint ? (
+              <p
+                className="border-b border-line px-4 py-2 text-[11px] text-muted"
+                title={String(ov.disclosure_schedule.unavailable_hint)}
+              >
+                披露预约：—
+              </p>
+            ) : null}
+            {annItems.length === 0 ? (
+              <EmptyBlock
+                hint={
+                  ov?.announcements?.unavailable_hint
+                    ? String(ov.announcements.unavailable_hint)
+                    : ov?.announcements?.error
+                      ? String(ov.announcements.error)
+                      : ov?.announcements?.summary
+                        ? String(ov.announcements.summary)
+                        : "暂无公告"
+                }
+              />
+            ) : (
+              <ul className="max-h-72 divide-y divide-line overflow-auto">
+                {annItems.slice(0, 12).map((a, i) => {
+                  const pdf = a.pdf_url ? String(a.pdf_url) : "";
+                  const href = pdf || (a.url ? String(a.url) : "#");
+                  const cat = String(a.category || "其他");
+                  return (
+                    <li key={String(a.id || i)} className="px-4 py-2.5">
+                      <div className="flex items-start gap-2">
+                        <Badge tone="muted">{cat}</Badge>
+                        <a
+                          className="flex-1 text-[13px] text-ink hover:text-accent"
+                          href={href}
+                          target="_blank"
+                          rel="noreferrer"
+                          title={[
+                            ov?.announcements?.source,
+                            formatDataAsOf(String(a.published_at || ov?.announcements?.data_asof || "")),
+                            pdf ? "点击打开 PDF" : "详情页",
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        >
+                          {String(a.title || "无标题")}
+                        </a>
+                      </div>
+                      <p className="mt-1 text-[10px] text-muted">
+                        {String(a.published_at || "").slice(0, 10)}
+                        {pdf ? " · PDF" : ""}
+                      </p>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </Card>

@@ -67,7 +67,7 @@ export function RolesPage() {
   const customs = items.filter((r) => !r.builtin);
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6">
+    <div className="w-full space-y-6">
       <div className="flex items-end justify-between gap-4">
         <div>
           <h1 className="text-page font-semibold text-ink">角色</h1>

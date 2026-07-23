@@ -192,6 +192,19 @@ export function DashboardPage() {
     await refresh();
   };
 
+  const removeSymbol = async (symbol: string) => {
+    const ok = window.confirm(`确定将 ${symbol} 移出自选？`);
+    if (!ok) return;
+    const res = await fetch(`/api/memory/watchlist/${encodeURIComponent(symbol)}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) {
+      window.alert("移除失败，请稍后重试");
+      return;
+    }
+    await refresh();
+  };
+
   const unread = summary?.unread_proactive ?? timeline.length;
 
   const cards = [
@@ -218,7 +231,7 @@ export function DashboardPage() {
   ];
 
   return (
-    <div className="mx-auto max-w-6xl space-y-5">
+    <div className="w-full space-y-5">
       <div className="flex items-end justify-between gap-3">
         <div>
           <h1 className="text-page font-semibold text-ink">工作台</h1>
@@ -286,6 +299,7 @@ export function DashboardPage() {
                       <TH>名称</TH>
                       <TH className="text-right">最新价 / 涨跌</TH>
                       <TH>来源</TH>
+                      <TH className="text-right">操作</TH>
                     </TR>
                   </THead>
                   <TBody>
@@ -314,6 +328,20 @@ export function DashboardPage() {
                                 {String(q?.source || "—").slice(0, 24)}
                               </span>
                             )}
+                          </TD>
+                          <TD
+                            className="text-right"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                            }}
+                          >
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => void removeSymbol(row.symbol)}
+                            >
+                              移除
+                            </Button>
                           </TD>
                         </TR>
                       );

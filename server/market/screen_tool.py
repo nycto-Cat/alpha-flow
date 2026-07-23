@@ -101,6 +101,7 @@ def screen_stocks(
         summary=summary,
         source=str(data.get("source") or "akshare.spot_em.screen"),
         data_asof=asof_dt,
+        granularity="daily",
     )
 
 

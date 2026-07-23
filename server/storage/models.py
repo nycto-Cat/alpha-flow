@@ -313,6 +313,21 @@ class StockSnapshot(Base):
     )
 
 
+class StockOrgMap(Base):
+    """巨潮资讯 secCode → orgId 缓存，避免重复 topSearch。"""
+
+    __tablename__ = "stock_org_map"
+
+    symbol: Mapped[str] = mapped_column(String(16), primary_key=True)
+    org_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    market: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    source: Mapped[str] = mapped_column(String(64), nullable=False, default="cninfo.topSearch")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
 class StockDaily(Base):
     """EOD board archive — one row per symbol per trade date (收盘快照归档)."""
 
@@ -369,12 +384,31 @@ class Factor(Base):
     universe: Mapped[str] = mapped_column(String(128), nullable=False, default="CSI300")
     frequency: Mapped[str] = mapped_column(String(32), nullable=False, default="daily")
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="unevaluated")
+    origin: Mapped[str] = mapped_column(String(32), nullable=False, default="manual", index=True)
     meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class FactorMiningLog(Base):
+    __tablename__ = "factor_mining_logs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    expression: Mapped[str] = mapped_column(Text, nullable=False)
+    expression_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    family: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(32), nullable=False)  # accepted|rejected|duplicate|invalid
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rationale: Mapped[str | None] = mapped_column(Text, nullable=True)
+    metrics: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    factor_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    job_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
 
@@ -473,4 +507,55 @@ Index("ix_stock_snapshots_snapshot_time", StockSnapshot.snapshot_time.desc())
 Index("ix_stock_daily_trade_date", StockDaily.trade_date.desc())
 Index("ix_stock_daily_change_pct", StockDaily.change_pct)
 Index("ix_stock_daily_industry", StockDaily.industry)
+
+
+class Board(Base):
+    """Thematic / region / style board (板块)."""
+
+    __tablename__ = "boards"
+    __table_args__ = (UniqueConstraint("name", "type", name="uq_boards_name_type"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)  # concept|region|style
+    source: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class BoardMember(Base):
+    __tablename__ = "board_members"
+
+    board_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("boards.id", ondelete="CASCADE"), primary_key=True
+    )
+    symbol: Mapped[str] = mapped_column(String(32), primary_key=True, index=True)
+
+
+class Tag(Base):
+    __tablename__ = "tags"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    color: Mapped[str] = mapped_column(String(32), nullable=False, default="#5B8DEF")
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[str] = mapped_column(String(64), nullable=False, default="user")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class StockTag(Base):
+    __tablename__ = "stock_tags"
+
+    symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tag_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
+    created_by: Mapped[str] = mapped_column(String(64), nullable=False, default="user")
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
 

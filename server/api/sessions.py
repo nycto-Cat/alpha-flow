@@ -187,6 +187,8 @@ async def _handle_stream_event(session_id: str, event: dict[str, Any], token_buf
                 "selection_case_id",
                 "backtest_status",
                 "data_stale",
+                "data_stale_reason",
+                "data_asof_badge",
                 "demo_data",
                 "is_selection",
                 "is_strategy",

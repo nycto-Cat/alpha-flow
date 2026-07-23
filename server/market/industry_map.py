@@ -119,7 +119,7 @@ def try_fetch_em_industry_map() -> int:
             "invt": "2",
             "fid": "f12",
             "fs": "m:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23,m:0 t:81 s:2048",
-            "fields": "f12,f14,f100",
+            "fields": "f12,f14,f100,f3",
         }
         df = fetch_paginated_data(url, params)
         if df is None or getattr(df, "empty", True):

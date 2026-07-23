@@ -66,7 +66,7 @@ export function PluginsPage() {
   }, {});
 
   return (
-    <div className="mx-auto max-w-6xl space-y-5">
+    <div className="w-full space-y-5">
       <div>
         <h1 className="text-page font-semibold text-ink">插件</h1>
         <p className="mt-1 text-[13px] text-muted">

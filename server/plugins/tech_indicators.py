@@ -189,6 +189,159 @@ def calc_bollinger(symbol: str = "600519", window: int = 20, num_std: float = 2.
     )
 
 
+def calc_rsi(symbol: str = "600519", period: int = 12, **_extra: Any) -> ToolResult:
+    period = max(2, min(int(period), 60))
+    closes, quote = _closes(symbol)
+    if len(closes) < period + 2:
+        return ToolResult(
+            data={"error": "insufficient bars"},
+            summary=f"{symbol} K 线不足以计算 RSI{period}",
+            source="plugin.tech_indicators.calc_rsi",
+            data_asof=quote.data_asof,
+        )
+    gains = []
+    losses = []
+    for i in range(1, len(closes)):
+        d = closes[i] - closes[i - 1]
+        gains.append(max(d, 0.0))
+        losses.append(max(-d, 0.0))
+    ag = sum(gains[:period]) / period
+    al = sum(losses[:period]) / period
+    for i in range(period, len(gains)):
+        ag = (ag * (period - 1) + gains[i]) / period
+        al = (al * (period - 1) + losses[i]) / period
+    rsi = 100 - 100 / (1 + (ag / al if al else 1e9))
+    _touch(quote.data_asof)
+    data = {"symbol": symbol, "period": period, "rsi": round(rsi, 4), "last": round(closes[-1], 4)}
+    return ToolResult(
+        data=data,
+        summary=f"{symbol} RSI{period}={data['rsi']}（本地计算）",
+        source="plugin.tech_indicators.calc_rsi",
+        data_asof=quote.data_asof,
+    )
+
+
+def calc_cci(symbol: str = "600519", period: int = 14, **_extra: Any) -> ToolResult:
+    period = max(2, min(int(period), 60))
+    closes, quote = _closes(symbol)
+    bars = (quote.data or {}).get("bars") or []
+    if len(closes) < period:
+        return ToolResult(
+            data={"error": "insufficient bars"},
+            summary=f"{symbol} K 线不足以计算 CCI",
+            source="plugin.tech_indicators.calc_cci",
+            data_asof=quote.data_asof,
+        )
+    highs = [float(b.get("high") or b.get("close") or closes[i]) for i, b in enumerate(bars[-len(closes) :])]
+    lows = [float(b.get("low") or b.get("close") or closes[i]) for i, b in enumerate(bars[-len(closes) :])]
+    if len(highs) != len(closes):
+        highs = closes
+        lows = closes
+    tp = [(highs[i] + lows[i] + closes[i]) / 3 for i in range(len(closes))]
+    seg = tp[-period:]
+    sma = sum(seg) / period
+    md = sum(abs(x - sma) for x in seg) / period
+    cci = (seg[-1] - sma) / (0.015 * md) if md else 0.0
+    _touch(quote.data_asof)
+    data = {"symbol": symbol, "period": period, "cci": round(cci, 4)}
+    return ToolResult(
+        data=data,
+        summary=f"{symbol} CCI{period}={data['cci']}（本地计算）",
+        source="plugin.tech_indicators.calc_cci",
+        data_asof=quote.data_asof,
+    )
+
+
+def calc_mom(symbol: str = "600519", period: int = 10, **_extra: Any) -> ToolResult:
+    period = max(1, min(int(period), 120))
+    closes, quote = _closes(symbol)
+    if len(closes) <= period:
+        return ToolResult(
+            data={"error": "insufficient bars"},
+            summary=f"{symbol} K 线不足以计算 MOM",
+            source="plugin.tech_indicators.calc_mom",
+            data_asof=quote.data_asof,
+        )
+    mom = closes[-1] - closes[-1 - period]
+    _touch(quote.data_asof)
+    data = {"symbol": symbol, "period": period, "mom": round(mom, 4)}
+    return ToolResult(
+        data=data,
+        summary=f"{symbol} MOM{period}={data['mom']}（本地计算）",
+        source="plugin.tech_indicators.calc_mom",
+        data_asof=quote.data_asof,
+    )
+
+
+def calc_wmsr(symbol: str = "600519", period: int = 10, **_extra: Any) -> ToolResult:
+    period = max(2, min(int(period), 60))
+    closes, quote = _closes(symbol)
+    bars = (quote.data or {}).get("bars") or []
+    if len(closes) < period:
+        return ToolResult(
+            data={"error": "insufficient bars"},
+            summary=f"{symbol} K 线不足以计算 W%R",
+            source="plugin.tech_indicators.calc_wmsr",
+            data_asof=quote.data_asof,
+        )
+    highs = [float(b.get("high") or closes[i]) for i, b in enumerate(bars[-len(closes) :])] or closes
+    lows = [float(b.get("low") or closes[i]) for i, b in enumerate(bars[-len(closes) :])] or closes
+    if len(highs) != len(closes):
+        highs, lows = closes, closes
+    hi = max(highs[-period:])
+    lo = min(lows[-period:])
+    wr = -100 * (hi - closes[-1]) / (hi - lo) if hi != lo else -50.0
+    _touch(quote.data_asof)
+    data = {"symbol": symbol, "period": period, "wmsr": round(wr, 4)}
+    return ToolResult(
+        data=data,
+        summary=f"{symbol} W%R{period}={data['wmsr']}（本地计算）",
+        source="plugin.tech_indicators.calc_wmsr",
+        data_asof=quote.data_asof,
+    )
+
+
+def calc_kst(symbol: str = "600519", **_extra: Any) -> ToolResult:
+    closes, quote = _closes(symbol)
+    if len(closes) < 50:
+        return ToolResult(
+            data={"error": "insufficient bars"},
+            summary=f"{symbol} K 线不足以计算 KST",
+            source="plugin.tech_indicators.calc_kst",
+            data_asof=quote.data_asof,
+        )
+
+    def roc(p: int) -> list[float]:
+        out = [0.0] * len(closes)
+        for i in range(p, len(closes)):
+            if closes[i - p]:
+                out[i] = (closes[i] / closes[i - p] - 1.0) * 100
+        return out
+
+    def sma(series: list[float], w: int) -> list[float]:
+        out = [0.0] * len(series)
+        for i in range(w - 1, len(series)):
+            out[i] = sum(series[i + 1 - w : i + 1]) / w
+        return out
+
+    kst = [
+        sma(roc(10), 10)[i]
+        + 2 * sma(roc(15), 10)[i]
+        + 3 * sma(roc(20), 10)[i]
+        + 4 * sma(roc(30), 15)[i]
+        for i in range(len(closes))
+    ]
+    sig = sma(kst, 9)
+    _touch(quote.data_asof)
+    data = {"symbol": symbol, "kst": round(kst[-1], 4), "signal": round(sig[-1], 4)}
+    return ToolResult(
+        data=data,
+        summary=f"{symbol} KST={data['kst']} signal={data['signal']}（本地计算）",
+        source="plugin.tech_indicators.calc_kst",
+        data_asof=quote.data_asof,
+    )
+
+
 class TechIndicatorsPlugin(AlphaFlowPlugin):
     spec = PluginSpec(
         name="tech_indicators",
@@ -252,6 +405,63 @@ class TechIndicatorsPlugin(AlphaFlowPlugin):
                     "required": ["symbol"],
                 },
             ),
+            Tool(
+                name="calc_rsi",
+                description="计算 RSI。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "symbol": {"type": "string"},
+                        "period": {"type": "integer", "default": 12},
+                    },
+                    "required": ["symbol"],
+                },
+            ),
+            Tool(
+                name="calc_cci",
+                description="计算 CCI。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "symbol": {"type": "string"},
+                        "period": {"type": "integer", "default": 14},
+                    },
+                    "required": ["symbol"],
+                },
+            ),
+            Tool(
+                name="calc_mom",
+                description="计算动量 MOM。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "symbol": {"type": "string"},
+                        "period": {"type": "integer", "default": 10},
+                    },
+                    "required": ["symbol"],
+                },
+            ),
+            Tool(
+                name="calc_wmsr",
+                description="计算威廉指标 W%R。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "symbol": {"type": "string"},
+                        "period": {"type": "integer", "default": 10},
+                    },
+                    "required": ["symbol"],
+                },
+            ),
+            Tool(
+                name="calc_kst",
+                description="计算 KST 指标。",
+                parameters={
+                    "type": "object",
+                    "properties": {"symbol": {"type": "string"}},
+                    "required": ["symbol"],
+                },
+            ),
         ]
 
     def handlers(self) -> dict[str, ToolHandler]:
@@ -260,6 +470,11 @@ class TechIndicatorsPlugin(AlphaFlowPlugin):
             "calc_macd": calc_macd,
             "calc_kdj": calc_kdj,
             "calc_bollinger": calc_bollinger,
+            "calc_rsi": calc_rsi,
+            "calc_cci": calc_cci,
+            "calc_mom": calc_mom,
+            "calc_wmsr": calc_wmsr,
+            "calc_kst": calc_kst,
         }
 
     def healthcheck(self) -> bool:

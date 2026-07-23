@@ -1,4 +1,7 @@
-"""Factor toolkit — IC/ICIR/分层；数据经 qlib_bridge.query_dataset_features."""
+"""Factor toolkit — IC/ICIR/分层 + 自主挖掘（mine/evaluate/rank）。
+
+数据经 qlib_bridge.query_dataset_features；挖掘闭环见 server.research.factor_mining。
+"""
 
 from __future__ import annotations
 
@@ -12,6 +15,10 @@ from server.plugins.base import AlphaFlowPlugin, FreshnessReport, PluginSpec, To
 _LAST_SUCCESS: datetime | None = None
 _LAST_ASOF: datetime | None = None
 _LAST_SOURCE: str = ""
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def _pearson(xs: list[float], ys: list[float]) -> float:
@@ -72,11 +79,9 @@ def _load_factor_label_series(
         except (TypeError, ValueError):
             continue
     if len(factors) >= max(10, window // 2):
-        # Keep last `window` paired points (pooled cross-section × time)
         factors = factors[-window:]
         labels = labels[-window:]
         return factors, labels, tr
-    # Fallback demo
     f, l = _demo_series(window)
     return f, l, tr
 
@@ -206,12 +211,187 @@ def calc_layer_returns(
     )
 
 
+def mine_factors(
+    family: str = "price",
+    count: int = 10,
+    horizon: int = 5,
+    **_extra: Any,
+) -> ToolResult:
+    """LLM/模板生成候选因子表达式（反未来函数校验）。"""
+    from server.research.factor_mining import mine_factor_candidates
+
+    global _LAST_SUCCESS, _LAST_ASOF
+    data = mine_factor_candidates(family=family or "price", count=count, horizon=horizon, use_llm=True)
+    _LAST_SUCCESS = _now()
+    _LAST_ASOF = _LAST_SUCCESS
+    return ToolResult(
+        data=data,
+        summary=(
+            f"挖掘候选 {data.get('count')} 个（家族={data.get('family')}，"
+            f"来源={data.get('source')}，horizon={horizon}）"
+        ),
+        source="plugin.factor_toolkit.mine_factors",
+        data_asof=_LAST_ASOF,
+    )
+
+
+def evaluate_factor(
+    expression: str = "",
+    start: str | None = None,
+    end: str | None = None,
+    universe: str = "CSI300",
+    horizon: int = 5,
+    **_extra: Any,
+) -> ToolResult:
+    """三段评估：训练60%/验证20%/测试20%；测试段 IC 才算数。"""
+    from server.research.factor_mining import evaluate_expression
+
+    global _LAST_SUCCESS, _LAST_ASOF
+    expr = str(expression or _extra.get("formula") or "").strip()
+    if not expr:
+        return ToolResult(
+            data={"ok": False, "error": "missing expression"},
+            summary="evaluate_factor 缺少 expression",
+            source="plugin.factor_toolkit.evaluate_factor",
+            data_asof=_now(),
+        )
+    data = evaluate_expression(
+        expr,
+        start=start,
+        end=end,
+        universe=universe or "CSI300",
+        horizon=int(horizon or 5),
+    )
+    try:
+        ic_r = calc_ic(window=60, instruments=(universe or "csi300").lower(), factor_field=expr)
+        data["toolkit_ic"] = (ic_r.data or {}).get("ic")
+        data["toolkit_ic_summary"] = ic_r.summary
+    except Exception:  # noqa: BLE001
+        pass
+    _LAST_SUCCESS = _now()
+    _LAST_ASOF = _LAST_SUCCESS
+    ok = bool(data.get("ok"))
+    passed = bool(data.get("passed"))
+    summary = (
+        f"因子评估 {'通过' if passed else '未通过'}：测试段 IC={data.get('ic')} "
+        f"ICIR={data.get('icir')}（{data.get('pass_rule')}）"
+        if ok
+        else f"表达式非法：{data.get('error')}"
+    )
+    return ToolResult(
+        data=data,
+        summary=summary,
+        source="plugin.factor_toolkit.evaluate_factor",
+        data_asof=_LAST_ASOF,
+    )
+
+
+def rank_stocks_by_factor(
+    factor_id: str = "",
+    top_n: int = 20,
+    date: str | None = None,
+    **_extra: Any,
+) -> ToolResult:
+    """用库内因子对全市场打分，返回 TopN（选股应用入口）。"""
+    from server.research.factor_mining import _load_factor_sync, rank_by_factor_sync
+
+    global _LAST_SUCCESS, _LAST_ASOF
+    fid = str(factor_id or _extra.get("id") or "").strip()
+    if not fid:
+        return ToolResult(
+            data={"error": "missing factor_id", "items": []},
+            summary="rank_stocks_by_factor 缺少 factor_id",
+            source="plugin.factor_toolkit.rank_stocks_by_factor",
+            data_asof=_now(),
+        )
+    as_of = date or _extra.get("as_of") or "latest"
+    if as_of in ("latest", "now", ""):
+        as_of = None
+    try:
+        formula, universe, name = _load_factor_sync(fid)
+        data = rank_by_factor_sync(
+            fid, formula, universe, name, top_n=int(top_n or 20), as_of=as_of
+        )
+    except Exception as exc:  # noqa: BLE001
+        return ToolResult(
+            data={"error": str(exc), "factor_id": fid, "items": []},
+            summary=f"因子打分失败：{exc}",
+            source="plugin.factor_toolkit.rank_stocks_by_factor",
+            data_asof=_now(),
+        )
+    _LAST_SUCCESS = _now()
+    _LAST_ASOF = _LAST_SUCCESS
+    items = data.get("items") or []
+    return ToolResult(
+        data=data,
+        summary=(
+            f"因子 {data.get('factor_name') or fid} @ {data.get('date')} "
+            f"Top{len(items)}：{', '.join(str(i.get('symbol')) for i in items[:5])}"
+            + ("…" if len(items) > 5 else "")
+        ),
+        source="plugin.factor_toolkit.rank_stocks_by_factor",
+        data_asof=_LAST_ASOF,
+    )
+
+
+def list_valid_factors(limit: int = 20, **_extra: Any) -> ToolResult:
+    """列出因子库中 status=valid 的因子（选股前检查）。"""
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    from server.config import get_settings
+    from server.research.factors import factor_to_dict
+    from server.storage.models import Factor, FactorEvaluation
+
+    global _LAST_SUCCESS, _LAST_ASOF
+
+    settings = get_settings()
+    raw = settings.database_url or ""
+    if "+asyncpg" in raw:
+        url = raw.replace("+asyncpg", "+psycopg")
+    elif raw.startswith("postgresql://"):
+        url = raw.replace("postgresql://", "postgresql+psycopg://", 1)
+    else:
+        url = raw
+    engine = create_engine(url, pool_pre_ping=True)
+    Session = sessionmaker(engine, expire_on_commit=False)
+    try:
+        with Session() as db:
+            rows = (
+                db.execute(select(Factor).where(Factor.status == "valid").limit(max(1, min(int(limit), 50))))
+            ).scalars().all()
+            items = []
+            for row in rows:
+                latest = (
+                    db.execute(
+                        select(FactorEvaluation)
+                        .where(FactorEvaluation.factor_id == row.id)
+                        .order_by(FactorEvaluation.created_at.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                items.append(factor_to_dict(row, latest=latest))
+            data = {"items": items, "count": len(items)}
+    finally:
+        engine.dispose()
+
+    _LAST_SUCCESS = _now()
+    _LAST_ASOF = _LAST_SUCCESS
+    names = ", ".join(str(x.get("name")) for x in (data.get("items") or [])[:5])
+    return ToolResult(
+        data=data,
+        summary=f"有效因子 {data.get('count')} 个" + (f"：{names}" if names else ""),
+        source="plugin.factor_toolkit.list_valid_factors",
+        data_asof=_LAST_ASOF,
+    )
+
+
 class FactorToolkitPlugin(AlphaFlowPlugin):
     spec = PluginSpec(
         name="factor_toolkit",
-        version="0.3.0",
+        version="0.4.0",
         category="compute",
-        description="因子 IC/ICIR/分层收益；数据经 qlib_bridge.query_dataset_features",
+        description="因子 IC/ICIR/分层 + 自主挖掘 mine/evaluate/rank；数据经 qlib_bridge",
         env_keys=["QLIB_DATA_DIR"],
         status="stub",
     )
@@ -259,6 +439,63 @@ class FactorToolkitPlugin(AlphaFlowPlugin):
                     "required": [],
                 },
             ),
+            Tool(
+                name="mine_factors",
+                description="自主挖掘：按家族生成候选 qlib 因子表达式（禁止未来函数）。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "family": {
+                            "type": "string",
+                            "default": "price",
+                            "description": "price|volume_price|volatility|ma|valuation",
+                        },
+                        "count": {"type": "integer", "default": 10},
+                        "horizon": {"type": "integer", "default": 5},
+                    },
+                    "required": [],
+                },
+            ),
+            Tool(
+                name="evaluate_factor",
+                description=(
+                    "评估因子表达式：训练60%/验证20%/测试20% 三段；"
+                    "返回 IC/ICIR/IC胜率/分层年化/多空夏普；仅测试段计入是否达标。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "expression": {"type": "string"},
+                        "start": {"type": "string"},
+                        "end": {"type": "string"},
+                        "universe": {"type": "string", "default": "CSI300"},
+                        "horizon": {"type": "integer", "default": 5},
+                    },
+                    "required": ["expression"],
+                },
+            ),
+            Tool(
+                name="rank_stocks_by_factor",
+                description="用因子库因子对全市场打分排名，返回 TopN（选股入口）。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "factor_id": {"type": "string"},
+                        "top_n": {"type": "integer", "default": 20},
+                        "date": {"type": "string", "default": "latest"},
+                    },
+                    "required": ["factor_id"],
+                },
+            ),
+            Tool(
+                name="list_valid_factors",
+                description="列出因子库中有效（valid）因子，选股前优先调用。",
+                parameters={
+                    "type": "object",
+                    "properties": {"limit": {"type": "integer", "default": 20}},
+                    "required": [],
+                },
+            ),
         ]
 
     def handlers(self) -> dict[str, ToolHandler]:
@@ -266,6 +503,10 @@ class FactorToolkitPlugin(AlphaFlowPlugin):
             "calc_ic": calc_ic,
             "calc_icir": calc_icir,
             "calc_layer_returns": calc_layer_returns,
+            "mine_factors": mine_factors,
+            "evaluate_factor": evaluate_factor,
+            "rank_stocks_by_factor": rank_stocks_by_factor,
+            "list_valid_factors": list_valid_factors,
         }
 
     def healthcheck(self) -> bool:

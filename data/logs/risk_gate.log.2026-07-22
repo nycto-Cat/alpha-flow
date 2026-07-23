@@ -1,0 +1,4 @@
+2026-07-22 21:16:48 [WARNING] alphaflow.risk.gate: risk_gate veto: number_check:数字 `100` 未在本轮工具返回中找到，疑似编造; number_check:数字 `5%` 未在本轮工具返回中找到，疑似编造
+2026-07-22 21:17:10 [WARNING] alphaflow.risk.gate: risk_gate veto: number_check:数字 `100` 未在本轮工具返回中找到，疑似编造; number_check:数字 `5%` 未在本轮工具返回中找到，疑似编造
+2026-07-22 21:17:29 [WARNING] alphaflow.risk.gate: risk_gate veto: number_check:数字 `100` 未在本轮工具返回中找到，疑似编造; number_check:数字 `5%` 未在本轮工具返回中找到，疑似编造
+2026-07-22 22:07:58 [WARNING] alphaflow.risk.gate: risk_gate veto: evidence_chain:策略类结论缺少关联回测记录（backtest_id）

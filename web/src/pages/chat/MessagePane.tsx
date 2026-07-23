@@ -139,6 +139,14 @@ export function MessagePane({
             ? String(m.payload.selection_case_id)
             : null;
           const stale = Boolean(m.payload?.data_stale) || m.content.startsWith("⚠️ 数据可能过期");
+          const staleReason =
+            typeof m.payload?.data_stale_reason === "string"
+              ? String(m.payload.data_stale_reason)
+              : null;
+          const asofBadge =
+            typeof m.payload?.data_asof_badge === "string"
+              ? String(m.payload.data_asof_badge)
+              : null;
           const demoData = Boolean(m.payload?.demo_data);
           const untested = showUntestedBadge(m);
           const citations = Array.isArray(m.payload?.citations)
@@ -162,7 +170,16 @@ export function MessagePane({
                 ) : null}
                 {stale ? (
                   <div className="mb-2">
-                    <Banner tone="warn">数据可能过期</Banner>
+                    <Banner tone="warn">
+                      数据可能过期
+                      {staleReason ? `：${staleReason}` : ""}
+                    </Banner>
+                  </div>
+                ) : asofBadge ? (
+                  <div className="mb-2">
+                    <Badge tone="muted" title="非交易时段，引用最近收盘数据">
+                      {asofBadge}
+                    </Badge>
                   </div>
                 ) : null}
                 <div className="mb-1 flex flex-wrap items-center gap-2">

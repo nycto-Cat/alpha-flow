@@ -13,6 +13,7 @@ import { RolesPage } from "./pages/RolesPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { StockPage } from "./pages/StockPage";
 import { StocksPage } from "./pages/StocksPage";
+import { TagsPage } from "./pages/TagsPage";
 
 export default function App() {
   return (
@@ -30,6 +31,7 @@ export default function App() {
           <Route path="freshness" element={<FreshnessPage />} />
           <Route path="stocks" element={<StocksPage />} />
           <Route path="stock/:symbol" element={<StockPage />} />
+          <Route path="tags" element={<TagsPage />} />
           <Route path="paper" element={<PaperPage />} />
           <Route path="settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />

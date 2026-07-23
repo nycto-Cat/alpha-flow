@@ -24,6 +24,8 @@ class ToolResult(BaseModel):
     source: str
     data_asof: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     persist: bool = False
+    # realtime | daily | report | slow；None → check_freshness 按 daily（保守不扰民）
+    granularity: str | None = None
 
 
 ToolHandler = Callable[..., ToolResult]
@@ -289,6 +291,8 @@ except Exception:  # noqa: BLE001
 
 def run_tool(name: str, arguments: dict[str, Any]) -> ToolResult:
     sync_demo_tools()
+    from server.core.freshness_policy import apply_tool_granularity_default
+
     handler = TOOL_HANDLERS.get(name)
     if handler is None:
         hint = ""
@@ -301,7 +305,7 @@ def run_tool(name: str, arguments: dict[str, Any]) -> ToolResult:
             data_asof=_asof(),
         )
     try:
-        return handler(**arguments)
+        result = handler(**arguments)
     except TypeError as exc:
         return ToolResult(
             data={"error": str(exc), "arguments": arguments},
@@ -316,6 +320,7 @@ def run_tool(name: str, arguments: dict[str, Any]) -> ToolResult:
             source="alphaflow.tools",
             data_asof=_asof(),
         )
+    return apply_tool_granularity_default(name, result)
 
 
 def summarize_for_llm(result: ToolResult, *, max_chars: int = 1200) -> str:

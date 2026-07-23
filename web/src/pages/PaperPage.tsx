@@ -93,7 +93,7 @@ export function PaperPage() {
   };
 
   return (
-    <div className="mx-auto max-w-5xl space-y-5">
+    <div className="w-full space-y-5">
       <div className="flex items-end justify-between gap-3">
         <div>
           <h1 className="text-page font-semibold text-ink">模拟盘持仓</h1>

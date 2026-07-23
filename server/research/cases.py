@@ -198,3 +198,46 @@ async def cases_for_backtest(db: AsyncSession, backtest_id: str) -> list[dict[st
     q = select(SelectionCase).where(SelectionCase.backtest_id == backtest_id)
     rows = (await db.execute(q)).scalars().all()
     return [case_to_dict(r) for r in rows]
+
+
+async def factor_hit_stats() -> dict[str, Any]:
+    """Aggregate SelectionCase ↔ AnalysisCard.review_result hit rates by factor_id."""
+    factory = get_session_factory()
+    async with factory() as db:
+        cases = (await db.execute(select(SelectionCase).limit(500))).scalars().all()
+        stats: dict[str, dict[str, Any]] = {}
+        for case in cases:
+            fids = list(case.factor_ids or [])
+            if not fids:
+                continue
+            # Prefer linked evidence cards' review_result
+            hits = 0
+            reviewed = 0
+            for cid in case.evidence_card_ids or []:
+                card = await db.get(AnalysisCard, cid)
+                if card is None or not card.review_result:
+                    continue
+                reviewed += 1
+                if bool((card.review_result or {}).get("hit")):
+                    hits += 1
+            # Fallback: case meta review
+            if reviewed == 0 and isinstance(case.meta, dict) and case.meta.get("review"):
+                reviewed = 1
+                hits = 1 if case.meta["review"].get("hit") else 0
+            for fid in fids:
+                bucket = stats.setdefault(
+                    fid,
+                    {"factor_id": fid, "cases": 0, "reviewed": 0, "hits": 0, "hit_rate": 0.0},
+                )
+                bucket["cases"] += 1
+                bucket["reviewed"] += reviewed
+                bucket["hits"] += hits
+        # enrich names
+        items: list[dict[str, Any]] = []
+        for fid, b in stats.items():
+            f = await db.get(Factor, fid)
+            b["factor_name"] = f.name if f else fid
+            b["hit_rate"] = round(b["hits"] / b["reviewed"], 4) if b["reviewed"] else None
+            items.append(b)
+        items.sort(key=lambda x: (-(x["cases"]), x["factor_id"]))
+        return {"items": items, "count": len(items)}

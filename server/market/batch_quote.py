@@ -125,4 +125,5 @@ def batch_query_quote(symbols: list[str] | str | None = None, **extra: Any) -> T
         summary=summary,
         source="alphaflow.batch_query_quote",
         data_asof=asof,
+        granularity="realtime",
     )
