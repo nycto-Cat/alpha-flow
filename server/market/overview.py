@@ -88,6 +88,17 @@ def _enrich_kline(kline_tr: ToolResult) -> dict[str, Any]:
     base = _wrap(kline_tr, fallback_source="akshare.kline")
     data = dict(base.get("data") or {})
     bars = list(data.get("bars") or [])
+    period = str(data.get("period") or base.get("period") or "day").lower()
+    if period in {"minute", "minute5d"}:
+        # Intraday — no MA/MACD overlay; preserve prev_close / avg for MinuteChart
+        base["indicators"] = {
+            "ok": False,
+            "skipped": True,
+            "reason": "minute_chart",
+            "source": base.get("source"),
+            "data_asof": base.get("data_asof"),
+        }
+        return base
     if not bars:
         base["indicators"] = {"ok": False, "error": base.get("error") or "no bars"}
         return base

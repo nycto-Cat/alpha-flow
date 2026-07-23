@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import ReactECharts from "echarts-for-react";
+import { MinuteChart } from "../components/charts/MinuteChart";
 import {
   Badge,
   Button,
@@ -413,17 +414,34 @@ export function StockPage() {
     low: number;
     high: number;
     volume: number;
+    avg?: number | null;
+    time?: string | null;
   }>;
   const kdata = ov?.kline?.data as
     | {
         ma5?: (number | null)[];
         ma10?: (number | null)[];
         ma20?: (number | null)[];
+        prev_close?: number | null;
       }
     | undefined;
   const series = ov?.indicators?.series || ov?.kline?.indicators;
+  const isMinute = klinePeriod === "minute" || klinePeriod === "minute5d";
+  const dataPeriod = String(
+    (ov?.kline?.data as { period?: string } | undefined)?.period ||
+      (ov?.kline as { period?: string } | undefined)?.period ||
+      "",
+  ).toLowerCase();
+  const minuteDataReady =
+    isMinute &&
+    dataPeriod === klinePeriod &&
+    ((ov?.kline?.source || "").includes("minute") || bars.some((b) => String(b.date).includes(":")));
+  const minutePrevClose =
+    (typeof kdata?.prev_close === "number" ? kdata.prev_close : null) ??
+    (typeof q.prev_close === "number" ? (q.prev_close as number) : null);
 
   const candleOption = useMemo(() => {
+    if (isMinute) return null;
     const dates = bars.map((b) => b.date);
     const ohlc = bars.map((b) => [b.open, b.close, b.low, b.high]);
     const vols = bars.map((b) => b.volume);
@@ -536,7 +554,7 @@ export function StockPage() {
         },
       ],
     };
-  }, [bars, kdata, tokens, themeId]);
+  }, [bars, kdata, tokens, themeId, isMinute]);
 
   const macdOption = useMemo(() => {
     const m = series?.macd;
@@ -893,7 +911,11 @@ export function StockPage() {
           {/* K-line */}
           <Card className="hover:border-line">
             <CardHeader
-              title={`${PERIODS.find((p) => p.id === klinePeriod)?.label || "K线"} · MA5/10/20`}
+              title={
+                isMinute
+                  ? `${PERIODS.find((p) => p.id === klinePeriod)?.label || "分时"}`
+                  : `${PERIODS.find((p) => p.id === klinePeriod)?.label || "K线"} · MA5/10/20`
+              }
               subtitle={ov?.kline?.source || "query_kline"}
               action={
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -906,41 +928,62 @@ export function StockPage() {
                           "border-l border-line px-2 py-0.5 first:border-l-0",
                           klinePeriod === p.id ? "bg-elevated text-accent" : "text-muted",
                         ].join(" ")}
-                        onClick={() => setKlinePeriod(p.id)}
+                        onClick={() => {
+                          setKlinePeriod(p.id);
+                          if (p.id === "minute" || p.id === "minute5d") {
+                            setKlineSource("live");
+                          }
+                        }}
                       >
                         {p.label}
                       </button>
                     ))}
                   </div>
-                  <div className="flex overflow-hidden rounded-[6px] border border-line text-[11px]">
-                    <button
-                      type="button"
-                      className={[
-                        "px-2 py-0.5",
-                        klineSource === "live" ? "bg-elevated text-accent" : "text-muted",
-                      ].join(" ")}
-                      onClick={() => setKlineSource("live")}
-                    >
-                      实时源
-                    </button>
-                    <button
-                      type="button"
-                      className={[
-                        "border-l border-line px-2 py-0.5",
-                        klineSource === "qlib" ? "bg-elevated text-accent" : "text-muted",
-                      ].join(" ")}
-                      title="使用本地 Qlib 二进制（断网可用）"
-                      onClick={() => setKlineSource("qlib")}
-                    >
-                      qlib 本地
-                    </button>
-                  </div>
+                  {!isMinute ? (
+                    <div className="flex overflow-hidden rounded-[6px] border border-line text-[11px]">
+                      <button
+                        type="button"
+                        className={[
+                          "px-2 py-0.5",
+                          klineSource === "live" ? "bg-elevated text-accent" : "text-muted",
+                        ].join(" ")}
+                        onClick={() => setKlineSource("live")}
+                      >
+                        实时源
+                      </button>
+                      <button
+                        type="button"
+                        className={[
+                          "border-l border-line px-2 py-0.5",
+                          klineSource === "qlib" ? "bg-elevated text-accent" : "text-muted",
+                        ].join(" ")}
+                        title="使用本地 Qlib 二进制（断网可用）"
+                        onClick={() => setKlineSource("qlib")}
+                      >
+                        qlib 本地
+                      </button>
+                    </div>
+                  ) : null}
                   <SourceBadge source={ov?.kline?.source} />
                   <Badge tone="muted">{formatDataAsOf(ov?.kline?.data_asof)}</Badge>
                 </div>
               }
             />
-            {bars.length === 0 ? (
+            {isMinute && !minuteDataReady ? (
+              <EmptyBlock
+                hint={
+                  loading
+                    ? klinePeriod === "minute5d"
+                      ? "五日分时加载中…"
+                      : "分时加载中…"
+                    : ov?.kline?.error
+                      ? String(ov.kline.error)
+                      : klinePeriod === "minute5d"
+                        ? "五日分时暂无数据"
+                        : "分时暂无数据"
+                }
+              />
+            ) : bars.length === 0 ? (
               <EmptyBlock
                 hint={
                   ov?.kline?.error
@@ -950,6 +993,16 @@ export function StockPage() {
                       : "K 线暂无数据"
                 }
               />
+            ) : isMinute ? (
+              <div className="px-2 pb-2">
+                <MinuteChart
+                  bars={bars}
+                  prevClose={minutePrevClose}
+                  mode={klinePeriod === "minute5d" ? "minute5d" : "minute"}
+                  height={360}
+                  dataAsOf={ov?.kline?.data_asof}
+                />
+              </div>
             ) : (
               <div className="px-2 pb-2">
                 <ReactECharts option={candleOption} style={{ height: 360 }} opts={{ renderer: "canvas" }} />
@@ -957,7 +1010,9 @@ export function StockPage() {
             )}
           </Card>
 
-          {/* Indicators */}
+          {/* Indicators — daily+ only */}
+          {!isMinute ? (
+          <>
           <div className="grid gap-4 lg:grid-cols-3">
             <IndCard
               title="MACD"
@@ -1012,6 +1067,8 @@ export function StockPage() {
               empty={!cciOption}
             />
           </div>
+          </>
+          ) : null}
 
           {/* Fundamentals */}
           <Card className="hover:border-line">

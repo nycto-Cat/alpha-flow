@@ -596,15 +596,84 @@ def fetch_kline_sina(symbol: str, start_s: str, end_s: str, adjust: str) -> list
     return _normalize_bars(df)
 
 
+def _fetch_em_mainfina_df(em_symbol: str) -> pd.DataFrame:
+    """东财 RPT_F10_FINANCE_MAINFINADATA — guard null `result` (akshare crashes)."""
+    url = "https://datacenter.eastmoney.com/securities/api/data/get"
+    params = {
+        "type": "RPT_F10_FINANCE_MAINFINADATA",
+        "sty": "APP_F10_MAINFINADATA",
+        "quoteColumns": "",
+        "filter": f'(SECUCODE="{em_symbol}")',
+        "p": "1",
+        "ps": "200",
+        "sr": "-1",
+        "st": "REPORT_DATE",
+        "source": "HSF10",
+        "client": "PC",
+    }
+    headers = {
+        **_HTTP_HEADERS,
+        "Referer": "https://emweb.securities.eastmoney.com/",
+    }
+    with httpx.Client(timeout=15.0, headers=headers, follow_redirects=True) as client:
+        r = client.get(url, params=params)
+        r.raise_for_status()
+        payload = r.json()
+    if not isinstance(payload, dict):
+        raise RuntimeError("EM financials: unexpected JSON")
+    result = payload.get("result")
+    if result is None:
+        raise RuntimeError("EM financials empty (result is null)")
+    rows = result.get("data") if isinstance(result, dict) else None
+    if not rows:
+        raise RuntimeError("EM financials empty (no data rows)")
+    return pd.DataFrame(rows)
+
+
+def _fetch_ths_abstract_df(code: str) -> pd.DataFrame:
+    """同花顺 finance.html #main JSON — guard missing node (akshare crashes on None.string)."""
+    import json
+
+    from bs4 import BeautifulSoup
+
+    url = f"https://basic.10jqka.com.cn/new/{code}/finance.html"
+    headers = {
+        **_HTTP_HEADERS,
+        "Referer": "https://basic.10jqka.com.cn/",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+        ),
+    }
+    with httpx.Client(timeout=15.0, headers=headers, follow_redirects=True) as client:
+        r = client.get(url)
+        r.raise_for_status()
+        text = r.text
+    soup = BeautifulSoup(text, features="lxml")
+    node = soup.find(name="p", attrs={"id": "main"})
+    if node is None:
+        raise RuntimeError("THS financials empty (page missing #main)")
+    data_text = node.string if node.string is not None else node.get_text()
+    if not data_text or not str(data_text).strip():
+        raise RuntimeError("THS financials empty (#main has no JSON)")
+    data_json = json.loads(str(data_text))
+    title = data_json.get("title") or []
+    report = data_json.get("report") or []
+    if not report or len(report) < 2:
+        raise RuntimeError("THS financials empty (no report table)")
+    df_index = [item[0] if isinstance(item, list) else item for item in title]
+    temp_df = pd.DataFrame(report[1:], columns=report[0], index=df_index[1:])
+    temp_df = temp_df.T
+    temp_df.reset_index(inplace=True)
+    temp_df.rename(columns={"index": "报告期"}, inplace=True)
+    temp_df.sort_values(by="报告期", ignore_index=True, inplace=True)
+    return temp_df
+
+
 def fetch_financials_em(symbol: str) -> dict[str, Any]:
     """东财财务主要指标（按报告期）— 不含市价 PE/PB。"""
-    import akshare as ak
-
     code = normalize_symbol(symbol)
-    df = ak.stock_financial_analysis_indicator_em(
-        symbol=to_em_symbol_dot(code),
-        indicator="按报告期",
-    )
+    df = _fetch_em_mainfina_df(to_em_symbol_dot(code))
     if df is None or df.empty or "REPORT_DATE" not in df.columns:
         raise RuntimeError("EM financials empty")
     row = _latest_row_by_report_date(df, "REPORT_DATE")
@@ -640,10 +709,8 @@ def fetch_financials_em(symbol: str) -> dict[str, Any]:
 
 def fetch_financials_ths(symbol: str) -> dict[str, Any]:
     """同花顺财务摘要（按报告期）— 行序常为旧→新，须按报告期排序。"""
-    import akshare as ak
-
     code = normalize_symbol(symbol)
-    df = ak.stock_financial_abstract_ths(symbol=code, indicator="按报告期")
+    df = _fetch_ths_abstract_df(code)
     if df is None or df.empty or "报告期" not in df.columns:
         raise RuntimeError("empty THS financials")
     row = _latest_row_by_report_date(df, "报告期")

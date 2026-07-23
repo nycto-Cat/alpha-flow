@@ -211,6 +211,53 @@ def is_known_index(code: str) -> bool:
         return _norm_code(code) in _STATE["indices"]
 
 
+def is_index_only(code: str) -> bool:
+    """True when code is an index and has no listed stock with the same code.
+
+    Pure indices (399001 深证成指, 399006 创业板指, …) have no corporate financials.
+    Dual-use codes (000001 平安银行 / 上证指数) remain eligible for stock financials.
+    """
+    ensure_bootstrap()
+    c = _norm_code(code)
+    if not re.fullmatch(r"\d{6}", c):
+        return False
+    with _LOCK:
+        index = _STATE["indices"].get(c)
+        stock = _STATE["stocks"].get(c)
+    if index and not stock:
+        return True
+    # SZSE index family even before registry refresh
+    if c.startswith("399") and not stock:
+        return True
+    return False
+
+
+def financials_reject_reason(symbol: str) -> str | None:
+    """If symbol cannot have stock financials, return a human-readable reason."""
+    ensure_bootstrap()
+    raw = (symbol or "").strip()
+    if not raw:
+        return "缺少股票代码"
+    if raw.lower().startswith("index:") or raw.startswith("指数:"):
+        code = _norm_code(raw.split(":", 1)[-1])
+        name = index_name(code) or code
+        return f"{code}（{name}）声明为指数，无个股财报；请换股票代码或用 query_index"
+    # Chinese index alias
+    with _LOCK:
+        for c, meta in _STATE["indices"].items():
+            aliases = [meta.get("name"), *(meta.get("aliases") or [])]
+            if raw in {a for a in aliases if a}:
+                return (
+                    f"「{raw}」是指数（{c}），无个股财报；"
+                    f"请换股票代码或用 query_index"
+                )
+    code = _norm_code(raw)
+    if is_index_only(code):
+        name = index_name(code) or code
+        return f"{code}（{name}）是指数，无个股财报；请换股票代码或用 query_index"
+    return None
+
+
 def resolve_stock(symbol: str) -> dict[str, Any]:
     """Force stock interpretation for stock tools (000688 → 国城矿业 / sz)."""
     ensure_bootstrap()

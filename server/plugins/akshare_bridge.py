@@ -242,6 +242,9 @@ def _friendly_err(exc: BaseException) -> str:
         for x in ("connection", "timed out", "timeout", "disconnected", "unreachable", "name or service")
     ):
         return f"数据源暂时不可用（网络/超时）：{msg[:160]}"
+    # Already localized / actionable — don't double-wrap
+    if any(x in msg for x in ("无个股财报", "财报三源均失败", "代码歧义", "请换股票", "请改用")):
+        return msg[:240]
     return f"数据获取失败：{msg[:200]}"
 
 
@@ -277,12 +280,19 @@ def _to_dt(val: Any) -> datetime | None:
         return datetime(int(m.group(1)), int(m.group(2)), 1, tzinfo=timezone.utc)
     if re.fullmatch(r"\d{6}", s):
         return datetime(int(s[:4]), int(s[4:6]), 1, tzinfo=timezone.utc)
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d", "%Y%m%d"):
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%Y/%m/%d", "%Y%m%d"):
         try:
-            raw = s[:19] if " " in fmt else (s[:8] if fmt == "%Y%m%d" else s[:10])
-            return datetime.strptime(raw.replace("/", "-") if fmt != "%Y%m%d" else raw, fmt).replace(
-                tzinfo=timezone.utc
-            )
+            if fmt == "%Y%m%d":
+                raw = s[:8]
+            elif " " in fmt:
+                raw = s[:19] if fmt.endswith("%S") else s[:16]
+            else:
+                raw = s[:10]
+            naive = datetime.strptime(raw.replace("/", "-") if fmt != "%Y%m%d" else raw, fmt)
+            # Market timestamps without TZ are China local
+            if " " in fmt:
+                return naive.replace(tzinfo=CN_TZ).astimezone(timezone.utc)
+            return naive.replace(tzinfo=timezone.utc)
         except ValueError:
             continue
     try:
@@ -885,27 +895,39 @@ def query_kline(
         try:
             from server.market.kline_periods import bars_for_period
 
-            bars, tag = bars_for_period(code, period)  # type: ignore[arg-type]
+            raw, tag = bars_for_period(code, period)  # type: ignore[arg-type]
+            minute_meta: dict[str, Any] = {}
+            if period in {"minute", "minute5d"} and isinstance(raw, dict):
+                bars = list(raw.get("bars") or [])
+                minute_meta = {
+                    "prev_close": raw.get("prev_close"),
+                    "session_slots": raw.get("session_slots"),
+                    "trends_total": raw.get("trends_total"),
+                }
+            else:
+                bars = list(raw or [])  # type: ignore[arg-type]
             if not bars:
                 raise RuntimeError(f"empty {period} bars for {code}")
             first, last = bars[0], bars[-1]
-            asof = ss.asof_from_bar_date(str(last.get("date") or "")[:10]) if period not in {
-                "minute",
-                "minute5d",
-            } else _now()
+            if period in {"minute", "minute5d"}:
+                asof = _to_dt(last.get("date")) or _now()
+            else:
+                asof = ss.asof_from_bar_date(str(last.get("date") or "")[:10])
             _touch("kline", asof)
+            data: dict[str, Any] = {
+                "symbol": code,
+                "prefixed": to_prefixed(code),
+                "period": period,
+                "start": first.get("date"),
+                "end": last.get("date"),
+                "adjust": adjust if period not in {"minute", "minute5d"} else "",
+                "bars": bars,
+                "bar_count": len(bars),
+                "last_close": last.get("close"),
+                **minute_meta,
+            }
             return ToolResult(
-                data={
-                    "symbol": code,
-                    "prefixed": to_prefixed(code),
-                    "period": period,
-                    "start": first.get("date"),
-                    "end": last.get("date"),
-                    "adjust": adjust if period not in {"minute", "minute5d"} else "",
-                    "bars": bars,
-                    "bar_count": len(bars),
-                    "last_close": last.get("close"),
-                },
+                data=data,
                 summary=f"{code} {period} K线 {len(bars)} 根 [{tag}]",
                 source=tag,
                 data_asof=asof,
@@ -1174,9 +1196,13 @@ def query_financials(symbol: str = "600519", **_extra: Any) -> ToolResult:
     Rejects sources whose report_date is older than the A-share disclosure calendar
     expectation; if all sources are stale, still returns the newest available row
     with report_stale=true.
+
+    Indices (e.g. 399001 深证成指) have no corporate financials — soft-fail early
+    instead of cascading EM/THS/Sina NoneType crashes.
     """
     from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 
+    from server.market import instrument_registry as ir
     from server.market import symbol_sources as ss
     from server.market.report_calendar import (
         expected_latest_report_period,
@@ -1184,6 +1210,23 @@ def query_financials(symbol: str = "600519", **_extra: Any) -> ToolResult:
         period_label,
         report_staleness,
     )
+
+    reject = ir.financials_reject_reason(symbol)
+    if reject:
+        code = normalize_symbol(symbol) or str(symbol).strip()
+        logger.info("financials reject index/non-stock %s: %s", code, reject)
+        return ToolResult(
+            data={
+                "ok": False,
+                "error": reject,
+                "symbol": code,
+                "reason": "index_no_financials",
+            },
+            summary=reject,
+            source="akshare.financials.n/a",
+            data_asof=_now(),
+            granularity="report",
+        )
 
     code = normalize_symbol(symbol)
 
@@ -1363,7 +1406,10 @@ def query_financials(symbol: str = "600519", **_extra: Any) -> ToolResult:
             )
 
         detail = "; ".join(f"{k}: {v}" for k, v in errors.items()) or "no source"
-        raise RuntimeError(f"all financial sources failed ({detail})")
+        raise RuntimeError(
+            f"{code} 财报三源均失败（{detail}）。"
+            "若目标是指数请改用 query_index；个股可稍后重试。"
+        )
     except Exception as exc:  # noqa: BLE001
         return _err_result("financials", f"akshare.financials.{code}", exc, symbol=code)
 
