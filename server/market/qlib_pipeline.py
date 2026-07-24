@@ -116,7 +116,13 @@ def _with_backoff(fn: Callable[[], Any], *, retries: int = 4, label: str = "") -
             if i >= retries - 1 or not _is_retryable(exc):
                 raise
             sleep_s = delay + random.uniform(0, 0.4)
-            logger.info("backoff %s attempt=%d sleep=%.1fs err=%s", label, i + 1, sleep_s, exc)
+            logger.warning(
+                "backoff %s attempt=%d sleep=%.1fs err=%s",
+                label,
+                i + 1,
+                sleep_s,
+                exc,
+            )
             time.sleep(sleep_s)
             delay *= 2
     assert last is not None
