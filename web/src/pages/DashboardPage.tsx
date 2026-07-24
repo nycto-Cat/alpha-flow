@@ -63,6 +63,12 @@ export function DashboardPage() {
   const [quotes, setQuotes] = useState<Record<string, Quote>>({});
   const [anyDemo, setAnyDemo] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [predictions, setPredictions] = useState<{
+    items: any[];
+    prediction_date: string | null;
+    target_date: string | null;
+    disclaimer?: string;
+  } | null>(null);
 
   const loadQuotes = useCallback(async (rows: WatchRow[]) => {
     if (rows.length === 0) {
@@ -95,7 +101,7 @@ export function DashboardPage() {
   }, []);
 
   const refresh = useCallback(async () => {
-    const [s, p, w] = await Promise.all([
+    const [s, p, w, pred] = await Promise.all([
       fetch("/api/dashboard/summary").then((r) => {
         if (!r.ok) throw new Error(r.statusText);
         return r.json();
@@ -108,9 +114,11 @@ export function DashboardPage() {
         if (!r.ok) throw new Error(r.statusText);
         return r.json();
       }),
+      fetch("/api/predictions/latest").then((r) => (r.ok ? r.json() : null)).catch(() => null),
     ]);
     setSummary(s);
     setTimeline(p.items || []);
+    setPredictions(pred);
     const rows = (w.watchlist || []) as WatchRow[];
     setWatchlist(rows);
     await loadQuotes(rows);
@@ -262,6 +270,59 @@ export function DashboardPage() {
             <p className="mt-2 truncate text-[12px] text-muted">{card.hint}</p>
           </div>
         ))}
+      </div>
+
+      <div className="rounded-[8px] border border-line bg-panel p-4">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-[13px] font-semibold uppercase tracking-[0.05em] text-muted">
+            明日预测清单
+          </h2>
+          <Link className="text-[12px] text-accent" to="/research">
+            预测战绩
+          </Link>
+        </div>
+        <p className="mt-1 text-[11px] text-muted">
+          {predictions?.prediction_date
+            ? `预测日 ${predictions.prediction_date} → 目标 ${predictions.target_date || "—"} · 模型预测仅供参考`
+            : "等待 19:00「T+1 预测」任务；qlib 未更新时会跳过并告警"}
+        </p>
+        {(predictions?.items || []).length === 0 ? (
+          <p className="mt-3 text-[13px] text-muted">暂无明日预测</p>
+        ) : (
+          <div className="mt-3 overflow-x-auto">
+            <Table>
+              <THead>
+                <TR>
+                  <TH>方向</TH>
+                  <TH>代码</TH>
+                  <TH className="text-right">分数</TH>
+                  <TH>主要贡献因子</TH>
+                </TR>
+              </THead>
+              <TBody>
+                {(predictions?.items || []).slice(0, 30).map((it: any) => (
+                  <TR key={it.id}>
+                    <TD>
+                      <Badge tone={it.side === "long" ? "up" : "down"}>
+                        {it.view || it.side}
+                      </Badge>
+                    </TD>
+                    <TD className="font-num text-accent">{it.symbol}</TD>
+                    <TD className="text-right font-num">
+                      {it.score == null ? "—" : Number(it.score).toFixed(3)}
+                    </TD>
+                    <TD className="text-[12px] text-muted">
+                      {(it.contributions || [])
+                        .slice(0, 3)
+                        .map((c: any) => `${c.name}(${Number(c.contrib).toFixed(2)})`)
+                        .join(" · ") || "—"}
+                    </TD>
+                  </TR>
+                ))}
+              </TBody>
+            </Table>
+          </div>
+        )}
       </div>
 
       <div className="grid gap-4 lg:grid-cols-3">

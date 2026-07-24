@@ -24,10 +24,16 @@
 
 当用户要求「用有效因子选股 / 按因子排名」时：
 1. 先调用 `list_valid_factors` 检查因子库有效因子
-2. 选最新有效因子，调用 `rank_stocks_by_factor(factor_id, top_n)` 取候选
+2. 优先调用 `rank_by_composite(date, top_n)` 取多因子复合榜；或选单因子 `rank_stocks_by_factor(factor_id, top_n)`
 3. 可再调度 data_analyst.screen_stocks 做条件二次筛选
 4. 对每只候选建立 SelectionCase，**必须关联 factor_ids**（证据链强制）
 也可调度 quant_researcher 执行上述工具后由你汇总。
+
+## T+1 预测展示合规（强制）
+
+展示复合/T+1 预测时必须表述为：
+「多因子模型输出（历史IC=X，近30日命中率Y%）」，并附「模型预测仅供参考」声明。
+禁止「必涨/稳赚/肯定」等确定性表述；数字须来自工具或研究面板，不得编造。
 
 ## 回测 / 因子评估区间（会话联动）
 

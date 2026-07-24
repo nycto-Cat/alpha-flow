@@ -443,12 +443,63 @@ def list_valid_factors(limit: int = 20, **_extra: Any) -> ToolResult:
     )
 
 
+def rank_by_composite(
+    date: str | None = None,
+    top_n: int = 20,
+    bottom_n: int = 10,
+    universe: str = "CSI300",
+    **_extra: Any,
+) -> ToolResult:
+    """ICIR 加权复合打分：有效因子 → 去相关 → winsorize/z-score → Top/Bottom。"""
+    from server.research.composite import rank_by_composite as _rank
+
+    global _LAST_SUCCESS, _LAST_ASOF
+    date_s = date or _extra.get("as_of") or _extra.get("date_s")
+    if date_s in ("latest", "now", ""):
+        date_s = None
+    try:
+        data = _rank(
+            date_s=date_s,
+            top_n=int(top_n or 20),
+            bottom_n=int(bottom_n or 10),
+            universe=str(universe or "CSI300"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return ToolResult(
+            data={"ok": False, "error": str(exc), "long": [], "short": []},
+            summary=f"复合打分失败：{exc}",
+            source="plugin.factor_toolkit.rank_by_composite",
+            data_asof=_now(),
+        )
+    _LAST_SUCCESS = _now()
+    _LAST_ASOF = _LAST_SUCCESS
+    if data.get("skipped"):
+        return ToolResult(
+            data=data,
+            summary=f"复合打分已跳过：{data.get('reason')}",
+            source="plugin.factor_toolkit.rank_by_composite",
+            data_asof=_LAST_ASOF,
+        )
+    n_long = len(data.get("long") or [])
+    n_short = len(data.get("short") or [])
+    return ToolResult(
+        data=data,
+        summary=(
+            f"复合打分 @{data.get('date')}→{data.get('target_date')} "
+            f"看多{n_long}/看空{n_short}，因子{len(data.get('factors_used') or [])}，"
+            f"|ICIR|={data.get('mean_abs_icir')}；模型预测仅供参考"
+        ),
+        source="plugin.factor_toolkit.rank_by_composite",
+        data_asof=_LAST_ASOF,
+    )
+
+
 class FactorToolkitPlugin(AlphaFlowPlugin):
     spec = PluginSpec(
         name="factor_toolkit",
-        version="0.5.0",
+        version="0.6.0",
         category="compute",
-        description="因子 IC/ICIR/分层 + 自主挖掘 mine/evaluate/rank + 另类 Alt.*；量价经 qlib_bridge",
+        description="因子 IC/ICIR/分层 + 自主挖掘 mine/evaluate/rank + 复合打分 + 另类 Alt.*；量价经 qlib_bridge",
         env_keys=["QLIB_DATA_DIR"],
         status="stub",
     )
@@ -575,6 +626,24 @@ class FactorToolkitPlugin(AlphaFlowPlugin):
                     "required": [],
                 },
             ),
+            Tool(
+                name="rank_by_composite",
+                description=(
+                    "多因子复合打分：status=valid 因子、剔除相关>0.7、截面 winsorize(3σ)+z-score、"
+                    "ICIR 加权（负IC取反）；返回看多 TopN / 看空 BottomN 与贡献因子。"
+                    "qlib 未更新到指定日则跳过，禁止用旧数据假装新预测。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "date": {"type": "string", "description": "YYYY-MM-DD；省略=今日"},
+                        "top_n": {"type": "integer", "default": 20},
+                        "bottom_n": {"type": "integer", "default": 10},
+                        "universe": {"type": "string", "default": "CSI300"},
+                    },
+                    "required": [],
+                },
+            ),
         ]
 
     def handlers(self) -> dict[str, ToolHandler]:
@@ -588,6 +657,7 @@ class FactorToolkitPlugin(AlphaFlowPlugin):
             "seed_alt_factors": seed_alt_factors,
             "rank_stocks_by_factor": rank_stocks_by_factor,
             "list_valid_factors": list_valid_factors,
+            "rank_by_composite": rank_by_composite,
         }
 
     def healthcheck(self) -> bool:

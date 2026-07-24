@@ -162,6 +162,28 @@ def judge_verdict(view: str | ViewKind, pct: float) -> tuple[Verdict, bool | Non
     )
 
 
+def judge_t1_direction(view: str | ViewKind, next_day_ret: float) -> tuple[Verdict, bool | None, str]:
+    """Horizon=1 direction hit: 看多且次日涨>0；看空且次日跌<0."""
+    kind: ViewKind = view if view in ("bull", "bear", "neutral") else normalize_view(str(view))
+    pct_pct = next_day_ret * 100.0
+    if kind == "bull":
+        if next_day_ret > 0:
+            return "hit", True, f"T+1看多：次日涨幅 {pct_pct:+.2f}% > 0，方向命中"
+        if next_day_ret < 0:
+            return "miss", False, f"T+1看多：次日涨幅 {pct_pct:+.2f}% < 0，方向未命中"
+        return "neutral_unverified", None, f"T+1看多：次日涨幅为 0，中性未验证"
+    if kind == "bear":
+        if next_day_ret < 0:
+            return "hit", True, f"T+1看空：次日涨幅 {pct_pct:+.2f}% < 0，方向命中"
+        if next_day_ret > 0:
+            return "miss", False, f"T+1看空：次日涨幅 {pct_pct:+.2f}% > 0，方向未命中"
+        return "neutral_unverified", None, f"T+1看空：次日涨幅为 0，中性未验证"
+    # neutral predictions rare for T+1 board
+    if abs(next_day_ret) < HIT_THRESHOLD:
+        return "hit", True, f"T+1中性：|次日涨幅| {abs(pct_pct):.2f}% < 2%"
+    return "miss", False, f"T+1中性：|次日涨幅| {abs(pct_pct):.2f}% ≥ 2%"
+
+
 def build_review_result(
     *,
     view: str,
@@ -171,11 +193,16 @@ def build_review_result(
     review_price: float,
     review_date: date,
     reviewed_at: datetime | None = None,
+    horizon: int | None = None,
+    score: float | None = None,
 ) -> dict[str, Any]:
     pct = pct_change(baseline_price, review_price)
-    verdict, hit, reason = judge_verdict(view, pct)
+    if horizon == 1:
+        verdict, hit, reason = judge_t1_direction(view, pct)
+    else:
+        verdict, hit, reason = judge_verdict(view, pct)
     now = reviewed_at or datetime.now(timezone.utc)
-    return {
+    out: dict[str, Any] = {
         "hit": hit,
         "verdict": verdict,
         "reason": reason,
@@ -189,10 +216,14 @@ def build_review_result(
         "review_source": "stock_daily.close",
         "view": view,
         "view_kind": normalize_view(view),
-        "threshold": HIT_THRESHOLD,
+        "threshold": HIT_THRESHOLD if horizon != 1 else 0.0,
+        "horizon": horizon,
         "reviewed_at": now.isoformat(),
         "note": reason,
     }
+    if score is not None:
+        out["prediction_score"] = float(score)
+    return out
 
 
 def to_date(val: Any) -> date | None:

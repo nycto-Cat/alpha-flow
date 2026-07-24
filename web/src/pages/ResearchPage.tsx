@@ -10,12 +10,13 @@ import { accentAlpha, useThemeTokens } from "../styles/tokens";
 import { ReEvalDrawer } from "./research/ReEvalDrawer";
 import { RunBacktestDrawer } from "./research/RunBacktestDrawer";
 
-type TabId = "cases" | "factors" | "backtests";
+type TabId = "cases" | "factors" | "backtests" | "predictions";
 
 const TABS: { id: TabId; label: string }[] = [
   { id: "cases", label: "选股案例" },
   { id: "factors", label: "因子库" },
   { id: "backtests", label: "回测中心" },
+  { id: "predictions", label: "预测战绩" },
 ];
 
 type Completeness = {
@@ -64,7 +65,7 @@ export function ResearchPage({
         <div>
           <h1 className="text-page font-semibold text-ink">研究验证</h1>
           <p className="mt-1 text-[13px] text-muted">
-            选股证据链 · 因子 IC/ICIR/分层 · 回测净值与成交 · 与风控门禁联动
+            选股证据链 · 因子 IC/ICIR/分层 · 回测净值 · T+1 预测战绩 · 与风控门禁联动
           </p>
         </div>
         <div className="flex flex-wrap gap-1 rounded-[8px] border border-line bg-panel p-1">
@@ -104,6 +105,7 @@ export function ResearchPage({
         ) : null}
         {tab === "factors" ? <FactorsTab onError={setError} /> : null}
         {tab === "backtests" ? <BacktestsTab onError={setError} /> : null}
+        {tab === "predictions" ? <PredictionsTab onError={setError} /> : null}
       </div>
     </div>
   );
@@ -1304,6 +1306,265 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
         initialExpression={selected?.expression || selected?.factors?.[0]?.formula || undefined}
         initialName={selected?.name}
       />
+    </div>
+  );
+}
+
+function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
+  const { tokens } = useThemeTokens();
+  const [stats, setStats] = useState<any | null>(null);
+  const [latest, setLatest] = useState<any | null>(null);
+  const [running, setRunning] = useState(false);
+
+  const load = useCallback(() => {
+    return Promise.all([
+      fetch("/api/predictions/stats?days=30").then((r) => {
+        if (!r.ok) throw new Error(r.statusText);
+        return r.json();
+      }),
+      fetch("/api/predictions/latest").then((r) => {
+        if (!r.ok) throw new Error(r.statusText);
+        return r.json();
+      }),
+    ]).then(([s, l]) => {
+      setStats(s);
+      setLatest(l);
+    });
+  }, []);
+
+  useEffect(() => {
+    void load().catch((e: Error) => onError(e.message));
+  }, [load, onError]);
+
+  const hitOption = useMemo(() => {
+    const curve = stats?.hit_curve || [];
+    return {
+      backgroundColor: "transparent",
+      grid: { left: 40, right: 16, top: 24, bottom: 28 },
+      tooltip: { trigger: "axis" },
+      xAxis: {
+        type: "category",
+        data: curve.map((d: any) => d.date),
+        axisLabel: { color: tokens.text.muted, fontSize: 10 },
+      },
+      yAxis: {
+        type: "value",
+        min: 0,
+        max: 1,
+        axisLabel: {
+          color: tokens.text.muted,
+          formatter: (v: number) => `${(v * 100).toFixed(0)}%`,
+        },
+        splitLine: { lineStyle: { color: tokens.border.line } },
+      },
+      series: [
+        {
+          name: "命中率",
+          type: "line",
+          smooth: true,
+          data: curve.map((d: any) => d.hit_rate),
+          itemStyle: { color: tokens.accent },
+          areaStyle: { color: accentAlpha(tokens, 0.12) },
+        },
+      ],
+    };
+  }, [stats, tokens]);
+
+  const icOption = useMemo(() => {
+    const bars = stats?.ic_bars || [];
+    return {
+      backgroundColor: "transparent",
+      grid: { left: 40, right: 16, top: 24, bottom: 28 },
+      tooltip: { trigger: "axis" },
+      xAxis: {
+        type: "category",
+        data: bars.map((d: any) => d.date),
+        axisLabel: { color: tokens.text.muted, fontSize: 10 },
+      },
+      yAxis: {
+        type: "value",
+        axisLabel: { color: tokens.text.muted },
+        splitLine: { lineStyle: { color: tokens.border.line } },
+      },
+      series: [
+        {
+          name: "预测IC",
+          type: "bar",
+          data: (bars as any[]).map((d) => ({
+            value: d.prediction_ic,
+            itemStyle: {
+              color: (d.prediction_ic ?? 0) >= 0 ? tokens.up : tokens.down,
+            },
+          })),
+        },
+      ],
+    };
+  }, [stats, tokens]);
+
+  const excessOption = useMemo(() => {
+    const curve = stats?.excess_curve || [];
+    return {
+      backgroundColor: "transparent",
+      grid: { left: 48, right: 16, top: 24, bottom: 28 },
+      tooltip: { trigger: "axis" },
+      xAxis: {
+        type: "category",
+        data: curve.map((d: any) => d.date),
+        axisLabel: { color: tokens.text.muted, fontSize: 10 },
+      },
+      yAxis: {
+        type: "value",
+        axisLabel: {
+          color: tokens.text.muted,
+          formatter: (v: number) => `${(v * 100).toFixed(1)}%`,
+        },
+        splitLine: { lineStyle: { color: tokens.border.line } },
+      },
+      series: [
+        {
+          name: "累计超额",
+          type: "line",
+          smooth: true,
+          data: curve.map((d: any) => d.cum_excess),
+          itemStyle: { color: tokens.accent },
+        },
+      ],
+    };
+  }, [stats, tokens]);
+
+  const runNow = async () => {
+    setRunning(true);
+    try {
+      const res = await fetch("/api/predictions/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const data = await res.json();
+      if (data.skipped) {
+        onError(data.reason || "预测已跳过");
+      } else {
+        onError(null);
+      }
+      await load();
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const items = latest?.items || [];
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2 className="text-[15px] font-semibold text-ink">预测战绩</h2>
+          <p className="mt-1 text-[12px] text-muted">
+            近30日方向命中率 · 每日预测IC（Spearman）· Top20 vs 沪深300 累计超额 · 模型预测仅供参考
+          </p>
+        </div>
+        <Button variant="secondary" size="sm" disabled={running} onClick={() => void runNow()}>
+          {running ? "生成中…" : "立即生成 T+1"}
+        </Button>
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-3">
+        <article className="rounded-[8px] border border-line bg-panel px-4 py-3">
+          <p className="text-[11px] text-muted">近窗命中率</p>
+          <p className="font-num mt-1 text-[24px] text-ink">
+            {stats?.overall_hit_rate == null
+              ? "—"
+              : `${(stats.overall_hit_rate * 100).toFixed(0)}%`}
+          </p>
+          <p className="text-[11px] text-muted">
+            {stats?.overall_hits ?? 0}/{stats?.overall_reviewed ?? 0} 可判定
+          </p>
+        </article>
+        <article className="rounded-[8px] border border-line bg-panel px-4 py-3">
+          <p className="text-[11px] text-muted">历史平均 |ICIR|</p>
+          <p className="font-num mt-1 text-[24px] text-ink">
+            {stats?.mean_abs_icir == null ? "—" : Number(stats.mean_abs_icir).toFixed(3)}
+          </p>
+          <p className="text-[11px] text-muted">复合权重来源</p>
+        </article>
+        <article className="rounded-[8px] border border-line bg-panel px-4 py-3">
+          <p className="text-[11px] text-muted">最新预测日</p>
+          <p className="font-num mt-1 text-[20px] text-ink">{latest?.prediction_date || "—"}</p>
+          <p className="text-[11px] text-muted">目标日 {latest?.target_date || "—"} · {latest?.count || 0} 只</p>
+        </article>
+      </div>
+
+      <div className="grid gap-4 lg:grid-cols-3">
+        <Card>
+          <div className="border-b border-line px-4 py-2 text-[12px] text-muted">命中率曲线</div>
+          <ReactECharts option={hitOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
+        </Card>
+        <Card>
+          <div className="border-b border-line px-4 py-2 text-[12px] text-muted">每日预测 IC</div>
+          <ReactECharts option={icOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
+        </Card>
+        <Card>
+          <div className="border-b border-line px-4 py-2 text-[12px] text-muted">累计超额（Top20−沪深300）</div>
+          <ReactECharts option={excessOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
+        </Card>
+      </div>
+
+      <Card>
+        <div className="border-b border-line px-4 py-2 text-[12px] text-muted">
+          明日预测清单 · {latest?.disclaimer || "模型预测仅供参考"}
+        </div>
+        {items.length === 0 ? (
+          <p className="px-4 py-8 text-center text-[13px] text-muted">
+            暂无预测。等待 19:00「T+1 预测」任务，或点「立即生成」。
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <Table>
+              <THead>
+                <TR>
+                  <TH>方向</TH>
+                  <TH>代码</TH>
+                  <TH className="text-right">分数</TH>
+                  <TH>贡献因子 Top3</TH>
+                  <TH>回检</TH>
+                </TR>
+              </THead>
+              <TBody>
+                {items.map((it: any) => (
+                  <TR key={it.id}>
+                    <TD>
+                      <Badge tone={it.side === "long" ? "up" : "down"}>
+                        {it.view || it.side}
+                      </Badge>
+                    </TD>
+                    <TD className="font-num text-accent">{it.symbol}</TD>
+                    <TD className="text-right font-num">
+                      {it.score == null ? "—" : Number(it.score).toFixed(3)}
+                    </TD>
+                    <TD className="text-[12px] text-muted">
+                      {(it.contributions || [])
+                        .slice(0, 3)
+                        .map((c: any) => `${c.name}(${Number(c.contrib).toFixed(2)})`)
+                        .join(" · ") || "—"}
+                    </TD>
+                    <TD>
+                      {it.hit === true ? (
+                        <Badge tone="up">命中</Badge>
+                      ) : it.hit === false ? (
+                        <Badge tone="down">未中</Badge>
+                      ) : (
+                        <span className="text-[11px] text-muted">待回检</span>
+                      )}
+                    </TD>
+                  </TR>
+                ))}
+              </TBody>
+            </Table>
+          </div>
+        )}
+      </Card>
     </div>
   );
 }

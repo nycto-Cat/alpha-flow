@@ -1,0 +1,482 @@
+"""Composite factor scoring for T+1 prediction.
+
+Pipeline:
+  valid factors → drop corr>0.7 redundancy → per-factor cross-section
+  winsorize(3σ) + z-score → ICIR-weighted sum (flip if IC<0) → rank.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+from uuid import uuid4
+
+import numpy as np
+
+from server.plugins.qlib_bridge import calendar_coverage, ensure_qlib_init
+
+logger = logging.getLogger(__name__)
+
+CORR_DROP_THRESHOLD = 0.7
+WINSOR_SIGMA = 3.0
+ICIR_LOOKBACK_HINT = 60  # documented window; weights from latest FactorEvaluation
+TOP_LONG = 20
+TOP_SHORT = 10
+PRED_KIND = "t1_prediction"
+
+
+def _to_a_code(instrument: str) -> str:
+    s = str(instrument or "").upper().replace("SH", "").replace("SZ", "").replace("BJ", "")
+    m = re.search(r"(\d{6})", s)
+    return m.group(1) if m else s
+
+
+def winsorize_zscore(raw: dict[str, float], *, sigma: float = WINSOR_SIGMA) -> dict[str, float]:
+    """Cross-section winsorize at ±sigma·std then z-score. Empty → {}."""
+    if not raw:
+        return {}
+    syms = list(raw.keys())
+    arr = np.array([raw[s] for s in syms], dtype=float)
+    if len(arr) < 3:
+        mu = float(np.nanmean(arr))
+        sd = float(np.nanstd(arr, ddof=0)) or 1.0
+        return {s: float((raw[s] - mu) / sd) for s in syms}
+    mu = float(np.nanmean(arr))
+    sd = float(np.nanstd(arr, ddof=0))
+    if sd < 1e-12:
+        return {s: 0.0 for s in syms}
+    lo, hi = mu - sigma * sd, mu + sigma * sd
+    clipped = np.clip(arr, lo, hi)
+    mu2 = float(np.nanmean(clipped))
+    sd2 = float(np.nanstd(clipped, ddof=0)) or 1.0
+    return {s: float((clipped[i] - mu2) / sd2) for i, s in enumerate(syms)}
+
+
+def _pearson(a: dict[str, float], b: dict[str, float]) -> float:
+    keys = sorted(set(a) & set(b))
+    if len(keys) < 5:
+        return 0.0
+    xa = np.array([a[k] for k in keys], dtype=float)
+    xb = np.array([b[k] for k in keys], dtype=float)
+    if np.nanstd(xa) < 1e-12 or np.nanstd(xb) < 1e-12:
+        return 0.0
+    return float(np.corrcoef(xa, xb)[0, 1])
+
+
+def drop_redundant_factors(
+    factor_zs: dict[str, dict[str, float]],
+    weights: dict[str, float],
+    *,
+    threshold: float = CORR_DROP_THRESHOLD,
+) -> list[str]:
+    """Greedy keep: sort by |weight| desc, drop if |corr| with kept > threshold."""
+    ordered = sorted(factor_zs.keys(), key=lambda fid: abs(weights.get(fid, 0.0)), reverse=True)
+    kept: list[str] = []
+    for fid in ordered:
+        z = factor_zs[fid]
+        redundant = False
+        for k in kept:
+            if abs(_pearson(z, factor_zs[k])) > threshold:
+                redundant = True
+                break
+        if not redundant:
+            kept.append(fid)
+    return kept
+
+
+def _load_valid_factors_sync(*, limit: int = 30) -> list[dict[str, Any]]:
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    from server.config import get_settings
+    from server.storage.models import Factor, FactorEvaluation
+
+    settings = get_settings()
+    raw = settings.database_url or ""
+    if "+asyncpg" in raw:
+        url = raw.replace("+asyncpg", "+psycopg")
+    elif raw.startswith("postgresql://"):
+        url = raw.replace("postgresql://", "postgresql+psycopg://", 1)
+    else:
+        url = raw
+    if not url:
+        return []
+    engine = create_engine(url, pool_pre_ping=True)
+    Session = sessionmaker(engine, expire_on_commit=False)
+    out: list[dict[str, Any]] = []
+    try:
+        with Session() as db:
+            rows = (
+                db.execute(
+                    select(Factor)
+                    .where(Factor.status == "valid")
+                    .order_by(Factor.updated_at.desc())
+                    .limit(max(1, min(limit, 50)))
+                )
+            ).scalars().all()
+            for f in rows:
+                if not f.formula:
+                    continue
+                ev = (
+                    db.execute(
+                        select(FactorEvaluation)
+                        .where(FactorEvaluation.factor_id == f.id)
+                        .order_by(FactorEvaluation.created_at.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                ic = float(ev.ic) if ev else 0.0
+                icir = float(ev.icir) if ev else 0.0
+                out.append(
+                    {
+                        "id": f.id,
+                        "name": f.name,
+                        "formula": f.formula,
+                        "universe": f.universe or "CSI300",
+                        "ic": ic,
+                        "icir": icir,
+                        "weight": abs(icir) if abs(icir) > 1e-9 else 0.0,
+                        "flip": ic < 0,
+                    }
+                )
+    finally:
+        engine.dispose()
+    return out
+
+
+def _factor_cross_section(formula: str, universe: str, as_of: date) -> dict[str, float]:
+    from server.research.factor_mining import _load_panel
+
+    end = as_of.isoformat()
+    start = (as_of - timedelta(days=90)).isoformat()
+    panel, _mode = _load_panel(formula, start=start, end=end, universe=universe, horizon=1)
+    dates = sorted({str(r.get("date") or "")[:10] for r in panel if r.get("factor") is not None})
+    if not dates:
+        return {}
+    target = end if end in dates else dates[-1]
+    out: dict[str, float] = {}
+    for r in panel:
+        if str(r.get("date") or "")[:10] != target:
+            continue
+        try:
+            sym = _to_a_code(str(r.get("instrument") or ""))
+            if sym:
+                out[sym] = float(r["factor"])
+        except (TypeError, ValueError, KeyError):
+            continue
+    return out
+
+
+def assert_qlib_fresh_for_prediction(*, as_of: date | None = None) -> tuple[bool, str, date | None]:
+    """Require qlib calendar last >= as_of (default: today). No fake predictions on stale data."""
+    ok, msg = ensure_qlib_init()
+    if not ok:
+        return False, f"qlib 未初始化：{msg}", None
+    first, last = calendar_coverage()
+    target = as_of or date.today()
+    if last is None:
+        return False, "Qlib 日历缺失，无法生成 T+1 预测", None
+    if last < target:
+        return (
+            False,
+            f"Qlib 数据未更新到今日：覆盖至 {last.isoformat()}，期望 ≥ {target.isoformat()}；已跳过预测（禁止用旧数据假装新预测）",
+            last,
+        )
+    return True, "ok", last
+
+
+def next_trading_day(after: date) -> date:
+    """Next weekday after `after` that appears in qlib calendar, else +1 business day."""
+    _ok, _msg = ensure_qlib_init()
+    first, last = calendar_coverage()
+    try:
+        from qlib.data import D
+
+        cal = list(D.calendar(start_time=(after - timedelta(days=5)).isoformat(), end_time=(after + timedelta(days=20)).isoformat()))
+        days = [pd_ts.date() if hasattr(pd_ts, "date") else date.fromisoformat(str(pd_ts)[:10]) for pd_ts in cal]
+        for d in days:
+            if d > after:
+                return d
+    except Exception as exc:  # noqa: BLE001
+        logger.info("calendar next-day soft-fail: %s", exc)
+    # Fallback: skip weekends
+    d = after + timedelta(days=1)
+    while d.weekday() >= 5:
+        d += timedelta(days=1)
+    if last and d > last + timedelta(days=5):
+        return after + timedelta(days=1)
+    return d
+
+
+def rank_by_composite(
+    *,
+    date_s: str | None = None,
+    top_n: int = TOP_LONG,
+    bottom_n: int = TOP_SHORT,
+    universe: str = "CSI300",
+) -> dict[str, Any]:
+    """Compute composite scores and return top_n / bottom_n with factor contributions."""
+    as_of = date.fromisoformat(date_s[:10]) if date_s else date.today()
+    fresh, reason, cov_last = assert_qlib_fresh_for_prediction(as_of=as_of)
+    if not fresh:
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": reason,
+            "date": as_of.isoformat(),
+            "coverage_last": cov_last.isoformat() if cov_last else None,
+            "long": [],
+            "short": [],
+        }
+
+    factors = _load_valid_factors_sync(limit=30)
+    if not factors:
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "无 status=valid 因子，无法复合打分",
+            "date": as_of.isoformat(),
+            "long": [],
+            "short": [],
+        }
+
+    # Drop zero-weight
+    factors = [f for f in factors if f["weight"] > 1e-9]
+    if not factors:
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "有效因子 ICIR 均为 0",
+            "date": as_of.isoformat(),
+            "long": [],
+            "short": [],
+        }
+
+    factor_zs: dict[str, dict[str, float]] = {}
+    meta_by_id = {f["id"]: f for f in factors}
+    for f in factors:
+        uni = universe or f.get("universe") or "CSI300"
+        try:
+            raw = _factor_cross_section(f["formula"], uni, as_of)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("composite factor %s load fail: %s", f["id"], exc)
+            continue
+        z = winsorize_zscore(raw)
+        if len(z) >= 10:
+            factor_zs[f["id"]] = z
+
+    if not factor_zs:
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "所有有效因子当日截面为空",
+            "date": as_of.isoformat(),
+            "long": [],
+            "short": [],
+        }
+
+    weights = {fid: float(meta_by_id[fid]["weight"]) for fid in factor_zs}
+    kept = drop_redundant_factors(factor_zs, weights, threshold=CORR_DROP_THRESHOLD)
+    dropped = [fid for fid in factor_zs if fid not in kept]
+
+    # Composite
+    all_syms: set[str] = set()
+    for fid in kept:
+        all_syms |= set(factor_zs[fid])
+    scores: dict[str, float] = {}
+    contrib_map: dict[str, list[dict[str, Any]]] = {}
+    for sym in all_syms:
+        parts: list[dict[str, Any]] = []
+        total = 0.0
+        for fid in kept:
+            zmap = factor_zs[fid]
+            if sym not in zmap:
+                continue
+            meta = meta_by_id[fid]
+            z = zmap[sym]
+            signed_z = -z if meta["flip"] else z
+            w = weights[fid]
+            c = w * signed_z
+            total += c
+            parts.append(
+                {
+                    "factor_id": fid,
+                    "name": meta["name"],
+                    "weight": round(w, 6),
+                    "ic": meta["ic"],
+                    "icir": meta["icir"],
+                    "z": round(z, 6),
+                    "contrib": round(c, 6),
+                    "flipped": bool(meta["flip"]),
+                }
+            )
+        if not parts:
+            continue
+        parts.sort(key=lambda x: abs(x["contrib"]), reverse=True)
+        scores[sym] = total
+        contrib_map[sym] = parts[:3]
+
+    ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+    long_n = max(1, min(int(top_n), 50))
+    short_n = max(1, min(int(bottom_n), 50))
+    long_items = []
+    for i, (sym, sc) in enumerate(ranked[:long_n], 1):
+        long_items.append(
+            {
+                "symbol": sym,
+                "score": round(sc, 6),
+                "rank": i,
+                "side": "long",
+                "view": "看多",
+                "contributions": contrib_map.get(sym) or [],
+            }
+        )
+    short_items = []
+    for i, (sym, sc) in enumerate(reversed(ranked[-short_n:]), 1):
+        short_items.append(
+            {
+                "symbol": sym,
+                "score": round(sc, 6),
+                "rank": i,
+                "side": "short",
+                "view": "看空",
+                "contributions": contrib_map.get(sym) or [],
+            }
+        )
+
+    mean_icir = float(np.mean([abs(meta_by_id[f]["icir"]) for f in kept])) if kept else 0.0
+    target = next_trading_day(as_of)
+    return {
+        "ok": True,
+        "skipped": False,
+        "date": as_of.isoformat(),
+        "target_date": target.isoformat(),
+        "coverage_last": cov_last.isoformat() if cov_last else None,
+        "factors_used": [
+            {
+                "id": fid,
+                "name": meta_by_id[fid]["name"],
+                "ic": meta_by_id[fid]["ic"],
+                "icir": meta_by_id[fid]["icir"],
+                "weight": weights[fid],
+                "flip": meta_by_id[fid]["flip"],
+            }
+            for fid in kept
+        ],
+        "factors_dropped_corr": dropped,
+        "mean_abs_icir": round(mean_icir, 6),
+        "universe_size": len(all_syms),
+        "long": long_items,
+        "short": short_items,
+        "icir_lookback_hint": ICIR_LOOKBACK_HINT,
+    }
+
+
+def format_prediction_table(result: dict[str, Any]) -> str:
+    if result.get("skipped") or not result.get("ok"):
+        return f"【明日预测清单】已跳过：{result.get('reason') or '未知原因'}"
+    lines = [
+        f"【明日预测清单】预测日 {result.get('date')} → 目标交易日 {result.get('target_date')}",
+        f"复合因子数 {len(result.get('factors_used') or [])}（剔除相关>{CORR_DROP_THRESHOLD} 冗余 "
+        f"{len(result.get('factors_dropped_corr') or [])} 个），"
+        f"平均|ICIR|={result.get('mean_abs_icir')}",
+        "",
+        "看多 Top20：",
+    ]
+    for it in result.get("long") or []:
+        tops = "、".join(
+            f"{c['name']}({c['contrib']:+.2f})" for c in (it.get("contributions") or [])[:3]
+        )
+        lines.append(f"  #{it['rank']} {it['symbol']} score={it['score']:+.3f} 贡献: {tops or '—'}")
+    lines.append("")
+    lines.append("看空 Bottom10：")
+    for it in result.get("short") or []:
+        tops = "、".join(
+            f"{c['name']}({c['contrib']:+.2f})" for c in (it.get("contributions") or [])[:3]
+        )
+        lines.append(f"  #{it['rank']} {it['symbol']} score={it['score']:+.3f} 贡献: {tops or '—'}")
+    lines.append("")
+    lines.append("模型预测仅供参考，不构成投资建议。")
+    return "\n".join(lines)
+
+
+async def persist_prediction_cards(result: dict[str, Any]) -> dict[str, Any]:
+    """Write long/short prediction AnalysisCards (expires = target day end)."""
+    from server.memory.cards import save_card
+
+    if not result.get("ok") or result.get("skipped"):
+        return {"saved": 0, "ids": []}
+    pred_date = result["date"]
+    target = result["target_date"]
+    # expires at end of target trading day (UTC+8 approx as 15:30 CN → store as target 16:00 UTC+8)
+    expires = datetime.fromisoformat(f"{target}T16:00:00+08:00")
+    ids: list[str] = []
+    for it in list(result.get("long") or []) + list(result.get("short") or []):
+        contribs = it.get("contributions") or []
+        evidence = [
+            (
+                f"[plugin.factor_toolkit.rank_by_composite, {pred_date}] "
+                f"composite_score={it['score']} side={it['side']} rank={it['rank']}"
+            ),
+            (
+                f"[plugin.factor_toolkit.rank_by_composite, {pred_date}] "
+                f"目标日 {target}（T+1），贡献Top3："
+                + "；".join(f"{c['name']} w={c['weight']} z={c['z']} c={c['contrib']}" for c in contribs)
+            ),
+            (
+                f"[plugin.factor_toolkit.rank_by_composite, {pred_date}] "
+                f"历史平均|ICIR|={result.get('mean_abs_icir')}；模型预测仅供参考"
+            ),
+        ]
+        card = await save_card(
+            {
+                "id": uuid4().hex,
+                "symbol": it["symbol"],
+                "title": f"T+1预测 {it['view']} {it['symbol']} @{pred_date}",
+                "view": it["view"],
+                "evidence": evidence,
+                "confidence": min(0.85, 0.5 + abs(float(it["score"])) * 0.05),
+                "created_by": "quant_researcher",
+                "expires_at": expires.isoformat(),
+                "meta": {
+                    "kind": PRED_KIND,
+                    "horizon": 1,
+                    "side": it["side"],
+                    "score": it["score"],
+                    "rank": it["rank"],
+                    "prediction_date": pred_date,
+                    "target_date": target,
+                    "contributions": contribs,
+                    "mean_abs_icir": result.get("mean_abs_icir"),
+                },
+            }
+        )
+        ids.append(card["id"])
+    return {"saved": len(ids), "ids": ids}
+
+
+def spearman_ic(scores: list[float], rets: list[float]) -> float | None:
+    if len(scores) < 5 or len(scores) != len(rets):
+        return None
+    try:
+        from scipy.stats import spearmanr  # type: ignore
+
+        corr, _ = spearmanr(scores, rets)
+        if corr != corr:
+            return None
+        return float(corr)
+    except Exception:
+        # Manual rank Pearson
+        def _rank(xs: list[float]) -> np.ndarray:
+            order = np.argsort(xs)
+            ranks = np.empty(len(xs), dtype=float)
+            ranks[order] = np.arange(1, len(xs) + 1, dtype=float)
+            return ranks
+
+        ra, rb = _rank(scores), _rank(rets)
+        if np.std(ra) < 1e-12 or np.std(rb) < 1e-12:
+            return None
+        return float(np.corrcoef(ra, rb)[0, 1])

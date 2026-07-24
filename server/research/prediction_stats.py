@@ -1,0 +1,234 @@
+"""T+1 prediction scoreboard — hit rate, daily prediction IC, Top20 excess vs HS300."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+
+from sqlalchemy import select
+
+from server.research.composite import PRED_KIND, spearman_ic
+from server.storage.db import get_session_factory
+from server.storage.models import AnalysisCard, StockDaily
+
+
+def _to_date(v: Any) -> date | None:
+    if v is None:
+        return None
+    if isinstance(v, date) and not isinstance(v, datetime):
+        return v
+    try:
+        return date.fromisoformat(str(v)[:10])
+    except ValueError:
+        return None
+
+
+async def _hs300_ret(db: Any, d0: date, d1: date) -> float | None:
+    """Return of SH000300 / 000300 between two dates using stock_daily if present."""
+    for sym in ("000300", "SH000300", "399300"):
+        r0 = (
+            await db.execute(
+                select(StockDaily)
+                .where(StockDaily.symbol == sym, StockDaily.trade_date <= d0, StockDaily.close.is_not(None))
+                .order_by(StockDaily.trade_date.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        r1 = (
+            await db.execute(
+                select(StockDaily)
+                .where(StockDaily.symbol == sym, StockDaily.trade_date <= d1, StockDaily.close.is_not(None))
+                .order_by(StockDaily.trade_date.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if r0 and r1 and r0.close and r1.close and float(r0.close) > 0:
+            return float(r1.close) / float(r0.close) - 1.0
+    return None
+
+
+async def latest_predictions(*, limit: int = 40) -> dict[str, Any]:
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(select(AnalysisCard).order_by(AnalysisCard.created_at.desc()).limit(400))
+        ).scalars().all()
+    pred_rows = [r for r in rows if (r.meta or {}).get("kind") == PRED_KIND]
+    if not pred_rows:
+        return {"items": [], "prediction_date": None, "target_date": None, "count": 0}
+    latest_day = max(
+        (_to_date((r.meta or {}).get("prediction_date")) or r.created_at.date() for r in pred_rows),
+        default=None,
+    )
+    items = []
+    target = None
+    for r in pred_rows:
+        meta = dict(r.meta or {})
+        pd = _to_date(meta.get("prediction_date"))
+        if latest_day and pd != latest_day:
+            continue
+        target = target or meta.get("target_date")
+        items.append(
+            {
+                "id": r.id,
+                "symbol": r.symbol,
+                "view": r.view,
+                "side": meta.get("side"),
+                "score": meta.get("score"),
+                "rank": meta.get("rank"),
+                "contributions": meta.get("contributions") or [],
+                "prediction_date": meta.get("prediction_date"),
+                "target_date": meta.get("target_date"),
+                "hit": (r.review_result or {}).get("hit") if isinstance(r.review_result, dict) else None,
+            }
+        )
+    items.sort(key=lambda x: (0 if x.get("side") == "long" else 1, x.get("rank") or 99))
+    return {
+        "items": items[:limit],
+        "prediction_date": latest_day.isoformat() if latest_day else None,
+        "target_date": target,
+        "count": len(items),
+        "disclaimer": "模型预测仅供参考，不构成投资建议。",
+    }
+
+
+async def prediction_stats(*, days: int = 30) -> dict[str, Any]:
+    """Near-term scoreboard for Research「预测战绩」panel."""
+    days = max(5, min(int(days), 120))
+    cutoff = date.today() - timedelta(days=days * 2)  # calendar buffer
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(select(AnalysisCard).order_by(AnalysisCard.created_at.desc()).limit(2000))
+        ).scalars().all()
+        pred_cards = [
+            r
+            for r in rows
+            if (r.meta or {}).get("kind") == PRED_KIND
+            and (_to_date((r.meta or {}).get("prediction_date")) or date.min) >= cutoff
+        ]
+
+        # Daily aggregates
+        by_day: dict[str, list[AnalysisCard]] = {}
+        for r in pred_cards:
+            key = str((r.meta or {}).get("prediction_date") or "")[:10]
+            if key:
+                by_day.setdefault(key, []).append(r)
+
+        daily: list[dict[str, Any]] = []
+        hit_curve: list[dict[str, Any]] = []
+        excess_curve: list[dict[str, Any]] = []
+        cum_excess = 0.0
+
+        for day in sorted(by_day.keys())[-days:]:
+            group = by_day[day]
+            reviewed = [
+                c
+                for c in group
+                if isinstance(c.review_result, dict) and c.review_result.get("hit") in (True, False)
+            ]
+            hits = sum(1 for c in reviewed if c.review_result.get("hit") is True)  # type: ignore[union-attr]
+            hit_rate = (hits / len(reviewed)) if reviewed else None
+            scores = [
+                float(c.review_result.get("prediction_score") or (c.meta or {}).get("score") or 0)  # type: ignore[union-attr]
+                for c in reviewed
+                if c.review_result.get("pct_change") is not None  # type: ignore[union-attr]
+            ]
+            rets = [
+                float(c.review_result["pct_change"])  # type: ignore[index]
+                for c in reviewed
+                if c.review_result.get("pct_change") is not None  # type: ignore[union-attr]
+            ]
+            # Prefer stored prediction_ic
+            stored_ic = None
+            for c in reviewed:
+                if isinstance(c.review_result, dict) and c.review_result.get("prediction_ic") is not None:
+                    stored_ic = float(c.review_result["prediction_ic"])
+                    break
+            pic = stored_ic if stored_ic is not None else spearman_ic(scores, rets)
+
+            # Top20 long basket excess vs HS300
+            longs = [
+                c
+                for c in group
+                if (c.meta or {}).get("side") == "long"
+                and isinstance(c.review_result, dict)
+                and c.review_result.get("pct_change") is not None
+            ]
+            basket = None
+            bench = None
+            day_excess = None
+            if longs:
+                basket = float(sum(float(c.review_result["pct_change"]) for c in longs) / len(longs))  # type: ignore[index]
+                pred_d = _to_date(day)
+                tgt = _to_date((longs[0].meta or {}).get("target_date"))
+                if pred_d and tgt:
+                    bench = await _hs300_ret(db, pred_d, tgt)
+                if basket is not None and bench is not None:
+                    day_excess = basket - bench
+                    cum_excess += day_excess
+
+            daily.append(
+                {
+                    "prediction_date": day,
+                    "n": len(group),
+                    "reviewed": len(reviewed),
+                    "hits": hits,
+                    "hit_rate": round(hit_rate, 4) if hit_rate is not None else None,
+                    "prediction_ic": round(pic, 4) if pic is not None else None,
+                    "basket_ret": round(basket, 6) if basket is not None else None,
+                    "bench_ret": round(bench, 6) if bench is not None else None,
+                    "excess": round(day_excess, 6) if day_excess is not None else None,
+                }
+            )
+            if hit_rate is not None:
+                hit_curve.append({"date": day, "hit_rate": round(hit_rate, 4)})
+            if day_excess is not None:
+                excess_curve.append({"date": day, "cum_excess": round(cum_excess, 6), "excess": round(day_excess, 6)})
+
+        # Overall
+        all_reviewed = [
+            c
+            for c in pred_cards
+            if isinstance(c.review_result, dict) and c.review_result.get("hit") in (True, False)
+        ]
+        overall_hits = sum(1 for c in all_reviewed if c.review_result.get("hit") is True)  # type: ignore[union-attr]
+        overall_rate = (overall_hits / len(all_reviewed)) if all_reviewed else None
+        mean_icir = None
+        for c in pred_cards:
+            m = (c.meta or {}).get("mean_abs_icir")
+            if m is not None:
+                mean_icir = float(m)
+                break
+
+    return {
+        "days": days,
+        "overall_hit_rate": round(overall_rate, 4) if overall_rate is not None else None,
+        "overall_hits": overall_hits,
+        "overall_reviewed": len(all_reviewed),
+        "mean_abs_icir": mean_icir,
+        "daily": daily,
+        "hit_curve": hit_curve,
+        "ic_bars": [{"date": d["prediction_date"], "prediction_ic": d["prediction_ic"]} for d in daily],
+        "excess_curve": excess_curve,
+        "disclaimer": "多因子模型输出；模型预测仅供参考，不构成投资建议。",
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+async def prediction_growth_for_role(role_id: str = "quant_researcher") -> dict[str, Any]:
+    stats = await prediction_stats(days=30)
+    return {
+        "role_id": role_id,
+        "dimension": "prediction",
+        "hit_rate_30d": stats.get("overall_hit_rate"),
+        "reviewed": stats.get("overall_reviewed"),
+        "hits": stats.get("overall_hits"),
+        "mean_abs_icir": stats.get("mean_abs_icir"),
+        "report": (
+            f"预测维度：近窗命中率 {((stats.get('overall_hit_rate') or 0) * 100):.0f}% "
+            f"（{stats.get('overall_hits')}/{stats.get('overall_reviewed')}），"
+            f"历史平均|ICIR|={stats.get('mean_abs_icir') or '—'}。"
+            "模型预测仅供参考。"
+        ),
+    }

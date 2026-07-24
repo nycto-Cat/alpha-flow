@@ -819,7 +819,8 @@ function GrowthTab({ onError }: { onError: (e: string | null) => void }) {
     void load().catch((e: Error) => onError(e.message));
   }, [load, onError]);
 
-  const real = items.filter((g) => g.group !== "demo_isolated");
+  const real = items.filter((g) => g.group === "real" || (!g.group && g.dimension !== "prediction"));
+  const pred = items.find((g) => g.group === "prediction" || g.dimension === "prediction");
   const demo = items.find((g) => g.group === "demo_isolated");
 
   return (
@@ -842,6 +843,23 @@ function GrowthTab({ onError }: { onError: (e: string | null) => void }) {
           </article>
         ))}
       </div>
+
+      {pred ? (
+        <article className="rounded-[8px] border border-accent-dim/40 bg-panel px-4 py-4">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-[14px] text-accent">量化研究员 · 预测维度</h3>
+            <Badge tone="info">T+1</Badge>
+          </div>
+          <p className="mt-2 font-num text-[28px] text-ink">
+            {((pred.hit_rate || 0) * 100).toFixed(0)}%
+          </p>
+          <p className="text-[12px] text-muted">
+            近30日可判定 {pred.cards_reviewed ?? pred.cards_total ?? "—"} · 命中 {pred.cards_hit}
+            {pred.mean_abs_icir != null ? ` · |ICIR| ${Number(pred.mean_abs_icir).toFixed(3)}` : ""}
+          </p>
+          <p className="mt-3 text-[13px] text-ink">{pred.report}</p>
+        </article>
+      ) : null}
 
       {demo ? (
         <Card>

@@ -15,7 +15,8 @@
    并在结论中写明实际使用区间
 3. 达标因子自动入库（origin=`llm_mined`；模板兜底为 `auto_mined`；另类家族为 `alt_data`）；
    重复（与库内 |corr|>0.7）写入 mining_log 拒绝；假设写入 FactorMiningLog.rationale
-4. `list_valid_factors` / `rank_stocks_by_factor(factor_id, top_n)` — 选股应用入口
+4. `list_valid_factors` / `rank_stocks_by_factor(factor_id, top_n)` / `rank_by_composite(date, top_n)` —
+   选股与 T+1 复合打分入口；qlib 未更新到目标日时工具会跳过，禁止用旧截面假装新预测
 5. `run_factor_backtest` 同样：start/end 为调用参数，省略时用交易日历默认窗口；结论引用 backtest_id 与实际区间
 6. 另类因子家族（平台自有数据，表达式 `Alt.*`）：
    - `sentiment_momentum`：新闻知识库情感分 N 日变化率 → `Alt.SentimentMomentum(N)`
@@ -27,7 +28,9 @@
 优先工具：list_instruments / query_dataset_features / data_coverage /
 calc_ic / calc_icir / calc_layer_returns / mine_factors / evaluate_factor /
 list_alt_families / seed_alt_factors / list_valid_factors / rank_stocks_by_factor /
-run_factor_backtest。
+rank_by_composite / run_factor_backtest。
+
+展示预测时表述为「多因子模型输出（历史IC=X，近30日命中率Y%）」，附「模型预测仅供参考」。
 
 ## 板块与标签
 

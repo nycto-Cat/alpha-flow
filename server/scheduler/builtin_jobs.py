@@ -542,6 +542,49 @@ async def job_data_reconcile(job_id: str, **_kw: Any) -> dict[str, Any]:
     return {"job_id": job_id, **result}
 
 
+async def job_t1_prediction(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """Daily 19:00 T+1 composite prediction (after qlib 18:35). Skip if qlib stale."""
+    import asyncio
+
+    from server.research.composite import (
+        format_prediction_table,
+        persist_prediction_cards,
+        rank_by_composite,
+    )
+
+    result = await asyncio.to_thread(rank_by_composite)
+    table = format_prediction_table(result)
+    if result.get("skipped") or not result.get("ok"):
+        reason = result.get("reason") or "未知原因"
+        await append_run_log(
+            job_id,
+            status="skipped",
+            message=reason[:4000],
+            detail=result,
+        )
+        return await publish_proactive(
+            job_id=job_id,
+            title="明日预测清单（已跳过）",
+            body=f"【明日预测清单】已跳过：{reason}\n禁止用旧数据假装新预测。",
+            role_id="quant_researcher",
+        )
+
+    saved = await persist_prediction_cards(result)
+    body = (
+        f"{table}\n\n"
+        f"已写入预测卡片 {saved.get('saved') or 0} 张；"
+        f"覆盖={result.get('coverage_last')}；"
+        f"universe={result.get('universe_size')}。"
+    )
+    pub = await publish_proactive(
+        job_id=job_id,
+        title="明日预测清单",
+        body=body,
+        role_id="quant_researcher",
+    )
+    return {**pub, **result, "cards": saved}
+
+
 HANDLERS: dict[str, Any] = {
     "premarket_brief": job_premarket_brief,
     "close_review": job_close_review,
@@ -552,6 +595,7 @@ HANDLERS: dict[str, Any] = {
     "factor_eval": job_factor_eval,
     "factor_mining": job_factor_mining,
     "qlib_data_update": job_qlib_data_update,
+    "t1_prediction": job_t1_prediction,
     "weekly_evolution": job_weekly_evolution,
     "macro_ingest": job_macro_ingest,
     "announcement_ingest": job_announcement_ingest,
@@ -643,6 +687,15 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "handler": "qlib_data_update",
         "prompt": "研究数据集日终增量更新（akshare→qlib 二进制，非实时行情）",
         "push_mode": "timeline_only",
+    },
+    {
+        "id": "builtin_t1_prediction",
+        "name": "T+1 预测",
+        "cron": "0 19 * * mon-fri",
+        "role_id": "quant_researcher",
+        "handler": "t1_prediction",
+        "prompt": "复合因子打分→看多Top20/看空Bottom10预测卡片与明日清单（qlib未更新则跳过）",
+        "push_mode": "job_session",
     },
     {
         "id": "builtin_macro_ingest",

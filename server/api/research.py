@@ -13,6 +13,12 @@ from server.research import backtests as bt_svc
 from server.research import cases as case_svc
 from server.research import factors as factor_svc
 from server.research import freshness as fresh_svc
+from server.research.composite import (
+    format_prediction_table,
+    persist_prediction_cards,
+    rank_by_composite,
+)
+from server.research.prediction_stats import latest_predictions, prediction_stats
 
 router = APIRouter(prefix="/api", tags=["research"])
 
@@ -239,3 +245,43 @@ async def api_run_backtest(body: BacktestRunBody) -> dict[str, Any]:
 @router.get("/research/freshness")
 async def api_research_freshness() -> dict[str, Any]:
     return await fresh_svc.list_source_status()
+
+
+# ---- T+1 predictions ----
+
+
+@router.get("/predictions/latest")
+async def api_predictions_latest(limit: int = 40) -> dict[str, Any]:
+    return await latest_predictions(limit=limit)
+
+
+@router.get("/predictions/stats")
+async def api_predictions_stats(days: int = 30) -> dict[str, Any]:
+    return await prediction_stats(days=days)
+
+
+class PredictionRunBody(BaseModel):
+    date: str | None = None
+
+
+@router.post("/predictions/run")
+async def api_predictions_run(body: PredictionRunBody | None = None) -> dict[str, Any]:
+    """Manual trigger: composite score + persist cards (still respects qlib freshness)."""
+    date_s = body.date if body else None
+    result = await asyncio.to_thread(rank_by_composite, date_s=date_s)
+    if result.get("skipped") or not result.get("ok"):
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": result.get("reason"),
+            "table": format_prediction_table(result),
+            "result": result,
+        }
+    saved = await persist_prediction_cards(result)
+    return {
+        "ok": True,
+        "skipped": False,
+        "table": format_prediction_table(result),
+        "cards": saved,
+        "result": result,
+    }

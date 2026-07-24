@@ -15,6 +15,8 @@ from server.core.embedding import EmbeddingProvider
 from server.market.symbol_sources import normalize_symbol
 from server.memory import card_review as rev
 from server.memory import graph as kg
+from server.research.composite import spearman_ic
+from server.research.prediction_stats import prediction_growth_for_role
 from server.storage.db import get_session_factory
 from server.storage.milvus import upsert_vectors
 from server.storage.models import AnalysisCard, RoleGrowth, StockDaily
@@ -68,6 +70,13 @@ async def save_card(card: dict[str, Any], *, session_id: str | None = None) -> d
         except ValueError:
             pass
     expires = _expires_at()
+    if card.get("expires_at"):
+        try:
+            expires = datetime.fromisoformat(str(card["expires_at"]).replace("Z", "+00:00"))
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
     milvus_id = f"card:{cid}"
 
     factory = get_session_factory()
@@ -291,6 +300,9 @@ async def recompute_growth() -> list[dict[str, Any]]:
             if meta.get("demo_polluted") or rev.is_demo_polluted(list(card.evidence or [])):
                 demo_by_role[role] = demo_by_role.get(role, 0) + 1
                 continue
+            # T+1 predictions are scored on the separate「预测」dimension
+            if meta.get("kind") == "t1_prediction":
+                continue
             bucket = stats.setdefault(role, {"total": 0, "reviewed": 0, "hit": 0, "neutral": 0})
             bucket["total"] += 1
             rr = card.review_result if isinstance(card.review_result, dict) else None
@@ -398,16 +410,29 @@ async def review_due_cards(
             if created.tzinfo is None:
                 created = created.replace(tzinfo=timezone.utc)
             create_d = created.date()
-            # Align to trading calendar via stock_daily on_or_before; never use live quotes.
-            # If not yet expired, review_again uses today as the end of the interval.
-            if due and due.date() <= now.date():
-                due_d = due.date()
-            elif review_again:
-                due_d = now.date()
+            # T+1 prediction cards: baseline = prediction_date close, review = target_date close
+            is_t1 = meta.get("kind") == "t1_prediction" or int(meta.get("horizon") or 0) == 1
+            if is_t1:
+                pred_d = rev.to_date(meta.get("prediction_date")) or create_d
+                tgt_d = rev.to_date(meta.get("target_date")) or (due.date() if due else now.date())
+                # Not due until target day has passed (have EOD)
+                if not review_again and tgt_d >= now.date() and (due is None or due > now):
+                    # still allow if expires passed
+                    if due and due > now:
+                        skipped_not_due += 1
+                        continue
+                create_d = pred_d
+                due_d = tgt_d
             else:
-                due_d = (due or now).date()
+                # Align to trading calendar via stock_daily on_or_before; never use live quotes.
+                if due and due.date() <= now.date():
+                    due_d = due.date()
+                elif review_again:
+                    due_d = now.date()
+                else:
+                    due_d = (due or now).date()
 
-            evidence_px = rev.extract_evidence_price(list(card.evidence or []))
+            evidence_px = None if is_t1 else rev.extract_evidence_price(list(card.evidence or []))
             baseline_source = "evidence"
             baseline_date = create_d
             baseline_price = evidence_px
@@ -422,6 +447,7 @@ async def review_due_cards(
                         "review_date": due_d.isoformat(),
                         "reviewed_at": now.isoformat(),
                         "note": "无基准价，跳过命中判定",
+                        "horizon": 1 if is_t1 else None,
                     }
                     skipped_price += 1
                     continue
@@ -452,10 +478,38 @@ async def review_due_cards(
                 review_price=float(rp),
                 review_date=rd,
                 reviewed_at=now,
+                horizon=1 if is_t1 else None,
+                score=float(meta["score"]) if meta.get("score") is not None else None,
             )
+            if is_t1:
+                rr["prediction_date"] = meta.get("prediction_date")
+                rr["target_date"] = meta.get("target_date")
+                rr["side"] = meta.get("side")
             card.review_result = rr
             reviewed += 1
             results.append({"id": card.id, "symbol": card.symbol, **rr})
+
+        # Attach daily prediction IC (Spearman score vs next-day return) onto same-day T+1 cards
+        by_pred: dict[str, list[AnalysisCard]] = {}
+        for card in rows:
+            meta = dict(card.meta or {})
+            if meta.get("kind") != "t1_prediction":
+                continue
+            rr = card.review_result if isinstance(card.review_result, dict) else None
+            if not rr or rr.get("pct_change") is None or rr.get("prediction_score") is None:
+                continue
+            key = str(meta.get("prediction_date") or "")
+            if key:
+                by_pred.setdefault(key, []).append(card)
+        for pred_day, group in by_pred.items():
+            scores = [float(c.review_result["prediction_score"]) for c in group]  # type: ignore[index]
+            rets = [float(c.review_result["pct_change"]) for c in group]  # type: ignore[index]
+            ic = spearman_ic(scores, rets)
+            for c in group:
+                rr = dict(c.review_result or {})
+                rr["prediction_ic"] = round(ic, 6) if ic is not None else None
+                rr["prediction_ic_n"] = len(group)
+                c.review_result = rr
 
         await db.commit()
 
@@ -486,14 +540,31 @@ async def list_growth() -> list[dict[str, Any]]:
         for c in demo_cards
         if (c.meta or {}).get("demo_polluted") or rev.is_demo_polluted(list(c.evidence or []))
     ]
-    return [
+    pred_growth = await prediction_growth_for_role("quant_researcher")
+    out = [
         {
             **g,
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "group": "real",
+            "dimension": "cards",
         }
         for g in recomputed
-    ] + (
+    ]
+    out.append(
+        {
+            "role_id": "quant_researcher",
+            "dimension": "prediction",
+            "group": "prediction",
+            "hit_rate": pred_growth.get("hit_rate_30d") or 0.0,
+            "cards_total": pred_growth.get("reviewed") or 0,
+            "cards_hit": pred_growth.get("hits") or 0,
+            "cards_reviewed": pred_growth.get("reviewed") or 0,
+            "report": pred_growth.get("report") or "",
+            "mean_abs_icir": pred_growth.get("mean_abs_icir"),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+    return out + (
         [
             {
                 "role_id": "__demo_isolated__",
