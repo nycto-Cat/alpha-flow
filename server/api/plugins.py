@@ -54,11 +54,25 @@ def _quote_item(symbol: str) -> dict[str, Any]:
 async def api_quotes(
     symbols: str = Query(..., min_length=1, description="Comma-separated symbols"),
 ) -> dict[str, Any]:
-    """Batch live quotes via registered query_quote (akshare or demo)."""
+    """Batch live quotes via registered query_quote (akshare or demo).
+
+    Prefer GET /api/stocks/snapshots for Dashboard watchlist (DB, ~ms).
+    This endpoint stays for live refresh / agent tools; symbols run concurrently.
+    """
     syms = [s.strip() for s in symbols.split(",") if s.strip()][:40]
     if not syms:
         raise HTTPException(400, "symbols required")
-    items = await asyncio.to_thread(lambda: [_quote_item(s) for s in syms])
+
+    sem = asyncio.Semaphore(6)
+
+    def _one(sym: str) -> dict[str, Any]:
+        return _quote_item(sym)
+
+    async def _run(sym: str) -> dict[str, Any]:
+        async with sem:
+            return await asyncio.to_thread(_one, sym)
+
+    items = list(await asyncio.gather(*[_run(s) for s in syms]))
     return {
         "items": items,
         "count": len(items),

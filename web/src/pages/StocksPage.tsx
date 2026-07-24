@@ -263,6 +263,8 @@ export function StocksPage() {
       qs.set("sort", sort);
       qs.set("order", order);
       if (quiet) qs.set("skip_refresh", "1");
+      // After first successful load, skip refresh kick on filter/page changes
+      else if (hasLoadedOnceRef.current) qs.set("skip_refresh", "1");
       if (keyword.trim()) qs.set("keyword", keyword.trim());
       if (industry) qs.set("industry", industry);
       if (selectedBoards.length) qs.set("boards", selectedBoards.join(","));

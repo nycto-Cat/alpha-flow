@@ -138,6 +138,29 @@ async def boards_for_symbol(symbol: str) -> list[dict[str, Any]]:
         return [board_to_dict(r) for r in rows]
 
 
+async def boards_for_symbols(symbols: list[str]) -> dict[str, list[dict[str, Any]]]:
+    """Batch boards lookup — one query for a page of symbols."""
+    codes = sorted({_norm_symbol(s) for s in symbols if _norm_symbol(s)})
+    out: dict[str, list[dict[str, Any]]] = {c: [] for c in codes}
+    if not codes:
+        return out
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(BoardMember.symbol, Board)
+                .join(Board, Board.id == BoardMember.board_id)
+                .where(BoardMember.symbol.in_(codes))
+                .order_by(Board.type, Board.name)
+            )
+        ).all()
+    for sym, board in rows:
+        code = _norm_symbol(str(sym))
+        if code in out:
+            out[code].append(board_to_dict(board))
+    return out
+
+
 async def upsert_board_with_members(
     *,
     name: str,

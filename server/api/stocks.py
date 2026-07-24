@@ -88,6 +88,17 @@ async def api_trade_dates(limit: int = Query(60, ge=1, le=365)) -> dict[str, Any
     return await snap.list_trade_dates(limit=limit)
 
 
+@router.get("/stocks/snapshots")
+async def api_stock_snapshots(
+    symbols: str = Query(..., min_length=1, description="Comma-separated symbols"),
+) -> dict[str, Any]:
+    """Batch quotes from stock_snapshots (fast DB path for Dashboard watchlist)."""
+    syms = [s.strip() for s in symbols.split(",") if s.strip()]
+    if not syms:
+        raise HTTPException(400, "symbols required")
+    return await snap.get_snapshots(syms)
+
+
 @router.get("/stocks/industries")
 async def api_industries(as_of: str | None = None) -> dict[str, Any]:
     return await snap.list_industries(as_of=as_of)

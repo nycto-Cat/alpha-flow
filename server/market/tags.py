@@ -234,6 +234,34 @@ async def tags_for_symbol(symbol: str) -> list[dict[str, Any]]:
         return out
 
 
+async def tags_for_symbols(symbols: list[str]) -> dict[str, list[dict[str, Any]]]:
+    """Batch tags lookup — one query for a page of symbols."""
+    codes = sorted({_norm_symbol(s) for s in symbols if _norm_symbol(s)})
+    out: dict[str, list[dict[str, Any]]] = {c: [] for c in codes}
+    if not codes:
+        return out
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(StockTag.symbol, Tag, StockTag)
+                .join(Tag, Tag.id == StockTag.tag_id)
+                .where(StockTag.symbol.in_(codes))
+                .order_by(Tag.name)
+            )
+        ).all()
+    for sym, tag, st in rows:
+        code = _norm_symbol(str(sym))
+        if code not in out:
+            continue
+        d = tag_to_dict(tag)
+        d["reason"] = st.reason
+        d["assigned_by"] = st.created_by
+        d["assigned_at"] = st.created_at.isoformat() if st.created_at else None
+        out[code].append(d)
+    return out
+
+
 async def symbols_for_tags(tag_names: list[str]) -> set[str]:
     if not tag_names:
         return set()

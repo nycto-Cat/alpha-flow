@@ -821,15 +821,18 @@ async def list_stocks(
 
     meta = meta_early
     items = [snapshot_to_dict(r) for r in rows]
-    # Attach boards / tags for page (lightweight)
+    # Attach boards / tags for page (batched — avoid N+1)
     try:
         from server.market import boards as board_svc
         from server.market import tags as tag_svc
 
+        page_syms = [str(it.get("symbol") or "") for it in items if it.get("symbol")]
+        boards_map = await board_svc.boards_for_symbols(page_syms)
+        tags_map = await tag_svc.tags_for_symbols(page_syms)
         for it in items:
             sym = str(it.get("symbol") or "")
-            it["boards"] = await board_svc.boards_for_symbol(sym)
-            it["tags"] = await tag_svc.tags_for_symbol(sym)
+            it["boards"] = boards_map.get(sym) or []
+            it["tags"] = tags_map.get(sym) or []
     except Exception:  # noqa: BLE001
         for it in items:
             it.setdefault("boards", [])
@@ -1220,11 +1223,75 @@ async def get_snapshot(symbol: str) -> dict[str, Any] | None:
         return snapshot_to_dict(row) if row else None
 
 
+def _norm_snap_code(symbol: str) -> str:
+    code = "".join(c for c in (symbol or "") if c.isdigit())
+    if len(code) >= 6:
+        return code[-6:].zfill(6)
+    return (symbol or "").strip().upper()
+
+
+async def get_snapshots(symbols: list[str]) -> dict[str, Any]:
+    """Batch snapshot lookup for watchlist / dashboard quotes (DB, not live HTTP)."""
+    requested = [s.strip() for s in symbols if s and str(s).strip()][:80]
+    codes: list[str] = []
+    req_to_code: dict[str, str] = {}
+    for raw in requested:
+        code = _norm_snap_code(raw)
+        if not code:
+            continue
+        req_to_code[raw] = code
+        if code not in codes:
+            codes.append(code)
+    if not codes:
+        return {"items": [], "count": 0, "source": "stock_snapshots", "missing": []}
+
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(select(StockSnapshot).where(StockSnapshot.symbol.in_(codes)))
+        ).scalars().all()
+    by_code = {r.symbol: r for r in rows}
+    items: list[dict[str, Any]] = []
+    missing: list[str] = []
+    for raw in requested:
+        code = req_to_code.get(raw) or _norm_snap_code(raw)
+        row = by_code.get(code)
+        if row is None:
+            missing.append(raw)
+            continue
+        d = snapshot_to_dict(row)
+        items.append(
+            {
+                "symbol": d["symbol"],
+                "name": d.get("name"),
+                "last": d.get("latest"),
+                "latest": d.get("latest"),
+                "change_pct": d.get("change_pct"),
+                "volume": d.get("volume"),
+                "pe": d.get("pe"),
+                "pb": d.get("pb"),
+                "industry": d.get("industry"),
+                "source": d.get("source") or "stock_snapshots",
+                "data_asof": d.get("snapshot_time"),
+                "demo": False,
+                "ok": d.get("latest") is not None,
+                "from_snapshot": True,
+            }
+        )
+    return {
+        "items": items,
+        "count": len(items),
+        "missing": missing,
+        "source": "stock_snapshots",
+        "any_demo": False,
+    }
+
+
 async def list_industries(*, as_of: str | date | None = None) -> dict[str, Any]:
     td = _parse_as_of(as_of)
     factory = get_session_factory()
     if td is None:
-        await ensure_fresh()
+        # Do not kick full-board refresh here — list_stocks already owns freshness.
         async with factory() as db:
             rows = (
                 await db.execute(

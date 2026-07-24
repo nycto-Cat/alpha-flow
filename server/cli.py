@@ -105,17 +105,88 @@ def _port_in_use(host: str, port: int) -> bool:
         return sock.connect_ex((host, port)) == 0
 
 
+def _pids_listening_on_port(port: int) -> list[int]:
+    """Return PIDs that are LISTENING on ``port`` (best-effort; Windows netstat)."""
+    import re
+
+    pids: set[int] = set()
+    if IS_WIN:
+        try:
+            out = subprocess.check_output(
+                ["netstat", "-ano", "-p", "tcp"],
+                text=True,
+                errors="ignore",
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        needle = f":{port}"
+        for line in out.splitlines():
+            if "LISTENING" not in line.upper() and "LISTEN" not in line.upper():
+                continue
+            if needle not in line:
+                continue
+            parts = line.split()
+            if not parts:
+                continue
+            try:
+                pid = int(parts[-1])
+            except ValueError:
+                continue
+            if pid > 0:
+                pids.add(pid)
+        return sorted(pids)
+    # Linux: ss or lsof
+    try:
+        out = subprocess.check_output(
+            ["ss", "-lptn", f"sport = :{port}"],
+            text=True,
+            errors="ignore",
+            timeout=10,
+        )
+        for m in re.finditer(r"pid=(\d+)", out):
+            pids.add(int(m.group(1)))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return sorted(pids)
+
+
+def _free_port(host: str, port: int, *, label: str) -> bool:
+    """Kill listeners on port when pid files are missing/stale. Returns True if freed."""
+    if not _port_in_use(host, port):
+        return True
+    listeners = _pids_listening_on_port(port)
+    if not listeners:
+        print(
+            f"  {label}: port {port} busy but no LISTEN pid found; wait and retry",
+            file=sys.stderr,
+        )
+        time.sleep(1.0)
+        return not _port_in_use(host, port)
+    for pid in listeners:
+        print(f"  {label}: freeing port {port} (orphan pid={pid})...")
+        _kill_pid(pid, force=True)
+    for _ in range(20):
+        if not _port_in_use(host, port):
+            return True
+        time.sleep(0.25)
+    return not _port_in_use(host, port)
+
+
 def _wait_port_or_dead(pid: int, host: str, port: int, timeout_s: float) -> bool:
     """Poll until port accepts connections, process dies, or timeout.
 
     Returns True if the port becomes reachable; False if the process exits
     early or ``timeout_s`` elapses without a successful connect.
+    On Windows, DETACHED_PROCESS can make the tracked pid exit while a child
+    still binds the port — keep polling until timeout instead of failing early.
     """
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     while True:
         if _port_in_use(host, port):
             return True
-        if not _pid_alive(pid):
+        alive = _pid_alive(pid)
+        if not alive and not IS_WIN:
             return False
         if time.monotonic() >= deadline:
             return False
@@ -232,19 +303,23 @@ def cmd_start(args: argparse.Namespace) -> int:
         return 1
 
     if _port_in_use(settings.host, settings.port):
-        print(
-            f"Port {settings.port} already in use (ALPHAFLOW_PORT). "
-            "Stop the conflicting process or change ALPHAFLOW_PORT in .env.",
-            file=sys.stderr,
-        )
-        return 1
+        print(f"Port {settings.port} in use — attempting orphan cleanup...", flush=True)
+        if not _free_port(settings.host, settings.port, label="api"):
+            print(
+                f"Port {settings.port} already in use (ALPHAFLOW_PORT). "
+                "Stop the conflicting process or change ALPHAFLOW_PORT in .env.",
+                file=sys.stderr,
+            )
+            return 1
     if _port_in_use(settings.host, settings.web_port):
-        print(
-            f"Port {settings.web_port} already in use (ALPHAFLOW_WEB_PORT). "
-            "Stop the conflicting process or change ALPHAFLOW_WEB_PORT in .env.",
-            file=sys.stderr,
-        )
-        return 1
+        print(f"Port {settings.web_port} in use — attempting orphan cleanup...", flush=True)
+        if not _free_port(settings.host, settings.web_port, label="web"):
+            print(
+                f"Port {settings.web_port} already in use (ALPHAFLOW_WEB_PORT). "
+                "Stop the conflicting process or change ALPHAFLOW_WEB_PORT in .env.",
+                file=sys.stderr,
+            )
+            return 1
 
     print("Checking external dependencies (PostgreSQL / Milvus / Neo4j)...", flush=True)
     statuses = asyncio.run(_check_deps_or_exit(settings))
@@ -338,6 +413,16 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 def cmd_stop(_args: argparse.Namespace) -> int:
     _ensure_dirs()
+    host, api_port, web_port = "127.0.0.1", 9100, 9101
+    try:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from server.config import reload_settings
+
+        settings = reload_settings()
+        host, api_port, web_port = settings.host, settings.port, settings.web_port
+    except Exception:  # noqa: BLE001
+        pass
     stopped = False
     for name, pid_path, meta_path in (
         ("api", PID_API, META_API),
@@ -368,7 +453,14 @@ def cmd_stop(_args: argparse.Namespace) -> int:
         pid_path.unlink(missing_ok=True)
         meta_path.unlink(missing_ok=True)
 
-    # Orphan cleanup: nothing left if pid files cleared
+    # Free ports held by orphans (pid file lost / DETACHED_PROCESS drift)
+    for label, port in (("api", api_port), ("web", web_port)):
+        if _port_in_use(host, port):
+            if _free_port(host, port, label=label):
+                stopped = True
+            else:
+                print(f"  warning: {label} port {port} still busy", file=sys.stderr)
+
     if not stopped:
         print("No AlphaFlow processes were running.")
     return 0
@@ -376,8 +468,8 @@ def cmd_stop(_args: argparse.Namespace) -> int:
 
 def cmd_restart(args: argparse.Namespace) -> int:
     cmd_stop(args)
-    # Ensure ports free
-    time.sleep(0.5)
+    # Ensure ports free after kill
+    time.sleep(1.0)
     return cmd_start(args)
 
 

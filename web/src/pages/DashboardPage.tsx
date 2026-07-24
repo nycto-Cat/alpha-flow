@@ -77,31 +77,75 @@ export function DashboardPage() {
       return;
     }
     const syms = rows.map((r) => r.symbol).join(",");
-    const res = await fetch(`/api/quotes?symbols=${encodeURIComponent(syms)}`);
-    if (!res.ok) throw new Error(await res.text());
-    const data = await res.json();
+    // Prefer board snapshot DB (ms) over live /api/quotes (N× network)
+    let data: { items?: Quote[]; any_demo?: boolean; missing?: string[] } | null = null;
+    try {
+      const snapRes = await fetch(`/api/stocks/snapshots?symbols=${encodeURIComponent(syms)}`);
+      if (snapRes.ok) {
+        data = await snapRes.json();
+      }
+    } catch {
+      data = null;
+    }
+    const missing = new Set((data?.missing || []).map(String));
+    const got = new Set((data?.items || []).map((q) => String(q.symbol).replace(/\D/g, "").slice(-6)));
+    const needLive = rows.filter((r) => {
+      const code = r.symbol.replace(/\D/g, "").slice(-6);
+      return missing.has(r.symbol) || !got.has(code);
+    });
+    if (needLive.length > 0) {
+      try {
+        const liveRes = await fetch(
+          `/api/quotes?symbols=${encodeURIComponent(needLive.map((r) => r.symbol).join(","))}`,
+        );
+        if (liveRes.ok) {
+          const live = await liveRes.json();
+          data = {
+            items: [...(data?.items || []), ...(live.items || [])],
+            any_demo: Boolean(data?.any_demo) || Boolean(live.any_demo),
+          };
+        }
+      } catch {
+        /* keep snapshot-only */
+      }
+    }
+    if (!data) {
+      const res = await fetch(`/api/quotes?symbols=${encodeURIComponent(syms)}`);
+      if (!res.ok) throw new Error(await res.text());
+      data = await res.json();
+    }
+    const payload = data!;
     const map: Record<string, Quote> = {};
-    for (const q of data.items || []) {
+    for (const q of payload.items || []) {
       map[String(q.symbol).toUpperCase()] = q;
-      // also key by request symbol variants
       map[String(q.symbol)] = q;
     }
     for (const r of rows) {
       const hit =
         map[r.symbol] ||
         map[r.symbol.toUpperCase()] ||
-        (data.items || []).find(
+        (payload.items || []).find(
           (q: Quote) =>
             String(q.symbol).replace(/\D/g, "") === r.symbol.replace(/\D/g, ""),
         );
       if (hit) map[r.symbol] = hit;
     }
     setQuotes(map);
-    setAnyDemo(Boolean(data.any_demo));
+    setAnyDemo(Boolean(payload.any_demo));
   }, []);
 
   const refresh = useCallback(async () => {
-    const [s, p, w, pred] = await Promise.all([
+    const workingP = fetch("/api/memory/working").then((r) => {
+      if (!r.ok) throw new Error(r.statusText);
+      return r.json();
+    });
+    // Start quotes as soon as watchlist is known — don't wait for summary/proactive
+    const quotesP = workingP.then((w) => {
+      const rows = (w.watchlist || []) as WatchRow[];
+      setWatchlist(rows);
+      return loadQuotes(rows);
+    });
+    const [s, p, , pred] = await Promise.all([
       fetch("/api/dashboard/summary").then((r) => {
         if (!r.ok) throw new Error(r.statusText);
         return r.json();
@@ -110,18 +154,12 @@ export function DashboardPage() {
         if (!r.ok) throw new Error(r.statusText);
         return r.json();
       }),
-      fetch("/api/memory/working").then((r) => {
-        if (!r.ok) throw new Error(r.statusText);
-        return r.json();
-      }),
+      quotesP,
       fetch("/api/predictions/latest").then((r) => (r.ok ? r.json() : null)).catch(() => null),
     ]);
     setSummary(s);
     setTimeline(p.items || []);
     setPredictions(pred);
-    const rows = (w.watchlist || []) as WatchRow[];
-    setWatchlist(rows);
-    await loadQuotes(rows);
     if (historyOpen) {
       const h = await fetch("/api/proactive?today=false&include_read=true&limit=40").then(
         (r) => {
