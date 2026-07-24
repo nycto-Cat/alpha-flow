@@ -2,14 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 
+from server.market import index_spot as index_spot_svc
 from server.market import overview as overview_svc
 from server.market import snapshots as snap
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api", tags=["stocks"])
+
+
+@router.get("/indices/spot")
+async def api_indices_spot() -> dict[str, Any]:
+    """Watch-list index spot: EM → Sina(s_) → Tencent (index-only APIs)."""
+    try:
+        return await asyncio.to_thread(index_spot_svc.fetch_watch_indices)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("indices/spot failed: %s", exc)
+        raise HTTPException(502, f"index spot failed: {exc}") from exc
 
 
 @router.get("/stocks")

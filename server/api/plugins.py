@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from server.config import get_settings
 from server.core.tools import demo_tools_enabled, run_tool
+from server.market.data_reconcile import latest_reconcile_reports, run_startup_reconcile
 from server.plugins.registry import (
     freshness_by_category,
     get_plugin,
@@ -149,9 +150,23 @@ async def api_freshness() -> dict[str, Any]:
 
 @router.get("/freshness/detail")
 async def api_freshness_detail(
-    category: str = Query(..., min_length=1, description="quote|news|announcement|fundamental"),
+    category: str = Query(..., min_length=1, description="quote|news|announcement|fundamental|dataset"),
 ) -> dict[str, Any]:
     detail = await freshness_svc.category_detail(category)
     if detail is None:
         raise HTTPException(400, f"unknown category: {category}")
     return detail
+
+
+@router.get("/freshness/reconcile")
+async def api_freshness_reconcile() -> dict[str, Any]:
+    """Latest full-range integrity reports for stock_daily / qlib (dataset tab)."""
+    return await latest_reconcile_reports()
+
+
+@router.post("/freshness/reconcile")
+async def api_freshness_reconcile_run(
+    fill: bool = Query(True, description="Whether to auto-fill recent holes"),
+) -> dict[str, Any]:
+    """Manual trigger: full-range audit + optional hole fill (may take minutes)."""
+    return await run_startup_reconcile(fill=fill, publish=True)

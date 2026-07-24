@@ -315,26 +315,44 @@ def run_backfill(
     checkpoint_path: Path | None = None,
     reset_checkpoint: bool = False,
     progress_every: int = 500,
+    only_dates: list[date] | None = None,
 ) -> dict[str, Any]:
-    """Backfill stock_daily for [start,end] trading days across universe."""
+    """Backfill stock_daily for [start,end] trading days across universe.
+
+    If ``only_dates`` is set, only those trading days are written (still fetches
+    hist over the min→max span for efficiency).
+    """
     cp_path = checkpoint_path or CHECKPOINT_PATH
-    start_d, end_d = resolve_date_range(months=months, start=start, end=end)
+    if only_dates:
+        sorted_only = sorted({d if isinstance(d, date) else date.fromisoformat(str(d)[:10]) for d in only_dates})
+        if not sorted_only:
+            return {
+                "ok": True,
+                "start": None,
+                "end": None,
+                "trade_days": 0,
+                "universe": universe,
+                "success": 0,
+                "failed": 0,
+                "skipped": True,
+                "message": "only_dates empty",
+            }
+        start_d, end_d = sorted_only[0], sorted_only[-1]
+        trade_days = sorted_only
+    else:
+        start_d, end_d = resolve_date_range(months=months, start=start, end=end)
+        trade_days = trade_dates_sina(start_d, end_d)
+    trade_date_set = set(trade_days)
     sched_log.info(
-        "stock_daily backfill start range=%s..%s universe=%s workers=%d",
+        "stock_daily backfill start range=%s..%s universe=%s workers=%d days=%d",
         start_d,
         end_d,
         universe,
         workers,
-    )
-
-    trade_days = trade_dates_sina(start_d, end_d)
-    trade_date_set = set(trade_days)
-    codes = resolve_universe(universe)
-    sched_log.info(
-        "stock_daily backfill calendar=%d days universe=%d symbols",
         len(trade_days),
-        len(codes),
     )
+    codes = resolve_universe(universe)
+    sched_log.info("stock_daily backfill universe_size=%d", len(codes))
 
     try:
         snap_meta = load_snapshot_meta_map_sync()

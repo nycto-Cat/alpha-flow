@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type MouseEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   Badge,
@@ -84,11 +84,22 @@ export function PaperPage() {
     if (!symbol?.trim()) return;
     const qty = Number(window.prompt("数量", "100") || "0");
     const cost = Number(window.prompt("成本价", "0") || "0");
-    await fetch("/api/memory/positions", {
+    const res = await fetch("/api/memory/positions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ symbol: symbol.trim(), quantity: qty, cost }),
     });
+    if (!res.ok) throw new Error(await res.text());
+    await refresh();
+  };
+
+  const remove = async (symbol: string, e: MouseEvent) => {
+    e.stopPropagation();
+    if (!window.confirm(`确认删除模拟持仓 ${symbol}？`)) return;
+    const res = await fetch(`/api/memory/positions/${encodeURIComponent(symbol)}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) throw new Error(await res.text());
     await refresh();
   };
 
@@ -102,10 +113,10 @@ export function PaperPage() {
           </p>
         </div>
         <div className="flex gap-2">
-          <Button variant="secondary" size="sm" onClick={() => void refresh()}>
+          <Button variant="secondary" size="sm" onClick={() => void refresh().catch((e: Error) => setError(e.message))}>
             刷新
           </Button>
-          <Button size="sm" onClick={() => void upsert()}>
+          <Button size="sm" onClick={() => void upsert().catch((e: Error) => setError(e.message))}>
             录入持仓
           </Button>
         </div>
@@ -130,6 +141,7 @@ export function PaperPage() {
                 <TH className="text-right">现价 / 涨跌</TH>
                 <TH className="text-right">市值</TH>
                 <TH className="text-right">浮盈</TH>
+                <TH className="text-right">操作</TH>
               </TR>
             </THead>
             <TBody>
@@ -170,6 +182,15 @@ export function PaperPage() {
                         {pnl == null ? "—" : pnl.toFixed(2)}
                       </p>
                       <DataAsOf value={q?.data_asof} />
+                    </TD>
+                    <TD className="text-right">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={(e) => void remove(p.symbol, e).catch((err: Error) => setError(err.message))}
+                      >
+                        删除
+                      </Button>
                     </TD>
                   </TR>
                 );

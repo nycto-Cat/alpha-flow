@@ -16,6 +16,7 @@ CATEGORY_LABELS = {
     "news": "资讯",
     "announcement": "公告",
     "fundamental": "基本面",
+    "dataset": "数据集",
 }
 
 # Knowledge source_type aliases per freshness category
@@ -58,15 +59,17 @@ async def list_source_status() -> dict[str, Any]:
         age = (now - asof).total_seconds() / 60.0 if asof else None
         thr = r.threshold_min or (
             settings.freshness_quote_min
-            if r.category in ("quote", "fundamental")
+            if r.category in ("quote", "fundamental", "dataset")
             else settings.freshness_news_min
         )
         status = r.status
-        if age is not None and age > thr:
+        # Dataset integrity is gap-based (set by reconcile), not wall-clock age
+        if r.category != "dataset" and age is not None and age > thr:
             status = "stale" if status != "down" else status
         if status in ("stale", "down"):
             any_stale = True
         remaining = round(thr - age, 1) if age is not None else None
+        detail = dict(r.detail or {})
         items.append(
             {
                 "source": r.source,
@@ -77,8 +80,12 @@ async def list_source_status() -> dict[str, Any]:
                 "status": status,
                 "age_minutes": round(age, 1) if age is not None else None,
                 "minutes_to_threshold": remaining,
-                "detail": dict(r.detail or {}),
-                "history": _history_window(r.detail or {}, now),
+                "detail": detail,
+                "history": _history_window(detail, now),
+                "gap_history": list(detail.get("gap_history") or [])[-20:]
+                if r.category == "dataset"
+                else [],
+                "last_reconcile": detail.get("last_reconcile") if r.category == "dataset" else None,
             }
         )
     return {
@@ -112,9 +119,18 @@ async def category_detail(category: str) -> dict[str, Any] | None:
     data = await list_source_status()
     sources = [it for it in data["items"] if it.get("category") == cat]
     any_stale = any(s.get("status") in ("stale", "down") for s in sources)
-    knowledge = await _recent_knowledge(cat, limit=12)
+    knowledge = await _recent_knowledge(cat, limit=12) if cat != "dataset" else []
     tips: list[str] = []
-    if any_stale or not sources:
+    if cat == "dataset":
+        if any_stale or not sources:
+            tips = [
+                "启动时会自动全区间核对交易日历 vs stock_daily / qlib calendars。",
+                "缺口超过 ALPHAFLOW_RECONCILE_MAX_DAYS 时只补最近 N 天；其余请手动回填。",
+                "stock_daily：uv run --no-sync python scripts/backfill_stock_daily.py --start YYYY-MM-DD --end YYYY-MM-DD",
+                "qlib：uv run --no-sync python scripts/qlib_data_build.py --full",
+                "也可在「任务」页手动执行「数据完整性对账」。",
+            ]
+    elif any_stale or not sources:
         tips = [
             "检查对应插件配置与依赖（插件页 → 健康检查 / 缺失环境变量）。",
             "在「任务」页手动执行「数据新鲜度巡检」job，刷新 data_source_status。",

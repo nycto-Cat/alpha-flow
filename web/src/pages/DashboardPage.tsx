@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
+import { IndexTickerBar } from "../components/IndexTickerBar";
 import {
   Badge,
   Button,
@@ -232,6 +233,8 @@ export function DashboardPage() {
 
   return (
     <div className="w-full space-y-5">
+      <IndexTickerBar />
+
       <div className="flex items-end justify-between gap-3">
         <div>
           <h1 className="text-page font-semibold text-ink">工作台</h1>

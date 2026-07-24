@@ -560,3 +560,17 @@ class StockTag(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
+
+class AppSetting(Base):
+    """Key-value app settings (e.g. research factor-eval window). Hot-read; no .env."""
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    value: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    group: Mapped[str] = mapped_column(String(64), nullable=False, default="general", index=True)
+    label: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+

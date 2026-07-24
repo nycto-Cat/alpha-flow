@@ -206,9 +206,9 @@ def _load_panel(
     universe: str,
     horizon: int,
 ) -> tuple[list[dict[str, Any]], str]:
-    today = date.today()
-    end_d = end or today.isoformat()
-    start_d = start or (today - timedelta(days=420)).isoformat()
+    from server.research.date_window import resolve_research_window_iso
+
+    start_d, end_d = resolve_research_window_iso(start, end)
 
     # Alt-data path: platform-native panels (news / announcement / graph / money flow)
     if is_alt_expression(expression):
@@ -316,7 +316,9 @@ def evaluate_expression(
         and float(test["icir"]) >= PASS_ICIR
         and bool(test["monotonic"])
     )
-    today = date.today()
+    from server.research.date_window import resolve_research_window_iso
+
+    start_iso, end_iso = resolve_research_window_iso(start, end)
     return {
         "ok": True,
         "passed": passed,
@@ -333,8 +335,8 @@ def evaluate_expression(
         "long_short_sharpe": test["long_short_sharpe"],
         "turnover": 0.25,
         "ic_series": test["ic_series"],
-        "start_date": start or (today - timedelta(days=420)).isoformat(),
-        "end_date": end or today.isoformat(),
+        "start_date": start_iso,
+        "end_date": end_iso,
         "pass_rule": f"test |IC|>{PASS_IC} & ICIR>{PASS_ICIR} & layer monotonic",
         "fail_reason": None
         if passed

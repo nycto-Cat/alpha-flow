@@ -72,12 +72,24 @@ class Settings(BaseSettings):
     freshness_daily_days: int = Field(default=1, alias="ALPHAFLOW_FRESHNESS_DAILY_DAYS")
     freshness_slow_days: int = Field(default=7, alias="ALPHAFLOW_FRESHNESS_SLOW_DAYS")
 
+    # Data reconcile (full-range integrity at startup)
+    # Empty → auto: MIN(trade_date) or ~3 months ago when table empty
+    data_start_date: str = Field(default="", alias="ALPHAFLOW_DATA_START_DATE")
+    reconcile_max_days: int = Field(default=10, alias="ALPHAFLOW_RECONCILE_MAX_DAYS")
+    reconcile_on_startup: bool = Field(default=True, alias="ALPHAFLOW_RECONCILE_ON_STARTUP")
+
     # Risk
     risk_gate_enabled: bool = Field(default=True, alias="ALPHAFLOW_RISK_GATE_ENABLED")
     number_check_enabled: bool = Field(default=True, alias="ALPHAFLOW_NUMBER_CHECK_ENABLED")
 
     # Demo tools (query_quote / calc_simple_ma / probe_echo) — off by default
     demo_tools: bool = Field(default=False, alias="ALPHAFLOW_DEMO_TOOLS")
+
+    # Dashboard watch indices (prefixed: sh000001,sz399001,…); empty → built-in 6
+    watch_indices: str = Field(
+        default="sh000001,sz399001,sz399006,sh000300,sh000688,bj899050",
+        alias="ALPHAFLOW_WATCH_INDICES",
+    )
 
     # Plugin placeholders
     tushare_token: str = Field(default="", alias="TUSHARE_TOKEN")
@@ -152,6 +164,9 @@ class Settings(BaseSettings):
             "scheduler_enabled": self.scheduler_enabled,
             "risk_gate_enabled": self.risk_gate_enabled,
             "demo_tools": self.demo_tools,
+            "data_start_date": self.data_start_date or None,
+            "reconcile_max_days": self.reconcile_max_days,
+            "reconcile_on_startup": self.reconcile_on_startup,
         }
 
 

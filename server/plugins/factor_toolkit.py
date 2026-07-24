@@ -247,6 +247,7 @@ def evaluate_factor(
 ) -> ToolResult:
     """三段评估：训练60%/验证20%/测试20%；测试段 IC 才算数。"""
     from server.research.alt_factors import is_alt_expression
+    from server.research.date_window import resolve_research_window_iso
     from server.research.factor_mining import evaluate_expression
 
     global _LAST_SUCCESS, _LAST_ASOF
@@ -258,13 +259,17 @@ def evaluate_factor(
             source="plugin.factor_toolkit.evaluate_factor",
             data_asof=_now(),
         )
+    start_iso, end_iso = resolve_research_window_iso(start, end)
     data = evaluate_expression(
         expr,
-        start=start,
-        end=end,
+        start=start_iso,
+        end=end_iso,
         universe=universe or "CSI300",
         horizon=int(horizon or 5),
     )
+    data["resolved_start"] = start_iso
+    data["resolved_end"] = end_iso
+    data["window_source"] = "call_params" if (start or end) else "default_trading_calendar"
     if not is_alt_expression(expr):
         try:
             ic_r = calc_ic(window=60, instruments=(universe or "csi300").lower(), factor_field=expr)
@@ -277,8 +282,8 @@ def evaluate_factor(
     ok = bool(data.get("ok"))
     passed = bool(data.get("passed"))
     summary = (
-        f"因子评估 {'通过' if passed else '未通过'}：测试段 IC={data.get('ic')} "
-        f"ICIR={data.get('icir')}（{data.get('pass_rule')}）"
+        f"因子评估 {'通过' if passed else '未通过'}：区间 {start_iso}→{end_iso}；"
+        f"测试段 IC={data.get('ic')} ICIR={data.get('icir')}（{data.get('pass_rule')}）"
         if ok
         else f"表达式非法：{data.get('error')}"
     )
@@ -517,14 +522,21 @@ class FactorToolkitPlugin(AlphaFlowPlugin):
                 description=(
                     "评估因子表达式：训练60%/验证20%/测试20% 三段；"
                     "返回 IC/ICIR/IC胜率/分层年化/多空夏普；仅测试段计入是否达标。"
+                    "start/end 为调用参数（无 .env）；省略时 end=最近交易日、start=end 前推 2 年。"
                     "支持量价表达式与 Alt.* 另类因子。"
                 ),
                 parameters={
                     "type": "object",
                     "properties": {
                         "expression": {"type": "string"},
-                        "start": {"type": "string"},
-                        "end": {"type": "string"},
+                        "start": {
+                            "type": "string",
+                            "description": "YYYY-MM-DD；省略则按交易日历默认",
+                        },
+                        "end": {
+                            "type": "string",
+                            "description": "YYYY-MM-DD；省略则最近交易日",
+                        },
                         "universe": {"type": "string", "default": "CSI300"},
                         "horizon": {"type": "integer", "default": 5},
                     },

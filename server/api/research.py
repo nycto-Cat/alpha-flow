@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from server.plugins.backtest_engine import run_factor_backtest
 from server.research import backtests as bt_svc
 from server.research import cases as case_svc
 from server.research import factors as factor_svc
@@ -67,6 +69,23 @@ class BacktestImportBody(BaseModel):
     equity: list[dict[str, Any]] = Field(default_factory=list)
     trades: list[dict[str, Any]] = Field(default_factory=list)
     meta: dict[str, Any] = Field(default_factory=dict)
+
+
+class BacktestRunBody(BaseModel):
+    factor_expression: str
+    topk: int = 50
+    n_drop: int = 5
+    start: str | None = None
+    end: str | None = None
+    benchmark: str = "sh000300"
+    universe: str = "csi300"
+    name: str | None = None
+
+
+class FactorEvaluateBody(BaseModel):
+    start: str | None = None
+    end: str | None = None
+    force: bool = True
 
 
 # ---- Selection cases ----
@@ -137,6 +156,22 @@ async def api_get_factor(factor_id: str) -> dict[str, Any]:
     return d
 
 
+@router.post("/factors/{factor_id}/evaluate")
+async def api_evaluate_factor(factor_id: str, body: FactorEvaluateBody) -> dict[str, Any]:
+    """Re-evaluate a factor on an explicit date window (call params; no .env)."""
+    d = await factor_svc.get_factor(factor_id)
+    if d is None:
+        raise HTTPException(404, "factor not found")
+    result = await factor_svc.evaluate_and_store_factor(
+        d,
+        force=body.force,
+        start=body.start,
+        end=body.end,
+    )
+    detail = await factor_svc.get_factor(factor_id)
+    return {"result": result, "factor": detail}
+
+
 @router.post("/factors")
 async def api_create_factor(body: FactorCreateBody) -> dict[str, Any]:
     return await factor_svc.upsert_factor(**body.model_dump())
@@ -172,6 +207,30 @@ async def api_get_backtest(backtest_id: str) -> dict[str, Any]:
 @router.post("/backtests/import")
 async def api_import_backtest(body: BacktestImportBody) -> dict[str, Any]:
     return await bt_svc.import_backtest_package(body.model_dump())
+
+
+@router.post("/backtests/run")
+async def api_run_backtest(body: BacktestRunBody) -> dict[str, Any]:
+    """Run real Qlib TopkDropout backtest (may take minutes)."""
+    tr = await asyncio.to_thread(
+        run_factor_backtest,
+        factor_expression=body.factor_expression,
+        topk=body.topk,
+        n_drop=body.n_drop,
+        start=body.start,
+        end=body.end,
+        benchmark=body.benchmark,
+        universe=body.universe,
+        name=body.name,
+    )
+    data = tr.data if isinstance(tr.data, dict) else {}
+    if not data.get("ok") or not data.get("backtest_id"):
+        raise HTTPException(400, detail=data.get("error") or tr.summary or "backtest failed")
+    detail = await bt_svc.get_backtest(str(data["backtest_id"]))
+    if detail is None:
+        raise HTTPException(500, "backtest persisted but not found")
+    detail["tool_summary"] = tr.summary
+    return detail
 
 
 # ---- Freshness (research-facing alias; plugins also expose /api/freshness) ----

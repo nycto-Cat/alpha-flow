@@ -133,7 +133,21 @@ async def test_backtest_import() -> None:
                 "win_rate": 0.55,
                 "profit_loss_ratio": 1.3,
                 "turnover": 1.8,
+                "monthly_returns": {"2024": [0.01] * 12},
             },
+            "equity": [
+                {"date": "2024-01-02", "equity": 1.0, "drawdown": 0.0},
+                {"date": "2024-01-03", "equity": 1.01, "drawdown": 0.0},
+            ],
+            "trades": [
+                {
+                    "date": "2024-01-02",
+                    "symbol": "SH600519",
+                    "side": "buy",
+                    "quantity": 100,
+                    "price": 1800,
+                }
+            ],
         }
     )
     assert pkg["id"]

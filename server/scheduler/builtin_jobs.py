@@ -13,12 +13,13 @@ from server.core.freshness_policy import format_cn_datetime
 from server.core.tools import ToolResult, run_tool
 from server.knowledge.connectors import announcement as ann_conn
 from server.knowledge.connectors import rss as rss_conn
+from server.market.data_reconcile import run_startup_reconcile
 from server.memory import cards as cards_mem
 from server.memory import working
 from server.research.freshness import append_status_history
 from server.scheduler.publish import append_run_log, publish_proactive
 from server.storage.db import get_session_factory
-from server.storage.models import AnalysisCard, DataSourceStatus, RoleGrowth
+from server.storage.models import DataSourceStatus, RoleGrowth
 
 logger = logging.getLogger("alphaflow.scheduler")
 
@@ -95,48 +96,22 @@ async def job_intraday_alert(job_id: str, **_kw: Any) -> dict[str, Any]:
 
 
 async def job_card_review(job_id: str, **_kw: Any) -> dict[str, Any]:
-    now = datetime.now(timezone.utc)
-    factory = get_session_factory()
-    reviewed = 0
-    async with factory() as db:
-        rows = (
-            await db.execute(
-                select(AnalysisCard).where(AnalysisCard.expires_at <= now).limit(50)
-            )
-        ).scalars().all()
-        for card in rows:
-            # Demo hit rate: odd symbol digits → hit
-            sym = card.symbol or ""
-            hit = bool(sym and int(sym[-1]) % 2 == 1) if sym.isdigit() else False
-            card.review_result = {
-                "hit": hit,
-                "reviewed_at": now.isoformat(),
-                "note": "到期回检（演示：基于标的尾号奇偶）",
-            }
-            growth = await db.get(RoleGrowth, card.created_by)
-            if growth is None:
-                growth = RoleGrowth(
-                    role_id=card.created_by,
-                    cards_total=1,
-                    cards_hit=1 if hit else 0,
-                    hit_rate=1.0 if hit else 0.0,
-                )
-                db.add(growth)
-            else:
-                if hit:
-                    growth.cards_hit = int(growth.cards_hit or 0) + 1
-                growth.hit_rate = (
-                    float(growth.cards_hit or 0) / float(growth.cards_total or 1)
-                )
-            reviewed += 1
-        await db.commit()
-    body = f"【卡片回检】本日处理到期卡片 {reviewed} 张，命中率已写入角色成长。"
-    return await publish_proactive(
+    review_again = bool(_kw.get("review_again"))
+    result = await cards_mem.review_due_cards(review_again=review_again, limit=500)
+    body = (
+        f"【卡片回检】处理 {result.get('reviewed', 0)} 张；"
+        f"隔离演示卡 {result.get('skipped_demo', 0)}；"
+        f"缺价跳过 {result.get('skipped_price', 0)}；"
+        f"未到期 {result.get('skipped_not_due', 0)}。"
+        f"命中率已按非污染卡片重算。"
+    )
+    pub = await publish_proactive(
         job_id=job_id,
         title="卡片回检完成",
         body=body,
         role_id="risk_officer",
     )
+    return {**pub, **result}
 
 
 async def job_news_ingest(job_id: str, **_kw: Any) -> dict[str, Any]:
@@ -241,9 +216,12 @@ async def job_factor_eval(job_id: str, **_kw: Any) -> dict[str, Any]:
 
     result = await run_factor_eval_job()
     n = int(result.get("evaluations_written") or 0)
+    win = result.get("window") or {}
     body = (
         f"【因子评估】本批处理 {result.get('processed')} 个因子，"
         f"写入 {n} 条 factor_evaluation（按 family 分批，batch={result.get('batch_size')}）。"
+        f"评估窗口 {result.get('start_date')}→{result.get('end_date')}"
+        f"（来源={win.get('source', 'pg_settings')}）。"
         f"链路：qlib 表达式 → 三段 IC/ICIR/分层。"
     )
     pub = await publish_proactive(
@@ -558,6 +536,12 @@ async def job_board_sync(job_id: str, **_kw: Any) -> dict[str, Any]:
     return {**pub, **result}
 
 
+async def job_data_reconcile(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """Full-range stock_daily / qlib integrity audit + capped hole fill."""
+    result = await run_startup_reconcile(fill=True, publish=True)
+    return {"job_id": job_id, **result}
+
+
 HANDLERS: dict[str, Any] = {
     "premarket_brief": job_premarket_brief,
     "close_review": job_close_review,
@@ -574,6 +558,7 @@ HANDLERS: dict[str, Any] = {
     "board_sync": job_board_sync,
     "stock_snapshot_refresh": job_stock_snapshot_refresh,
     "close_snapshot": job_close_snapshot,
+    "data_reconcile": job_data_reconcile,
     "custom": job_custom,
 }
 
@@ -702,6 +687,15 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "data_analyst",
         "handler": "close_snapshot",
         "prompt": "15:35 强制拉取全市场收盘快照并归档 stock_daily",
+        "push_mode": "timeline_only",
+    },
+    {
+        "id": "builtin_data_reconcile",
+        "name": "数据完整性对账",
+        "cron": "50 16 * * mon-fri",
+        "role_id": "data_analyst",
+        "handler": "data_reconcile",
+        "prompt": "全区间核对交易日历 vs stock_daily/qlib，按洞补拉（上限 RECONCILE_MAX_DAYS）",
         "push_mode": "timeline_only",
     },
     {

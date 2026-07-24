@@ -92,6 +92,14 @@ async def api_position_upsert(body: PositionBody) -> dict[str, Any]:
     )
 
 
+@router.delete("/memory/positions/{symbol}")
+async def api_position_delete(symbol: str) -> dict[str, Any]:
+    ok = await working.delete_position(symbol)
+    if not ok:
+        raise HTTPException(404, "not found")
+    return {"ok": True}
+
+
 @router.get("/memory/cards")
 async def api_cards(
     symbol: str | None = None,
@@ -99,6 +107,26 @@ async def api_cards(
 ) -> dict[str, Any]:
     items = await cards.list_cards(symbol=symbol, limit=limit)
     return {"items": items, "count": len(items)}
+
+
+@router.post("/memory/cards/scan-demo")
+async def api_scan_demo_cards() -> dict[str, Any]:
+    """Mark cards with alphaflow.demo.* evidence as demo_polluted."""
+    return await cards.scan_demo_pollution()
+
+
+@router.delete("/memory/cards/demo-polluted")
+async def api_clear_demo_cards() -> dict[str, Any]:
+    """One-click clear: delete demo-polluted cards (incl. review_result) and recompute growth."""
+    return await cards.clear_demo_polluted_cards()
+
+
+@router.post("/memory/cards/review")
+async def api_review_cards(
+    review_again: bool = Query(False, description="Re-run review for due/already-reviewed non-demo cards"),
+    limit: int = Query(500, ge=1, le=2000),
+) -> dict[str, Any]:
+    return await cards.review_due_cards(review_again=review_again, limit=limit)
 
 
 @router.get("/memory/cards/{card_id}")

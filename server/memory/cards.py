@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+import logging
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
@@ -11,10 +12,14 @@ from sqlalchemy import select
 
 from server.config import get_settings
 from server.core.embedding import EmbeddingProvider
+from server.market.symbol_sources import normalize_symbol
+from server.memory import card_review as rev
 from server.memory import graph as kg
 from server.storage.db import get_session_factory
 from server.storage.milvus import upsert_vectors
-from server.storage.models import AnalysisCard, RoleGrowth
+from server.storage.models import AnalysisCard, RoleGrowth, StockDaily
+
+logger = logging.getLogger(__name__)
 
 
 def _expires_at() -> datetime:
@@ -177,8 +182,11 @@ async def search_cards_by_symbol(symbol: str, *, limit: int = 10) -> list[dict[s
 
 def _card_dict(r: AnalysisCard) -> dict[str, Any]:
     hit = None
-    if r.review_result and isinstance(r.review_result, dict):
-        hit = r.review_result.get("hit")
+    rr = r.review_result if isinstance(r.review_result, dict) else None
+    if rr:
+        hit = rr.get("hit")
+    meta = dict(r.meta or {})
+    demo = bool(meta.get("demo_polluted")) or rev.is_demo_polluted(list(r.evidence or []))
     return {
         "id": r.id,
         "symbol": r.symbol,
@@ -189,25 +197,325 @@ def _card_dict(r: AnalysisCard) -> dict[str, Any]:
         "created_by": r.created_by,
         "created_at": r.created_at.isoformat() if r.created_at else None,
         "expires_at": r.expires_at.isoformat() if r.expires_at else None,
-        "review_result": r.review_result,
+        "review_result": rr,
         "hit": hit,
+        "verdict": (rr or {}).get("verdict"),
+        "demo_polluted": demo,
+        "meta": meta,
         "session_id": r.session_id,
     }
 
 
-async def list_growth() -> list[dict[str, Any]]:
+async def _eod_close(db: Any, symbol: str, on_or_before: date) -> tuple[date | None, float | None]:
+    """Last stock_daily.close on or before date — never live quote."""
+    code = normalize_symbol(symbol)
+    if not code:
+        return None, None
+    row = (
+        await db.execute(
+            select(StockDaily)
+            .where(
+                StockDaily.symbol == code,
+                StockDaily.trade_date <= on_or_before,
+                StockDaily.close.is_not(None),
+            )
+            .order_by(StockDaily.trade_date.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if row is None or row.close is None:
+        return None, None
+    return row.trade_date, float(row.close)
+
+
+async def scan_demo_pollution() -> dict[str, Any]:
+    """Mark cards whose evidence cites alphaflow.demo.* as demo_polluted=true."""
+    factory = get_session_factory()
+    marked = 0
+    already = 0
+    clean = 0
+    async with factory() as db:
+        rows = (await db.execute(select(AnalysisCard))).scalars().all()
+        for card in rows:
+            polluted = rev.is_demo_polluted(list(card.evidence or []))
+            meta = dict(card.meta or {})
+            if polluted:
+                if meta.get("demo_polluted"):
+                    already += 1
+                else:
+                    meta["demo_polluted"] = True
+                    meta["demo_isolated_at"] = datetime.now(timezone.utc).isoformat()
+                    card.meta = meta
+                    marked += 1
+            else:
+                if meta.pop("demo_polluted", None) is not None:
+                    meta.pop("demo_isolated_at", None)
+                    card.meta = meta
+                clean += 1
+        await db.commit()
+    return {
+        "ok": True,
+        "marked": marked,
+        "already_marked": already,
+        "clean": clean,
+        "total": marked + already + clean,
+    }
+
+
+async def clear_demo_polluted_cards() -> dict[str, Any]:
+    """Delete demo-polluted cards (and their review_result) then recompute growth."""
+    factory = get_session_factory()
+    deleted_ids: list[str] = []
+    async with factory() as db:
+        rows = (await db.execute(select(AnalysisCard))).scalars().all()
+        for card in rows:
+            meta = dict(card.meta or {})
+            if meta.get("demo_polluted") or rev.is_demo_polluted(list(card.evidence or [])):
+                deleted_ids.append(card.id)
+                await db.delete(card)
+        await db.commit()
+    growth = await recompute_growth()
+    return {"ok": True, "deleted": len(deleted_ids), "ids": deleted_ids[:50], "growth": growth}
+
+
+async def recompute_growth() -> list[dict[str, Any]]:
+    """Rebuild RoleGrowth from non-demo cards with definitive hit True/False."""
     factory = get_session_factory()
     async with factory() as db:
-        rows = (await db.execute(select(RoleGrowth).order_by(RoleGrowth.role_id))).scalars().all()
-        return [
+        rows = (await db.execute(select(AnalysisCard))).scalars().all()
+        stats: dict[str, dict[str, int]] = {}
+        demo_by_role: dict[str, int] = {}
+        for card in rows:
+            role = card.created_by or "unknown"
+            meta = dict(card.meta or {})
+            if meta.get("demo_polluted") or rev.is_demo_polluted(list(card.evidence or [])):
+                demo_by_role[role] = demo_by_role.get(role, 0) + 1
+                continue
+            bucket = stats.setdefault(role, {"total": 0, "reviewed": 0, "hit": 0, "neutral": 0})
+            bucket["total"] += 1
+            rr = card.review_result if isinstance(card.review_result, dict) else None
+            if not rr:
+                continue
+            hit = rr.get("hit")
+            if hit is True:
+                bucket["reviewed"] += 1
+                bucket["hit"] += 1
+            elif hit is False:
+                bucket["reviewed"] += 1
+            else:
+                bucket["neutral"] += 1
+
+        existing = (await db.execute(select(RoleGrowth))).scalars().all()
+        by_id = {g.role_id: g for g in existing}
+        role_ids = set(stats) | set(demo_by_role) | set(by_id)
+        out: list[dict[str, Any]] = []
+        for role_id in sorted(role_ids):
+            st = stats.get(role_id, {"total": 0, "reviewed": 0, "hit": 0, "neutral": 0})
+            reviewed = st["reviewed"]
+            hits = st["hit"]
+            rate = (hits / reviewed) if reviewed else 0.0
+            demo_n = demo_by_role.get(role_id, 0)
+            report = (
+                f"{role_id} 真实卡片 {st['total']} 张（已回检可判定 {reviewed}，命中 {hits}，"
+                f"中性未验证 {st['neutral']}）；命中率 {rate:.0%}。"
+            )
+            if demo_n:
+                report += f" 另有演示期卡片 {demo_n} 张已隔离，不计入命中率。"
+            growth = by_id.get(role_id)
+            if growth is None:
+                growth = RoleGrowth(
+                    role_id=role_id,
+                    cards_total=st["total"],
+                    cards_hit=hits,
+                    hit_rate=rate,
+                    report=report,
+                )
+                db.add(growth)
+            else:
+                growth.cards_total = st["total"]
+                growth.cards_hit = hits
+                growth.hit_rate = rate
+                growth.report = report
+            out.append(
+                {
+                    "role_id": role_id,
+                    "cards_total": st["total"],
+                    "cards_hit": hits,
+                    "cards_reviewed": reviewed,
+                    "cards_neutral_unverified": st["neutral"],
+                    "hit_rate": rate,
+                    "demo_isolated": demo_n,
+                    "report": report,
+                }
+            )
+        await db.commit()
+        return out
+
+
+async def review_due_cards(
+    *,
+    review_again: bool = False,
+    limit: int = 500,
+    as_of: datetime | None = None,
+) -> dict[str, Any]:
+    """Review expired (or all if review_again) non-demo cards using stock_daily EOD closes."""
+    now = as_of or datetime.now(timezone.utc)
+    factory = get_session_factory()
+    reviewed = 0
+    skipped_demo = 0
+    skipped_price = 0
+    skipped_not_due = 0
+    results: list[dict[str, Any]] = []
+
+    async with factory() as db:
+        rows = (
+            await db.execute(select(AnalysisCard).order_by(AnalysisCard.expires_at.asc()).limit(limit))
+        ).scalars().all()
+        for card in rows:
+            meta = dict(card.meta or {})
+            if meta.get("demo_polluted") or rev.is_demo_polluted(list(card.evidence or [])):
+                if not meta.get("demo_polluted"):
+                    meta["demo_polluted"] = True
+                    meta["demo_isolated_at"] = now.isoformat()
+                    card.meta = meta
+                skipped_demo += 1
+                continue
+
+            due = card.expires_at
+            if due and due.tzinfo is None:
+                due = due.replace(tzinfo=timezone.utc)
+            if review_again:
+                # Force re-check all non-demo cards (rewrite stubs / refresh growth)
+                pass
+            else:
+                if card.review_result is not None:
+                    continue
+                if due and due > now:
+                    skipped_not_due += 1
+                    continue
+
+            created = card.created_at or now
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            create_d = created.date()
+            # Align to trading calendar via stock_daily on_or_before; never use live quotes.
+            # If not yet expired, review_again uses today as the end of the interval.
+            if due and due.date() <= now.date():
+                due_d = due.date()
+            elif review_again:
+                due_d = now.date()
+            else:
+                due_d = (due or now).date()
+
+            evidence_px = rev.extract_evidence_price(list(card.evidence or []))
+            baseline_source = "evidence"
+            baseline_date = create_d
+            baseline_price = evidence_px
+            if baseline_price is None:
+                bd, bp = await _eod_close(db, str(card.symbol or ""), create_d)
+                if bd is None or bp is None:
+                    card.review_result = {
+                        "hit": None,
+                        "verdict": "no_price",
+                        "reason": f"无法取得基准价（evidence 无成交价且 stock_daily 无 {create_d} 及之前收盘）",
+                        "baseline_date": create_d.isoformat(),
+                        "review_date": due_d.isoformat(),
+                        "reviewed_at": now.isoformat(),
+                        "note": "无基准价，跳过命中判定",
+                    }
+                    skipped_price += 1
+                    continue
+                baseline_date, baseline_price = bd, bp
+                baseline_source = "stock_daily.close"
+
+            rd, rp = await _eod_close(db, str(card.symbol or ""), due_d)
+            if rd is None or rp is None:
+                card.review_result = {
+                    "hit": None,
+                    "verdict": "no_price",
+                    "reason": f"无法取得回检价（stock_daily 无 {due_d} 及之前收盘）",
+                    "baseline_price": baseline_price,
+                    "baseline_date": baseline_date.isoformat(),
+                    "baseline_source": baseline_source,
+                    "review_date": due_d.isoformat(),
+                    "reviewed_at": now.isoformat(),
+                    "note": "无回检收盘价，跳过命中判定",
+                }
+                skipped_price += 1
+                continue
+
+            rr = rev.build_review_result(
+                view=str(card.view or "关注"),
+                baseline_price=float(baseline_price),
+                baseline_date=baseline_date,
+                baseline_source=baseline_source,
+                review_price=float(rp),
+                review_date=rd,
+                reviewed_at=now,
+            )
+            card.review_result = rr
+            reviewed += 1
+            results.append({"id": card.id, "symbol": card.symbol, **rr})
+
+        await db.commit()
+
+    growth = await recompute_growth()
+    return {
+        "ok": True,
+        "reviewed": reviewed,
+        "skipped_demo": skipped_demo,
+        "skipped_price": skipped_price,
+        "skipped_not_due": skipped_not_due,
+        "review_again": review_again,
+        "results": results[:30],
+        "growth": growth,
+    }
+
+
+async def list_growth() -> list[dict[str, Any]]:
+    """Role growth for real cards + separate demo isolation summary."""
+    # Prefer live recompute so UI always matches cards table
+    recomputed = await recompute_growth()
+    factory = get_session_factory()
+    async with factory() as db:
+        demo_cards = (
+            await db.execute(select(AnalysisCard).order_by(AnalysisCard.created_at.desc()).limit(200))
+        ).scalars().all()
+    demo_items = [
+        _card_dict(c)
+        for c in demo_cards
+        if (c.meta or {}).get("demo_polluted") or rev.is_demo_polluted(list(c.evidence or []))
+    ]
+    return [
+        {
+            **g,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "group": "real",
+        }
+        for g in recomputed
+    ] + (
+        [
             {
-                "role_id": r.role_id,
-                "cards_total": r.cards_total,
-                "cards_hit": r.cards_hit,
-                "hit_rate": r.hit_rate,
-                "report": r.report
-                or f"{r.role_id} 共产出 {r.cards_total} 张分析卡片，命中率 {r.hit_rate:.0%}。",
-                "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+                "role_id": "__demo_isolated__",
+                "cards_total": len(demo_items),
+                "cards_hit": 0,
+                "hit_rate": 0.0,
+                "demo_isolated": len(demo_items),
+                "report": f"演示期卡片（已隔离）共 {len(demo_items)} 张，不计入命中率统计。",
+                "group": "demo_isolated",
+                "cards": [
+                    {
+                        "id": c["id"],
+                        "symbol": c["symbol"],
+                        "title": c["title"],
+                        "created_by": c["created_by"],
+                        "created_at": c["created_at"],
+                    }
+                    for c in demo_items[:40]
+                ],
+                "updated_at": datetime.now(timezone.utc).isoformat(),
             }
-            for r in rows
         ]
+        if demo_items
+        else []
+    )

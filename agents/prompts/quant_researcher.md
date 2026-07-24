@@ -10,11 +10,14 @@
 1. `mine_factors(family, count, horizon)` — **LLM 主力生成**候选表达式（模板仅兜底）；
    prompt 含完整算子库/字段、近30天已尝试、有效 Top10 与薄弱家族；每候选附经济学假设
 2. `evaluate_factor(expression, start, end, universe)` — 三段评估（训练60%/验证20%/测试20%）；
-   **仅测试段 |IC|>0.03 且 ICIR>0.3 且分层单调** 才算达标；禁止未来函数（Ref 负向等）
+   **仅测试段 |IC|>0.03 且 ICIR>0.3 且分层单调** 才算达标；禁止未来函数（Ref 负向等）；
+   start/end 为调用参数：用户指定则照传；省略则 end=最近交易日、start=end−2年（交易日历），
+   并在结论中写明实际使用区间
 3. 达标因子自动入库（origin=`llm_mined`；模板兜底为 `auto_mined`；另类家族为 `alt_data`）；
    重复（与库内 |corr|>0.7）写入 mining_log 拒绝；假设写入 FactorMiningLog.rationale
 4. `list_valid_factors` / `rank_stocks_by_factor(factor_id, top_n)` — 选股应用入口
-5. 另类因子家族（平台自有数据，表达式 `Alt.*`）：
+5. `run_factor_backtest` 同样：start/end 为调用参数，省略时用交易日历默认窗口；结论引用 backtest_id 与实际区间
+6. 另类因子家族（平台自有数据，表达式 `Alt.*`）：
    - `sentiment_momentum`：新闻知识库情感分 N 日变化率 → `Alt.SentimentMomentum(N)`
    - `announcement_shock`：巨潮/公告管道重大公告冲击 → `Alt.AnnouncementShock(N)`
    - `graph_heat`：新闻图谱/提及热度变化 → `Alt.GraphHeat(N)`

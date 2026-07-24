@@ -306,6 +306,30 @@ export function StockPage() {
   const [loading, setLoading] = useState(false);
   const [klineSource, setKlineSource] = useState<"live" | "qlib">("live");
   const [klinePeriod, setKlinePeriod] = useState("day");
+  const [inWatchlist, setInWatchlist] = useState(false);
+  const [watchBusy, setWatchBusy] = useState(false);
+
+  const bareCode = (ov?.symbol || symbol).replace(/\D/g, "").slice(-6).padStart(6, "0");
+
+  const loadWatchStatus = useCallback(async () => {
+    const code = (symbol || "").replace(/\D/g, "").slice(-6);
+    if (!code) {
+      setInWatchlist(false);
+      return;
+    }
+    try {
+      const res = await fetch("/api/memory/working");
+      if (!res.ok) return;
+      const data = await res.json();
+      const rows = (data.watchlist || []) as Array<{ symbol?: string }>;
+      const hit = rows.some(
+        (r) => String(r.symbol || "").replace(/\D/g, "").slice(-6).padStart(6, "0") === code.padStart(6, "0"),
+      );
+      setInWatchlist(hit);
+    } catch {
+      /* ignore */
+    }
+  }, [symbol]);
 
   const load = useCallback(async () => {
     if (!symbol) return;
@@ -331,6 +355,10 @@ export function StockPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    void loadWatchStatus();
+  }, [loadWatchStatus]);
 
   const q = (ov?.quote?.data || {}) as Record<string, unknown>;
   const fields = (q.fields || {}) as Record<string, FieldMeta>;
@@ -716,12 +744,33 @@ export function StockPage() {
     };
   }, [seriesAny, bars, tokens, themeId]);
 
-  const addWatch = async () => {
-    await fetch("/api/memory/watchlist", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ symbol, name: name || undefined }),
-    });
+  const toggleWatch = async () => {
+    const sym = bareCode || symbol;
+    if (!sym || watchBusy) return;
+    setWatchBusy(true);
+    try {
+      if (inWatchlist) {
+        const ok = window.confirm(`确定将 ${sym} 移出自选？`);
+        if (!ok) return;
+        const res = await fetch(`/api/memory/watchlist/${encodeURIComponent(sym)}`, {
+          method: "DELETE",
+        });
+        if (!res.ok && res.status !== 404) throw new Error(await res.text());
+        setInWatchlist(false);
+      } else {
+        const res = await fetch("/api/memory/watchlist", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ symbol: sym, name: name || undefined }),
+        });
+        if (!res.ok) throw new Error(await res.text());
+        setInWatchlist(true);
+      }
+    } catch (e) {
+      window.alert(e instanceof Error ? e.message : String(e));
+    } finally {
+      setWatchBusy(false);
+    }
   };
 
   const startAnalysis = () => {
@@ -781,8 +830,13 @@ export function StockPage() {
           <Button variant="secondary" size="sm" onClick={() => void load()} disabled={loading}>
             {loading ? "加载中…" : "刷新"}
           </Button>
-          <Button variant="secondary" size="sm" onClick={() => void addWatch()}>
-            加自选
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void toggleWatch()}
+            disabled={watchBusy || !bareCode}
+          >
+            {watchBusy ? "…" : inWatchlist ? "移出自选" : "加自选"}
           </Button>
           <Button size="sm" onClick={startAnalysis}>
             发起分析

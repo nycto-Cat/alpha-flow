@@ -125,6 +125,21 @@ async def upsert_position(
         }
 
 
+async def delete_position(symbol: str) -> bool:
+    factory = get_session_factory()
+    async with factory() as db:
+        row = (
+            await db.execute(
+                select(WorkingPosition).where(WorkingPosition.symbol == symbol.strip().upper())
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return False
+        await db.delete(row)
+        await db.commit()
+        return True
+
+
 async def touch_entities(
     entities: list[tuple[str, str]],
     *,

@@ -7,6 +7,8 @@ import { Link } from "react-router-dom";
 import ReactECharts from "echarts-for-react";
 import { Badge, Banner, Button, Card, Drawer, Table, TBody, TD, TH, THead, TR } from "../components/ui";
 import { accentAlpha, useThemeTokens } from "../styles/tokens";
+import { ReEvalDrawer } from "./research/ReEvalDrawer";
+import { RunBacktestDrawer } from "./research/RunBacktestDrawer";
 
 type TabId = "cases" | "factors" | "backtests";
 
@@ -360,6 +362,8 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
   const [hitStats, setHitStats] = useState<any[]>([]);
   const [overview, setOverview] = useState<any | null>(null);
   const [originFilter, setOriginFilter] = useState<string>("all");
+  const [reEvalOpen, setReEvalOpen] = useState(false);
+  const [compareWindows, setCompareWindows] = useState<string[]>([]);
 
   const load = useCallback(async () => {
     const q = new URLSearchParams({ limit: "500", sort: "abs_ic" });
@@ -453,10 +457,69 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
     return bySplit;
   }, [selected]);
 
+  const evalsByWindow = useMemo(() => {
+    const evs = selected?.evaluations || [];
+    const map: Record<string, any[]> = {};
+    for (const e of evs) {
+      const key = `${e.start_date}→${e.end_date}`;
+      (map[key] ||= []).push(e);
+    }
+    return Object.entries(map)
+      .map(([key, list]) => {
+        const primary =
+          list.find((x) => x?.meta?.primary || x?.meta?.split === "test") || list[0];
+        return { key, list, primary, start: primary?.start_date, end: primary?.end_date };
+      })
+      .sort((a, b) => String(b.end || "").localeCompare(String(a.end || "")));
+  }, [selected]);
+
+  useEffect(() => {
+    setCompareWindows([]);
+  }, [selected?.id]);
+
   const latest =
     splitEvals.test ||
     (selected?.evaluations || []).find((e: any) => e?.meta?.primary) ||
     selected?.evaluations?.[0];
+
+  const multiRangeIcOption = useMemo(() => {
+    const keys = compareWindows.length
+      ? compareWindows
+      : evalsByWindow.slice(0, 3).map((w) => w.key);
+    const colors = [tokens.accent, tokens.warn || "#c9a227", tokens.down, tokens.text.muted];
+    const series = keys.map((key, idx) => {
+      const group = evalsByWindow.find((w) => w.key === key);
+      const ev =
+        group?.list.find((x) => x?.meta?.split === "test" || x?.meta?.primary) || group?.primary;
+      const seriesPts = ev?.ic_series || [];
+      return {
+        name: key,
+        type: "line" as const,
+        data: seriesPts.map((p: any) => [p.date, p.ic]),
+        smooth: true,
+        showSymbol: false,
+        lineStyle: { color: colors[idx % colors.length], width: 2 },
+      };
+    });
+    return {
+      backgroundColor: "transparent",
+      textStyle: { color: tokens.text.primary, fontFamily: "IBM Plex Mono, monospace" },
+      legend: { textStyle: { color: tokens.text.muted, fontSize: 10 }, top: 0 },
+      grid: { left: 40, right: 16, top: 40, bottom: 28 },
+      tooltip: { trigger: "axis" },
+      xAxis: {
+        type: "category",
+        axisLabel: { color: tokens.text.muted, fontSize: 10 },
+        axisLine: { lineStyle: { color: tokens.border.line } },
+      },
+      yAxis: {
+        type: "value",
+        axisLabel: { color: tokens.text.muted, fontSize: 10 },
+        splitLine: { lineStyle: { color: tokens.border.line } },
+      },
+      series,
+    };
+  }, [compareWindows, evalsByWindow, tokens, themeId]);
 
   const splitCurveOption = useMemo(() => {
     const splits = ["train", "valid", "test"] as const;
@@ -775,7 +838,12 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
                   </Card>
                 ) : null}
                 <Card className="p-4">
-                  <h3 className="text-[13px] font-semibold text-ink">{selected.name} · 三段 IC 曲线</h3>
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-[13px] font-semibold text-ink">{selected.name} · 三段 IC 曲线</h3>
+                    <Button size="sm" onClick={() => setReEvalOpen(true)}>
+                      重新评估
+                    </Button>
+                  </div>
                   {Object.keys(splitEvals).length >= 2 ? (
                     <ReactECharts option={splitCurveOption} style={{ height: 240 }} opts={{ renderer: "canvas" }} />
                   ) : latest?.ic_series?.length ? (
@@ -784,6 +852,35 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
                     <p className="py-8 text-center text-[12px] text-muted">无 IC 序列</p>
                   )}
                 </Card>
+                {evalsByWindow.length >= 2 ? (
+                  <Card className="p-4">
+                    <h3 className="text-[13px] font-semibold text-ink">多区间 IC 对比</h3>
+                    <p className="mb-2 text-[11px] text-muted">勾选下方评估历史中的区间进行对比（默认最近 3 个）</p>
+                    <div className="mb-2 flex flex-wrap gap-2">
+                      {evalsByWindow.map((w) => {
+                        const on = compareWindows.includes(w.key);
+                        return (
+                          <button
+                            key={w.key}
+                            type="button"
+                            onClick={() =>
+                              setCompareWindows((prev) =>
+                                on ? prev.filter((k) => k !== w.key) : [...prev, w.key],
+                              )
+                            }
+                            className={[
+                              "rounded border px-2 py-1 text-[11px]",
+                              on ? "border-accent text-accent bg-elevated" : "border-line text-muted",
+                            ].join(" ")}
+                          >
+                            {w.key} · IC {w.primary?.ic ?? "—"}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <ReactECharts option={multiRangeIcOption} style={{ height: 240 }} opts={{ renderer: "canvas" }} />
+                  </Card>
+                ) : null}
                 <Card className="p-4">
                   <h3 className="text-[13px] font-semibold text-ink">分层年化收益（测试段优先）</h3>
                   {latest?.layer_annual?.length ? (
@@ -793,34 +890,52 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
                   )}
                 </Card>
                 <Card className="p-0">
-                  <div className="border-b border-line px-4 py-3 text-[13px] font-semibold text-ink">评估历史</div>
-                  <Table>
-                    <THead>
-                      <TR>
-                        <TH>分段</TH>
-                        <TH>区间</TH>
-                        <TH>IC</TH>
-                        <TH>ICIR</TH>
-                        <TH>胜率</TH>
-                        <TH>多空夏普</TH>
-                      </TR>
-                    </THead>
-                    <TBody>
-                      {(selected.evaluations || []).map((e: any) => (
-                        <TR key={e.id}>
-                          <TD className="text-[11px]">{e.meta?.split || "—"}</TD>
-                          <TD className="font-mono text-[11px]">
-                            {e.start_date}→{e.end_date}
-                          </TD>
-                          <TD>{e.ic}</TD>
-                          <TD>{e.icir}</TD>
-                          <TD>{e.ic_win_rate}</TD>
-                          <TD>{e.long_short_sharpe}</TD>
-                        </TR>
-                      ))}
-                    </TBody>
-                  </Table>
+                  <div className="border-b border-line px-4 py-3 text-[13px] font-semibold text-ink">
+                    评估历史（按区间分组）
+                  </div>
+                  {evalsByWindow.length === 0 ? (
+                    <p className="py-8 text-center text-[12px] text-muted">暂无评估</p>
+                  ) : (
+                    evalsByWindow.map((w) => (
+                      <div key={w.key} className="border-b border-line last:border-0">
+                        <div className="flex items-center justify-between bg-elevated/40 px-4 py-2">
+                          <span className="font-mono text-[12px] text-ink">{w.key}</span>
+                          <Badge tone="info">IC {w.primary?.ic ?? "—"}</Badge>
+                        </div>
+                        <Table>
+                          <THead>
+                            <TR>
+                              <TH>分段</TH>
+                              <TH>IC</TH>
+                              <TH>ICIR</TH>
+                              <TH>胜率</TH>
+                              <TH>多空夏普</TH>
+                            </TR>
+                          </THead>
+                          <TBody>
+                            {w.list.map((e: any) => (
+                              <TR key={e.id}>
+                                <TD className="text-[11px]">{e.meta?.split || "—"}</TD>
+                                <TD>{e.ic}</TD>
+                                <TD>{e.icir}</TD>
+                                <TD>{e.ic_win_rate}</TD>
+                                <TD>{e.long_short_sharpe}</TD>
+                              </TR>
+                            ))}
+                          </TBody>
+                        </Table>
+                      </div>
+                    ))
+                  )}
                 </Card>
+                <ReEvalDrawer
+                  open={reEvalOpen}
+                  factorId={selected.id}
+                  factorName={selected.name}
+                  onClose={() => setReEvalOpen(false)}
+                  onError={onError}
+                  onDone={(factor) => setSelected(factor)}
+                />
               </>
             )}
           </div>
@@ -834,7 +949,9 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
   const { tokens, themeId } = useThemeTokens();
   const [items, setItems] = useState<any[]>([]);
   const [selected, setSelected] = useState<any | null>(null);
-  const [importing, setImporting] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [compareDetails, setCompareDetails] = useState<any[]>([]);
 
   const load = useCallback(async () => {
     const res = await fetch("/api/backtests");
@@ -853,45 +970,42 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
     setSelected(await res.json());
   };
 
-  const importSample = async () => {
-    setImporting(true);
-    try {
-      const res = await fetch("/api/backtests/import", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: "动量样例回测",
-          description: "外部导入样例（qlib 接入前）",
-          start_date: "2023-01-01",
-          end_date: "2024-12-31",
-          universe: "CSI300",
-          result: {
-            annual_return: 0.18,
-            sharpe: 1.35,
-            max_drawdown: -0.12,
-            win_rate: 0.56,
-            profit_loss_ratio: 1.4,
-            turnover: 2.1,
-          },
+  const onRunComplete = async (ids: string[]) => {
+    await load();
+    if (ids.length === 1) {
+      await openBt(ids[0]);
+      setCompareIds([]);
+      setCompareDetails([]);
+      return;
+    }
+    if (ids.length > 1) {
+      setCompareIds(ids);
+      const details = await Promise.all(
+        ids.map(async (id) => {
+          const res = await fetch(`/api/backtests/${id}`);
+          if (!res.ok) return null;
+          return res.json();
         }),
-      });
-      if (!res.ok) throw new Error(await res.text());
-      const data = await res.json();
-      await load();
-      setSelected(data);
-    } finally {
-      setImporting(false);
+      );
+      setCompareDetails(details.filter(Boolean));
+      if (details[0]) setSelected(details[0]);
     }
   };
 
   const equityOption = useMemo(() => {
     const eq = selected?.equity || [];
+    const bench = selected?.benchmark_equity || [];
+    const benchByDate = new Map(bench.map((p: any) => [p.date, p.equity]));
     return {
       backgroundColor: "transparent",
       textStyle: { color: tokens.text.primary, fontFamily: "IBM Plex Mono, monospace" },
       grid: { left: 44, right: 16, top: 28, bottom: 32 },
       tooltip: { trigger: "axis" },
-      legend: { data: ["净值", "回撤"], textStyle: { color: tokens.text.muted }, top: 0 },
+      legend: {
+        data: ["策略净值", "沪深300", "回撤"],
+        textStyle: { color: tokens.text.muted },
+        top: 0,
+      },
       xAxis: {
         type: "category",
         data: eq.map((p: any) => p.date),
@@ -915,12 +1029,20 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
       ],
       series: [
         {
-          name: "净值",
+          name: "策略净值",
           type: "line",
           data: eq.map((p: any) => p.equity),
           smooth: true,
           showSymbol: false,
           lineStyle: { color: tokens.accent, width: 2 },
+        },
+        {
+          name: "沪深300",
+          type: "line",
+          data: eq.map((p: any) => benchByDate.get(p.date) ?? null),
+          smooth: true,
+          showSymbol: false,
+          lineStyle: { color: tokens.text.muted, width: 1.5, type: "dashed" },
         },
         {
           name: "回撤",
@@ -995,37 +1117,73 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-3">
-        <p className="text-[13px] text-muted">列表展示年化 / 夏普 / 最大回撤；详情含净值、回撤阴影、月度热力与成交。</p>
-        <Button size="sm" disabled={importing} onClick={() => void importSample().catch((e: Error) => onError(e.message))}>
-          {importing ? "导入中…" : "导入回测结果"}
+        <p className="text-[13px] text-muted">
+          真实 Qlib TopkDropout；列表展示因子/区间/topk；区间在发起时指定，立即生效无需重启。
+        </p>
+        <Button size="sm" onClick={() => setDrawerOpen(true)}>
+          发起回测
         </Button>
       </div>
 
+      {compareDetails.length > 1 ? (
+        <Card className="p-4">
+          <h3 className="mb-2 text-[13px] font-semibold text-ink">并排对比</h3>
+          <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">
+            {compareDetails.map((b) => (
+              <button
+                key={b.id}
+                type="button"
+                onClick={() => setSelected(b)}
+                className={[
+                  "rounded border px-3 py-2 text-left",
+                  selected?.id === b.id ? "border-accent bg-elevated" : "border-line",
+                ].join(" ")}
+              >
+                <div className="truncate text-[13px] text-ink">{b.name}</div>
+                <div className="font-mono text-[11px] text-muted">
+                  {b.start_date}→{b.end_date}
+                </div>
+                <div className="mt-1 flex flex-wrap gap-1">
+                  <Badge tone="accent">年化 {((b.metrics?.annual_return ?? 0) * 100).toFixed(1)}%</Badge>
+                  <Badge tone="info">夏普 {(b.metrics?.sharpe ?? 0).toFixed?.(2) ?? "—"}</Badge>
+                </div>
+              </button>
+            ))}
+          </div>
+        </Card>
+      ) : null}
+
       <div className="grid gap-4 lg:grid-cols-[1fr_1.4fr]">
         <div className="space-y-2">
-          {items.map((b) => (
-            <button
-              key={b.id}
-              type="button"
-              onClick={() => void openBt(b.id).catch((e: Error) => onError(e.message))}
-              className={[
-                "flex w-full flex-col gap-1 rounded-[8px] border px-4 py-3 text-left",
-                selected?.id === b.id ? "border-accent-dim bg-elevated" : "border-line bg-panel hover:border-accent-dim",
-              ].join(" ")}
-            >
-              <span className="text-[14px] text-ink">{b.name}</span>
-              <span className="text-[11px] text-muted">
-                {b.start_date} → {b.end_date} · {b.universe}
-              </span>
-              <div className="mt-1 flex flex-wrap gap-2">
-                <Badge tone="accent">年化 {((b.metrics?.annual_return ?? 0) * 100).toFixed(1)}%</Badge>
-                <Badge tone="info">夏普 {b.metrics?.sharpe ?? "—"}</Badge>
-                <Badge tone="up">回撤 {((b.metrics?.max_drawdown ?? 0) * 100).toFixed(1)}%</Badge>
-              </div>
-            </button>
-          ))}
+          {items.map((b) => {
+            const expr = b.params?.factor_expression || "—";
+            const topk = b.params?.topk ?? "—";
+            const inCompare = compareIds.includes(b.id);
+            return (
+              <button
+                key={b.id}
+                type="button"
+                onClick={() => void openBt(b.id).catch((e: Error) => onError(e.message))}
+                className={[
+                  "flex w-full flex-col gap-1 rounded-[8px] border px-4 py-3 text-left",
+                  selected?.id === b.id ? "border-accent-dim bg-elevated" : "border-line bg-panel hover:border-accent-dim",
+                  inCompare ? "ring-1 ring-accent/40" : "",
+                ].join(" ")}
+              >
+                <span className="text-[14px] text-ink">{b.name}</span>
+                <span className="font-mono text-[11px] text-muted">
+                  {expr} · topk={topk} · {b.start_date} → {b.end_date}
+                </span>
+                <div className="mt-1 flex flex-wrap gap-2">
+                  <Badge tone="accent">年化 {((b.metrics?.annual_return ?? 0) * 100).toFixed(1)}%</Badge>
+                  <Badge tone="info">夏普 {(b.metrics?.sharpe ?? 0).toFixed?.(2) ?? b.metrics?.sharpe ?? "—"}</Badge>
+                  <Badge tone="up">回撤 {((b.metrics?.max_drawdown ?? 0) * 100).toFixed(1)}%</Badge>
+                </div>
+              </button>
+            );
+          })}
           {items.length === 0 ? (
-            <p className="py-10 text-center text-[13px] text-muted">暂无回测，点击右上角导入样例。</p>
+            <p className="py-10 text-center text-[13px] text-muted">暂无回测，点击右上角发起。</p>
           ) : null}
         </div>
 
@@ -1035,7 +1193,12 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
           ) : (
             <>
               <Card className="p-4">
-                <h3 className="text-[13px] font-semibold text-ink">净值曲线 · 回撤阴影</h3>
+                <h3 className="text-[13px] font-semibold text-ink">净值曲线 · 沪深300 · 回撤</h3>
+                <p className="mb-1 text-[11px] text-muted">
+                  费用假设：
+                  {selected.cost_assumptions?.label_zh ||
+                    "佣金万2.5（最低5元）+ 印花税0.05%（卖出）"}
+                </p>
                 <ReactECharts option={equityOption} style={{ height: 260 }} opts={{ renderer: "canvas" }} />
               </Card>
               <Card className="p-4">
@@ -1043,11 +1206,21 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
                 <div className="grid grid-cols-3 gap-2 text-[12px]">
                   {[
                     ["年化", `${((selected.metrics?.annual_return ?? 0) * 100).toFixed(2)}%`],
-                    ["夏普", selected.metrics?.sharpe],
+                    [
+                      "超额年化",
+                      selected.metrics?.excess_annual_return != null
+                        ? `${(selected.metrics.excess_annual_return * 100).toFixed(2)}%`
+                        : "—",
+                    ],
+                    ["夏普", selected.metrics?.sharpe != null ? Number(selected.metrics.sharpe).toFixed(2) : "—"],
                     ["最大回撤", `${((selected.metrics?.max_drawdown ?? 0) * 100).toFixed(2)}%`],
-                    ["胜率", selected.metrics?.win_rate],
-                    ["盈亏比", selected.metrics?.profit_loss_ratio],
-                    ["换手", selected.metrics?.turnover],
+                    [
+                      "波动率",
+                      selected.metrics?.volatility != null
+                        ? `${(selected.metrics.volatility * 100).toFixed(2)}%`
+                        : "—",
+                    ],
+                    ["换手", selected.metrics?.turnover != null ? Number(selected.metrics.turnover).toFixed(3) : "—"],
                   ].map(([k, v]) => (
                     <div key={String(k)} className="rounded-[6px] border border-line bg-elevated px-2 py-2">
                       <div className="text-muted">{k}</div>
@@ -1123,6 +1296,14 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
           )}
         </div>
       </div>
+      <RunBacktestDrawer
+        open={drawerOpen}
+        onClose={() => setDrawerOpen(false)}
+        onError={onError}
+        onComplete={(ids) => void onRunComplete(ids)}
+        initialExpression={selected?.expression || selected?.factors?.[0]?.formula || undefined}
+        initialName={selected?.name}
+      />
     </div>
   );
 }

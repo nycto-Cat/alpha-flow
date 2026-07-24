@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import ReactECharts from "echarts-for-react";
 import { Badge, Banner, Button, Card, CardHeader, Drawer } from "../components/ui";
@@ -66,8 +66,10 @@ export function MemoryPage() {
 
 function CardsTab({ onError }: { onError: (e: string | null) => void }) {
   const [items, setItems] = useState<any[]>([]);
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const load = useCallback(async () => {
-    const res = await fetch("/api/memory/cards");
+    const res = await fetch("/api/memory/cards?limit=200");
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
     setItems(data.items || []);
@@ -76,9 +78,68 @@ function CardsTab({ onError }: { onError: (e: string | null) => void }) {
     void load().catch((e: Error) => onError(e.message));
   }, [load, onError]);
 
+  const scanDemo = async () => {
+    setBusy(true);
+    try {
+      const res = await fetch("/api/memory/cards/scan-demo", { method: "POST" });
+      if (!res.ok) throw new Error(await res.text());
+      await load();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clearDemo = async () => {
+    if (!window.confirm("确认删除全部演示期污染卡片（含回检结果）？")) return;
+    setBusy(true);
+    try {
+      const res = await fetch("/api/memory/cards/demo-polluted", { method: "DELETE" });
+      if (!res.ok) throw new Error(await res.text());
+      await load();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const reviewAgain = async () => {
+    setBusy(true);
+    try {
+      const res = await fetch("/api/memory/cards/review?review_again=true", { method: "POST" });
+      if (!res.ok) throw new Error(await res.text());
+      await load();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const hitBadge = (c: any) => {
+    if (c.demo_polluted) return <Badge tone="muted">演示隔离</Badge>;
+    if (c.verdict === "no_price") return <Badge tone="warn">缺价</Badge>;
+    if (c.verdict === "neutral_unverified") return <Badge tone="info">中性未验证</Badge>;
+    if (c.hit === true) return <Badge tone="fresh">命中</Badge>;
+    if (c.hit === false) return <Badge tone="stale">未命中</Badge>;
+    return <span className="text-muted">待回检</span>;
+  };
+
   return (
     <Card>
-      <CardHeader title="分析卡片" subtitle="证据行强制含 [来源, 截至时间]" />
+      <CardHeader
+        title="分析卡片"
+        subtitle="证据行强制含 [来源, 截至时间]；点击行展开回检详情"
+        action={
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="secondary" disabled={busy} onClick={() => void scanDemo().catch((e: Error) => onError(e.message))}>
+              扫描演示污染
+            </Button>
+            <Button size="sm" variant="secondary" disabled={busy} onClick={() => void clearDemo().catch((e: Error) => onError(e.message))}>
+              清除演示卡
+            </Button>
+            <Button size="sm" disabled={busy} onClick={() => void reviewAgain().catch((e: Error) => onError(e.message))}>
+              {busy ? "处理中…" : "重跑回检"}
+            </Button>
+          </div>
+        }
+      />
       <Table>
         <THead>
           <TR>
@@ -99,40 +160,97 @@ function CardsTab({ onError }: { onError: (e: string | null) => void }) {
               </TD>
             </TR>
           ) : null}
-          {items.map((c) => (
-            <TR key={c.id}>
-              <TD mono>
-                {c.symbol ? (
-                  <Link className="text-accent hover:underline" to={`/stock/${encodeURIComponent(c.symbol)}`}>
-                    {c.symbol}
-                  </Link>
-                ) : (
-                  "—"
-                )}
-              </TD>
-              <TD>{c.view}</TD>
-              <TD mono>{Number(c.confidence || 0).toFixed(2)}</TD>
-              <TD>{c.created_by}</TD>
-              <TD className="text-muted text-[12px]">
-                {c.expires_at ? String(c.expires_at).slice(0, 16) : "—"}
-              </TD>
-              <TD>
-                {c.hit === true ? (
-                  <Badge tone="fresh">命中</Badge>
-                ) : c.hit === false ? (
-                  <Badge tone="stale">未命中</Badge>
-                ) : (
-                  <span className="text-muted">待回检</span>
-                )}
-              </TD>
-              <TD className="max-w-[320px] truncate text-[12px] text-muted">
-                {(c.evidence || [])[0] || "—"}
-              </TD>
-            </TR>
-          ))}
+          {items.map((c) => {
+            const open = expanded === c.id;
+            const rr = c.review_result || {};
+            return (
+              <Fragment key={c.id}>
+                <TR
+                  className={c.demo_polluted ? "opacity-60" : undefined}
+                  onClick={() => setExpanded(open ? null : c.id)}
+                >
+                  <TD mono>
+                    {c.symbol ? (
+                      <Link className="text-accent hover:underline" to={`/stock/${encodeURIComponent(c.symbol)}`}>
+                        {c.symbol}
+                      </Link>
+                    ) : (
+                      "—"
+                    )}
+                  </TD>
+                  <TD>{c.view}</TD>
+                  <TD mono>{Number(c.confidence || 0).toFixed(2)}</TD>
+                  <TD>{c.created_by}</TD>
+                  <TD className="text-muted text-[12px]">
+                    {c.expires_at ? String(c.expires_at).slice(0, 16) : "—"}
+                  </TD>
+                  <TD>{hitBadge(c)}</TD>
+                  <TD className="max-w-[320px] truncate text-[12px] text-muted">
+                    {(c.evidence || [])[0] || "—"}
+                  </TD>
+                </TR>
+                {open ? (
+                  <TR>
+                    <TD colSpan={7} className="bg-elevated/40">
+                      <div className="space-y-2 px-1 py-2 text-[12px]">
+                        <p className="font-medium text-ink">{c.title}</p>
+                        {c.demo_polluted ? (
+                          <p className="text-warn">演示期卡片（已隔离），不计入命中率。</p>
+                        ) : null}
+                        {rr && (rr.baseline_price != null || rr.reason) ? (
+                          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                            <ReviewMeta
+                              label="基准价 / 日期"
+                              value={`${rr.baseline_price ?? "—"} @ ${rr.baseline_date ?? "—"}`}
+                            />
+                            <ReviewMeta
+                              label="回检价 / 日期"
+                              value={`${rr.review_price ?? "—"} @ ${rr.review_date ?? "—"}`}
+                            />
+                            <ReviewMeta
+                              label="区间涨跌幅"
+                              value={
+                                rr.pct_change_pct != null
+                                  ? `${Number(rr.pct_change_pct).toFixed(2)}%`
+                                  : "—"
+                              }
+                            />
+                            <ReviewMeta
+                              label="判定"
+                              value={rr.verdict || (c.hit == null ? "—" : c.hit ? "hit" : "miss")}
+                            />
+                          </div>
+                        ) : (
+                          <p className="text-muted">尚无回检结果。到期后自动回检，或点击「重跑回检」。</p>
+                        )}
+                        {rr.reason || rr.note ? (
+                          <p className="text-ink">理由：{rr.reason || rr.note}</p>
+                        ) : null}
+                        {rr.baseline_source ? (
+                          <p className="text-muted">
+                            基准来源 {rr.baseline_source} · 回检来源 {rr.review_source || "stock_daily.close"}
+                            （禁止盘中实时价）
+                          </p>
+                        ) : null}
+                      </div>
+                    </TD>
+                  </TR>
+                ) : null}
+              </Fragment>
+            );
+          })}
         </TBody>
       </Table>
     </Card>
+  );
+}
+
+function ReviewMeta({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded-[6px] border border-line bg-panel px-2 py-1.5">
+      <div className="text-[11px] text-muted">{label}</div>
+      <div className="font-mono text-ink">{value}</div>
+    </div>
   );
 }
 
@@ -692,30 +810,61 @@ function EpisodicTab({ onError }: { onError: (e: string | null) => void }) {
 
 function GrowthTab({ onError }: { onError: (e: string | null) => void }) {
   const [items, setItems] = useState<any[]>([]);
-  useEffect(() => {
-    void fetch("/api/memory/growth")
+  const load = useCallback(() => {
+    return fetch("/api/memory/growth")
       .then((r) => r.json())
-      .then((d) => setItems(d.items || []))
-      .catch((e: Error) => onError(e.message));
-  }, [onError]);
+      .then((d) => setItems(d.items || []));
+  }, []);
+  useEffect(() => {
+    void load().catch((e: Error) => onError(e.message));
+  }, [load, onError]);
+
+  const real = items.filter((g) => g.group !== "demo_isolated");
+  const demo = items.find((g) => g.group === "demo_isolated");
 
   return (
-    <div className="grid gap-3 md:grid-cols-2">
-      {items.length === 0 ? (
-        <p className="col-span-full py-12 text-center text-[13px] text-muted">
-          暂无成长数据。产出分析卡片后按角色累计命中率。
-        </p>
-      ) : null}
-      {items.map((g) => (
-        <article key={g.role_id} className="rounded-[8px] border border-line bg-panel px-4 py-4">
-          <h3 className="text-[14px] text-accent">{g.role_id}</h3>
-          <p className="mt-2 font-num text-[28px] text-ink">{(g.hit_rate * 100).toFixed(0)}%</p>
-          <p className="text-[12px] text-muted">
-            卡片 {g.cards_total} · 命中 {g.cards_hit}
+    <div className="space-y-4">
+      <div className="grid gap-3 md:grid-cols-2">
+        {real.length === 0 ? (
+          <p className="col-span-full py-12 text-center text-[13px] text-muted">
+            暂无成长数据。产出分析卡片后按角色累计命中率（演示卡已隔离）。
           </p>
-          <p className="mt-3 text-[13px] text-ink">{g.report}</p>
-        </article>
-      ))}
+        ) : null}
+        {real.map((g) => (
+          <article key={g.role_id} className="rounded-[8px] border border-line bg-panel px-4 py-4">
+            <h3 className="text-[14px] text-accent">{g.role_id}</h3>
+            <p className="mt-2 font-num text-[28px] text-ink">{(g.hit_rate * 100).toFixed(0)}%</p>
+            <p className="text-[12px] text-muted">
+              真实卡片 {g.cards_total} · 可判定回检 {g.cards_reviewed ?? "—"} · 命中 {g.cards_hit}
+              {g.cards_neutral_unverified ? ` · 中性未验证 ${g.cards_neutral_unverified}` : ""}
+            </p>
+            <p className="mt-3 text-[13px] text-ink">{g.report}</p>
+          </article>
+        ))}
+      </div>
+
+      {demo ? (
+        <Card>
+          <CardHeader
+            title="演示期卡片（已隔离）"
+            subtitle="证据来源匹配 alphaflow.demo.*，不计入命中率"
+          />
+          <div className="px-4 py-3">
+            <p className="text-[13px] text-ink">{demo.report}</p>
+            <ul className="mt-3 max-h-56 space-y-1 overflow-auto text-[12px] text-muted">
+              {(demo.cards || []).map((c: any) => (
+                <li key={c.id}>
+                  {c.symbol || "—"} · {c.title} · {c.created_by} ·{" "}
+                  {c.created_at ? String(c.created_at).slice(0, 16) : ""}
+                </li>
+              ))}
+            </ul>
+            <p className="mt-2 text-[11px] text-muted">
+              可在「分析卡片」页一键清除演示卡。
+            </p>
+          </div>
+        </Card>
+      ) : null}
     </div>
   );
 }

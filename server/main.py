@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -15,6 +17,7 @@ from server.api.memory import router as memory_router
 from server.api.jobs import router as jobs_router
 from server.api.plugins import router as plugins_router
 from server.api.research import router as research_router
+from server.api.settings import router as settings_router
 from server.api.stocks import router as stocks_router
 from server.api.classification import router as classification_router
 from server.api.logs import router as logs_router
@@ -22,9 +25,12 @@ from server.config import ConfigError, get_settings, reload_settings
 from server.core.model_provider import ModelProvider
 from server.core.roles import load_roles
 from server.logging_setup import setup_logging
+from server.market.data_reconcile import run_startup_reconcile
 from server.plugins.registry import get_plugins
 from server.scheduler.manager import start_scheduler, stop_scheduler
 from server.storage.health import check_all_dependencies, init_all_storage, verify_dependencies_or_raise
+
+logger = logging.getLogger("alphaflow.scheduler")
 
 
 @asynccontextmanager
@@ -40,6 +46,19 @@ async def lifespan(_app: FastAPI):
 
         sync_demo_tools()
         await start_scheduler(settings)
+        # Full-range data integrity reconcile (non-blocking)
+        if settings.reconcile_on_startup:
+
+            async def _reconcile_bg() -> None:
+                try:
+                    # Let API accept traffic first
+                    await asyncio.sleep(2)
+                    result = await run_startup_reconcile(fill=True, publish=True)
+                    logger.info("startup reconcile finished ok=%s", result.get("ok"))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("startup reconcile soft-fail: %s", exc)
+
+            asyncio.create_task(_reconcile_bg())
     except ConfigError as exc:
         raise RuntimeError(str(exc)) from exc
     yield
@@ -67,6 +86,7 @@ app.include_router(memory_router)
 app.include_router(jobs_router)
 app.include_router(plugins_router)
 app.include_router(research_router)
+app.include_router(settings_router)
 app.include_router(classification_router)
 app.include_router(stocks_router)
 app.include_router(logs_router)

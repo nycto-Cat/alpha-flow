@@ -352,6 +352,8 @@ async def list_evaluation_ids() -> set[str]:
 
 def synthesize_evaluation_metrics(name: str) -> dict[str, Any]:
     """Fallback deterministic metrics when dataset tools are unavailable."""
+    from server.research.date_window import resolve_research_window_iso
+
     seed = sum(ord(c) for c in name) % 97
     ic = 0.02 + (seed % 20) * 0.002
     icir = 0.4 + (seed % 15) * 0.05
@@ -359,14 +361,15 @@ def synthesize_evaluation_metrics(name: str) -> dict[str, Any]:
     layers = [round(-0.1 + i * 0.05 + (seed % 5) * 0.001, 4) for i in range(5)]
     sharpe = round(0.8 + (seed % 12) * 0.1, 3)
     turnover = round(0.15 + (seed % 8) * 0.02, 3)
-    today = date.today()
+    start_iso, end_iso = resolve_research_window_iso(None, None)
+    end_d = date.fromisoformat(end_iso)
     series = []
     for i in range(12):
-        d = (today - timedelta(days=30 * (11 - i))).isoformat()
+        d = (end_d - timedelta(days=30 * (11 - i))).isoformat()
         series.append({"date": d, "ic": round(ic + 0.015 * math.sin(i + seed), 4)})
     return {
-        "start_date": (today - timedelta(days=365)).isoformat(),
-        "end_date": today.isoformat(),
+        "start_date": start_iso,
+        "end_date": end_iso,
         "ic": round(ic, 4),
         "icir": round(icir, 4),
         "ic_win_rate": round(win, 4),
@@ -378,20 +381,35 @@ def synthesize_evaluation_metrics(name: str) -> dict[str, Any]:
     }
 
 
-def evaluate_factor_via_toolkit(name: str, formula: str) -> dict[str, Any]:
+def evaluate_factor_via_toolkit(
+    name: str,
+    formula: str,
+    *,
+    start: str | None = None,
+    end: str | None = None,
+) -> dict[str, Any]:
     """Evaluate expression via mining 3-way split (qlib_bridge panel)."""
+    from server.research.date_window import resolve_research_window_iso
     from server.research.factor_mining import evaluate_expression
 
     if not formula or not str(formula).strip():
         return synthesize_evaluation_metrics(name)
 
-    ev = evaluate_expression(str(formula), universe="CSI300", horizon=5)
+    start_iso, end_iso = resolve_research_window_iso(start, end)
+    ev = evaluate_expression(
+        str(formula), universe="CSI300", horizon=5, start=start_iso, end=end_iso
+    )
     if not ev.get("ok"):
         from server.core.tools import run_tool
 
         ds = run_tool(
             "query_dataset_features",
-            {"instruments": "csi300", "fields": ["$close", "$volume", "$factor"]},
+            {
+                "instruments": "csi300",
+                "fields": ["$close", "$volume", "$factor"],
+                "start": start_iso,
+                "end": end_iso,
+            },
         )
         ic_r = run_tool("calc_ic", {"window": 60, "instruments": "csi300", "factor_field": "$factor"})
         icir_r = run_tool(
@@ -407,10 +425,9 @@ def evaluate_factor_via_toolkit(name: str, formula: str) -> dict[str, Any]:
         layer_annual = [round(float(x) * 252, 4) for x in layer_rets] if layer_rets else [0.0] * 5
         long_short = float((layer_r.data or {}).get("long_short") or 0.0)
         sharpe = round(long_short / (abs(ic) + 1e-6) * math.sqrt(252), 3) if ic else 0.0
-        today = date.today()
         return {
-            "start_date": (today - timedelta(days=365)).isoformat(),
-            "end_date": today.isoformat(),
+            "start_date": start_iso,
+            "end_date": end_iso,
             "ic": round(ic, 4),
             "icir": round(icir, 4),
             "ic_win_rate": 0.5,
@@ -428,8 +445,8 @@ def evaluate_factor_via_toolkit(name: str, formula: str) -> dict[str, Any]:
 
     test = (ev.get("splits") or {}).get("test") or {}
     return {
-        "start_date": ev.get("start_date"),
-        "end_date": ev.get("end_date"),
+        "start_date": ev.get("start_date") or start_iso,
+        "end_date": ev.get("end_date") or end_iso,
         "ic": ev.get("ic"),
         "icir": ev.get("icir"),
         "ic_win_rate": ev.get("ic_win_rate"),
@@ -452,6 +469,8 @@ async def evaluate_and_store_factor(
     factor: dict[str, Any] | Factor,
     *,
     force: bool = False,
+    start: str | None = None,
+    end: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate one factor and write evaluation + status transition."""
     if isinstance(factor, Factor):
@@ -469,11 +488,12 @@ async def evaluate_and_store_factor(
         return {"skipped": True, "reason": "pending_data", "factor_id": fid, "name": name}
 
     try:
-        metrics = evaluate_factor_via_toolkit(name, formula)
+        metrics = evaluate_factor_via_toolkit(name, formula, start=start, end=end)
     except Exception:  # noqa: BLE001
         metrics = synthesize_evaluation_metrics(name)
         metrics["passed"] = False
 
+    window_key = f"{metrics.get('start_date')}_{metrics.get('end_date')}"
     splits = metrics.pop("splits", None) or {}
     written: list[str] = []
     if splits:
@@ -496,6 +516,7 @@ async def evaluate_and_store_factor(
                     "source": "evaluate_and_store",
                     "dataset_mode": metrics.get("dataset_mode"),
                     "pipeline": metrics.get("meta_source"),
+                    "window_key": window_key,
                 },
             )
             written.append(result["evaluation"]["id"])
@@ -508,6 +529,7 @@ async def evaluate_and_store_factor(
             "formula": formula,
             "factor_name": name,
             "primary": True,
+            "window_key": window_key,
         }
         result = await import_evaluation(
             factor_id=fid,
@@ -556,15 +578,37 @@ async def evaluate_and_store_factor(
         "icir": metrics.get("icir"),
         "status": status_out,
         "passed": metrics.get("passed"),
+        "start_date": metrics.get("start_date"),
+        "end_date": metrics.get("end_date"),
     }
 
 
-async def run_factor_eval_job(*, batch_size: int = 20, family: str | None = None) -> dict[str, Any]:
-    """Job-driven evaluation: batch of 20, grouped by family."""
+async def run_factor_eval_job(
+    *,
+    batch_size: int = 20,
+    family: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+) -> dict[str, Any]:
+    """Job-driven evaluation: batch of 20, grouped by family.
+
+    When start/end omitted, resolve from PG research settings (hot-read).
+    """
     from server.plugins.registry import get_plugins
+    from server.research import app_settings as settings_svc
 
     get_plugins(force=False)
     batch_size = max(1, min(int(batch_size), 50))
+
+    window_meta: dict[str, Any]
+    if start is not None or end is not None:
+        from server.research.date_window import resolve_research_window_iso
+
+        start_iso, end_iso = resolve_research_window_iso(start, end)
+        window_meta = {"source": "call_params", "start": start_iso, "end": end_iso}
+    else:
+        start_iso, end_iso, window_meta = await settings_svc.resolve_factor_eval_job_window()
+        window_meta = {"source": "pg_settings", **window_meta}
 
     factory = get_session_factory()
     async with factory() as db:
@@ -600,7 +644,7 @@ async def run_factor_eval_job(*, batch_size: int = 20, family: str | None = None
     written: list[str] = []
     details: list[dict[str, Any]] = []
     for f in selected:
-        res = await evaluate_and_store_factor(f)
+        res = await evaluate_and_store_factor(f, start=start_iso, end=end_iso)
         details.append(res)
         written.extend(res.get("evaluation_ids") or [])
 
@@ -611,4 +655,7 @@ async def run_factor_eval_job(*, batch_size: int = 20, family: str | None = None
         "processed": len(selected),
         "by_family": {k: len(v) for k, v in groups.items()},
         "details": details,
+        "window": window_meta,
+        "start_date": start_iso,
+        "end_date": end_iso,
     }

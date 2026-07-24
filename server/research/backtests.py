@@ -26,6 +26,7 @@ def backtest_brief(row: Backtest, result: BacktestResult | None = None) -> dict[
         "created_at": row.created_at.isoformat() if row.created_at else None,
     }
     if result:
+        rmeta = dict(result.meta or {})
         d["metrics"] = {
             "annual_return": float(result.annual_return),
             "sharpe": float(result.sharpe),
@@ -33,6 +34,8 @@ def backtest_brief(row: Backtest, result: BacktestResult | None = None) -> dict[
             "win_rate": float(result.win_rate),
             "profit_loss_ratio": float(result.profit_loss_ratio),
             "turnover": float(result.turnover),
+            "excess_annual_return": rmeta.get("excess_annual_return"),
+            "volatility": rmeta.get("volatility"),
         }
     else:
         d["metrics"] = None
@@ -94,15 +97,23 @@ def import_backtest_package_sync(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _build_backtest_rows(payload: dict[str, Any]) -> tuple[str, Backtest, BacktestResult]:
+    from server.research.date_window import resolve_research_window_iso
+
     bt_id = str(payload.get("id") or uuid4().hex)
     name = str(payload.get("name") or "未命名回测")
+    start_raw = payload.get("start_date")
+    end_raw = payload.get("end_date")
+    if start_raw and end_raw:
+        start_date, end_date = str(start_raw)[:10], str(end_raw)[:10]
+    else:
+        start_date, end_date = resolve_research_window_iso(start_raw, end_raw)
     row = Backtest(
         id=bt_id,
         name=name,
         description=str(payload.get("description") or ""),
         params=dict(payload.get("params") or {}),
-        start_date=str(payload.get("start_date") or "2020-01-01"),
-        end_date=str(payload.get("end_date") or "2024-12-31"),
+        start_date=start_date,
+        end_date=end_date,
         universe=str(payload.get("universe") or "CSI300"),
         factor_ids=list(payload.get("factor_ids") or []),
         meta=dict(payload.get("meta") or {}),
@@ -120,34 +131,13 @@ def _build_backtest_rows(payload: dict[str, Any]) -> tuple[str, Backtest, Backte
         monthly_returns=dict(metrics.get("monthly_returns") or payload.get("monthly_returns") or {}),
         meta=dict(metrics.get("meta") or {}),
     )
-    if not result.monthly_returns:
-        result.monthly_returns = {
-            "2023": [0.01, -0.02, 0.03, 0.01, -0.01, 0.02, 0.0, 0.015, -0.005, 0.02, 0.01, 0.025],
-            "2024": [0.02, 0.01, -0.015, 0.03, 0.01, -0.01, 0.02, 0.005, 0.01, -0.02, 0.015, 0.02],
-        }
+    # Do not fabricate monthly/equity/trades — empty is honest for incomplete imports
     return bt_id, row, result
 
 
 def _build_equity_rows(bt_id: str, payload: dict[str, Any], row: Backtest) -> list[BacktestEquity]:
     equity_raw = list(payload.get("equity") or [])
     out: list[BacktestEquity] = []
-    if not equity_raw:
-        eq = 1.0
-        peak = 1.0
-        for i in range(60):
-            eq *= 1.0 + 0.004 * ((i % 7) - 2) / 10.0
-            peak = max(peak, eq)
-            dd = (eq / peak) - 1.0
-            y = 2023 + (i // 12)
-            m = (i % 12) + 1
-            d = min(28, 1 + (i % 27))
-            equity_raw.append(
-                {
-                    "date": f"{y}-{m:02d}-{d:02d}",
-                    "equity": round(eq, 4),
-                    "drawdown": round(dd, 4),
-                }
-            )
     for pt in equity_raw:
         out.append(
             BacktestEquity(
@@ -162,25 +152,9 @@ def _build_equity_rows(bt_id: str, payload: dict[str, Any], row: Backtest) -> li
 
 
 def _build_trade_rows(bt_id: str, payload: dict[str, Any], row: Backtest) -> list[BacktestTrade]:
+    _ = row
     trades_raw = list(payload.get("trades") or [])
     out: list[BacktestTrade] = []
-    if not trades_raw:
-        trades_raw = [
-            {
-                "date": row.start_date,
-                "symbol": "600519",
-                "side": "buy",
-                "quantity": 100,
-                "price": 1800,
-            },
-            {
-                "date": row.end_date,
-                "symbol": "600519",
-                "side": "sell",
-                "quantity": 100,
-                "price": 1900,
-            },
-        ]
     for t in trades_raw:
         out.append(
             BacktestTrade(
@@ -252,6 +226,13 @@ async def get_backtest(backtest_id: str) -> dict[str, Any] | None:
         d["equity"] = [
             {"date": e.date, "equity": float(e.equity), "drawdown": float(e.drawdown)} for e in equity
         ]
+        meta = dict(row.meta or {})
+        d["benchmark_equity"] = list(meta.get("benchmark_equity") or [])
+        d["cost_assumptions"] = (
+            meta.get("cost_assumptions")
+            or (dict(res.meta or {}).get("cost_assumptions") if res else None)
+            or dict(row.params or {}).get("cost_assumptions")
+        )
         d["trades"] = [
             {
                 "id": t.id,
