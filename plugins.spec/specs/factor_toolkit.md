@@ -5,7 +5,7 @@
 计算逻辑本地实现；**量价面板经 `qlib_bridge.query_dataset_features`**；另类因子经平台自有数据（新闻 KB / 公告 / 图谱 / 资金流）。
 
 ## 状态
-stub（接口 + 指标计算 + 挖掘工具；数据集未就绪时回落确定性序列）
+**active**（IC/ICIR/分层 + 自主挖掘 + 复合打分 + 另类因子；量价经 qlib_bridge）
 
 ## 工具
 - `calc_ic(window, instruments, factor_field)` — 内部调用 `query_dataset_features`

@@ -7,6 +7,7 @@ const CATEGORIES: { id: string; label: string }[] = [
   { id: "news", label: "资讯" },
   { id: "announcement", label: "公告" },
   { id: "fundamental", label: "基本面" },
+  { id: "compute", label: "研究数据" },
   { id: "dataset", label: "数据集" },
 ];
 

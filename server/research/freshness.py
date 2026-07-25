@@ -17,6 +17,7 @@ CATEGORY_LABELS = {
     "announcement": "公告",
     "fundamental": "基本面",
     "dataset": "数据集",
+    "compute": "研究数据",
 }
 
 # Knowledge source_type aliases per freshness category
@@ -57,14 +58,19 @@ async def list_source_status() -> dict[str, Any]:
     for r in rows:
         asof = _aware(r.last_data_asof)
         age = (now - asof).total_seconds() / 60.0 if asof else None
+        trading_day = r.category in ("dataset", "compute")
         thr = r.threshold_min or (
-            settings.freshness_quote_min
-            if r.category in ("quote", "fundamental", "dataset")
-            else settings.freshness_news_min
+            0
+            if trading_day
+            else (
+                settings.freshness_quote_min
+                if r.category in ("quote", "fundamental")
+                else settings.freshness_news_min
+            )
         )
         status = r.status
-        # Dataset integrity is gap-based (set by reconcile), not wall-clock age
-        if r.category != "dataset" and age is not None and age > thr:
+        # Dataset / qlib integrity is gap-based, not wall-clock age
+        if not trading_day and age is not None and age > thr:
             status = "stale" if status != "down" else status
         if status in ("stale", "down"):
             any_stale = True
@@ -119,16 +125,17 @@ async def category_detail(category: str) -> dict[str, Any] | None:
     data = await list_source_status()
     sources = [it for it in data["items"] if it.get("category") == cat]
     any_stale = any(s.get("status") in ("stale", "down") for s in sources)
-    knowledge = await _recent_knowledge(cat, limit=12) if cat != "dataset" else []
+    knowledge = await _recent_knowledge(cat, limit=12) if cat not in ("dataset", "compute") else []
     tips: list[str] = []
-    if cat == "dataset":
+    if cat in ("dataset", "compute"):
         if any_stale or not sources:
             tips = [
                 "启动时会自动全区间核对交易日历 vs stock_daily / qlib calendars。",
+                "qlib 落后 ≥1 个交易日为 stale；落后 >3 个交易日为 down（Dashboard 告警）。",
                 "缺口超过 ALPHAFLOW_RECONCILE_MAX_DAYS 时只补最近 N 天；其余请手动回填。",
                 "stock_daily：uv run --no-sync python scripts/backfill_stock_daily.py --start YYYY-MM-DD --end YYYY-MM-DD",
                 "qlib：uv run --no-sync python scripts/qlib_data_build.py --full",
-                "也可在「任务」页手动执行「数据完整性对账」。",
+                "也可在「任务」页手动执行「数据完整性对账」或等待 18:35 增量 job。",
             ]
     elif any_stale or not sources:
         tips = [

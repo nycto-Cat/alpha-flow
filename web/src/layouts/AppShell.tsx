@@ -22,6 +22,7 @@ type FreshCat = {
   status: string;
   age_minutes: number | null;
   last_data_asof?: string | null;
+  detail?: string | null;
 };
 
 export function AppShell() {
@@ -95,6 +96,12 @@ export function AppShell() {
                       status: "muted",
                       age_minutes: null,
                     },
+                    {
+                      category: "compute",
+                      label: "研究数据",
+                      status: "muted",
+                      age_minutes: null,
+                    },
                   ]
               ).map((c) => (
                 <Link
@@ -116,6 +123,8 @@ export function AppShell() {
                     }
                     age={c.age_minutes}
                     dataAsOf={c.last_data_asof}
+                    tradingDay={c.category === "compute"}
+                    detail={c.detail}
                   />
                 </Link>
               ))}
@@ -142,11 +151,15 @@ function FreshDot({
   tone,
   age,
   dataAsOf,
+  tradingDay,
+  detail,
 }: {
   label: string;
   tone: "fresh" | "stale" | "down-source" | "muted";
   age?: number | null;
   dataAsOf?: string | null;
+  tradingDay?: boolean;
+  detail?: string | null;
 }) {
   const color =
     tone === "fresh"
@@ -157,20 +170,31 @@ function FreshDot({
           ? "bg-down-source"
           : "bg-muted";
   const ageText =
-    age == null ? "" : age < 1 ? " · 刚刚" : ` · ${Math.round(age)} 分钟前`;
+    tradingDay || age == null ? "" : age < 1 ? " · 刚刚" : ` · ${Math.round(age)} 分钟前`;
   let asofText = "";
   if (dataAsOf) {
     const d = new Date(dataAsOf);
     if (!Number.isNaN(d.getTime())) {
       const mm = String(d.getMonth() + 1).padStart(2, "0");
       const dd = String(d.getDate()).padStart(2, "0");
-      const hh = String(d.getHours()).padStart(2, "0");
-      const mi = String(d.getMinutes()).padStart(2, "0");
-      asofText = ` · 截至 ${mm}-${dd} ${hh}:${mi}`;
+      if (tradingDay) {
+        // Calendar coverage date — no clock time (bars are day-level)
+        asofText =
+          tone === "fresh"
+            ? " · 截至最近交易日"
+            : ` · 截至 ${mm}-${dd}`;
+      } else {
+        const hh = String(d.getHours()).padStart(2, "0");
+        const mi = String(d.getMinutes()).padStart(2, "0");
+        asofText = ` · 截至 ${mm}-${dd} ${hh}:${mi}`;
+      }
     }
+  } else if (tradingDay && tone === "fresh") {
+    asofText = " · 截至最近交易日";
   }
+  const tip = detail || dataAsOf || undefined;
   return (
-    <span className="inline-flex items-center gap-1.5" title={dataAsOf || undefined}>
+    <span className="inline-flex items-center gap-1.5" title={tip}>
       <span className={`h-1.5 w-1.5 rounded-full ${color}`} aria-hidden />
       {label}
       <span className="font-num text-[11px] opacity-80">

@@ -149,7 +149,15 @@ async def audit_stock_daily(*, end: date | None = None) -> dict[str, Any]:
 def audit_qlib(*, end: date | None = None) -> dict[str, Any]:
     """Compare sina trade calendar vs qlib calendars/day.txt in [start, end]."""
     settings = get_settings()
-    end_d = end or date.today()
+    if end is None:
+        try:
+            from server.plugins.qlib_bridge import expected_qlib_coverage_date
+
+            end_d = expected_qlib_coverage_date()
+        except Exception:  # noqa: BLE001
+            end_d = date.today()
+    else:
+        end_d = end
     cal = read_qlib_calendar_dates()
     table_min = cal[0] if cal else None
     configured = _parse_date((settings.data_start_date or "").strip())

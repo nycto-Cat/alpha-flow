@@ -230,8 +230,7 @@ class AlphaFlowPlugin(ABC):
 | 插件 | 用途 | 关键工具 | 状态 |
 |---|---|---|---|
 | qlib_bridge | 行情/数据集（对接已有 Qlib） | query_quote, list_instruments, query_kline | stub（骨架+健康检查+freshness） |
-| tushare_bridge | A股财报/基本面 | query_financials, query_indicators | planned |
-| akshare_bridge | 免费行情/宏观补充 | query_macro, query_index | planned |
+| akshare_bridge | 免费行情/财务/宏观 | query_quote, query_financials, query_macro, query_index | planned |
 | announcement_crawler | 交易所公告（接知识库自动入库） | query_announcements | planned |
 
 **资讯类（news）**
@@ -409,7 +408,6 @@ ALPHAFLOW_FRESHNESS_NEWS_MIN=120
 ALPHAFLOW_RISK_GATE_ENABLED=true
 ALPHAFLOW_NUMBER_CHECK_ENABLED=true
 # 插件配置占位（示例）
-TUSHARE_TOKEN=
 QLIB_DATA_DIR=
 ```
 

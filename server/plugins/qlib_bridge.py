@@ -29,7 +29,8 @@ _QLIB_LOCK = threading.RLock()
 _QLIB_INITED_URI: str | None = None
 _QLIB_INIT_ERROR: str | None = None
 
-STALE_TRADING_DAYS = 5
+STALE_TRADING_DAYS = 1  # coverage < expected last session → stale
+DOWN_TRADING_DAYS = 3  # behind > 3 sessions → down (Dashboard red)
 DEFAULT_FIELDS = ["$close", "$open", "$high", "$low", "$volume", "$factor"]
 
 
@@ -74,6 +75,72 @@ def last_weekday_on_or_before(d: date) -> date:
     while d.weekday() >= 5:
         d -= timedelta(days=1)
     return d
+
+
+def expected_qlib_coverage_date(*, as_of: date | None = None, now: datetime | None = None) -> date:
+    """Latest A-share session we expect qlib closed bars for.
+
+    Before 16:00 Asia/Shanghai on a weekday, today's bar is not required yet
+    (close snapshot is 15:35). Weekends → previous Friday (approx.).
+    """
+    try:
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo(get_settings().timezone or "Asia/Shanghai")
+    except Exception:  # noqa: BLE001
+        tz = timezone(timedelta(hours=8))
+    clock = now or datetime.now(tz)
+    if as_of is not None:
+        return last_weekday_on_or_before(as_of)
+    d = clock.date()
+    if d.weekday() < 5 and (clock.hour, clock.minute) < (16, 0):
+        d = d - timedelta(days=1)
+    return last_weekday_on_or_before(d)
+
+
+def evaluate_qlib_coverage(
+    last: date | None,
+    *,
+    as_of: date | None = None,
+    source_label: str | None = None,
+) -> dict[str, Any]:
+    """Map calendar last → fresh / stale / down vs expected session."""
+    expected = expected_qlib_coverage_date(as_of=as_of)
+    src = source_label or "未知"
+    if last is None:
+        return {
+            "status": "down",
+            "expected": expected.isoformat(),
+            "last": None,
+            "trading_days_behind": None,
+            "detail": f"无数据集覆盖日（期望 ≥ {expected.isoformat()}）；请配置 QLIB_DATA_DIR 并运行增量更新",
+        }
+    gap = trading_days_between(last, expected)
+    # Also treat last < expected as at least 1 day behind even if weekday math is 0
+    if last < expected and gap == 0:
+        gap = 1
+    if gap <= 0 and last >= expected:
+        status = "fresh"
+        detail = f"数据覆盖至 {last.isoformat()}（来源：{src}；截至最近交易日 {expected.isoformat()}）"
+    elif gap > DOWN_TRADING_DAYS:
+        status = "down"
+        detail = (
+            f"数据覆盖至 {last.isoformat()}（来源：{src}）；"
+            f"落后 {gap} 个交易日（期望 {expected.isoformat()}，>{DOWN_TRADING_DAYS}）— 研究链路不可用"
+        )
+    else:
+        status = "stale"
+        detail = (
+            f"数据覆盖至 {last.isoformat()}（来源：{src}）；"
+            f"落后 {gap} 个交易日（期望 {expected.isoformat()}，阈值 {STALE_TRADING_DAYS}）— 请跑 qlib 数据更新"
+        )
+    return {
+        "status": status,
+        "expected": expected.isoformat(),
+        "last": last.isoformat(),
+        "trading_days_behind": gap,
+        "detail": detail,
+    }
 
 
 def _parse_date(val: Any) -> date | None:
@@ -480,13 +547,14 @@ def data_coverage(**_extra: Any) -> ToolResult:
 
     src_tag = meta.get("primary_source") or ""
     src_label = meta.get("source_label") or (source_display(src_tag) if src_tag else None)
-    gap = trading_days_between(last, date.today()) if last else None
+    gap = trading_days_between(last, expected_qlib_coverage_date()) if last else None
     asof = (
         datetime.combine(last, datetime.min.time(), tzinfo=timezone.utc) if last else None
     )
     if last:
         _touch(asof, coverage_end=last)
-    status = "stale" if (gap is not None and gap > STALE_TRADING_DAYS) else ("fresh" if last else "down")
+    ev = evaluate_qlib_coverage(last, source_label=src_label)
+    status = str(ev["status"])
     coverage_text = (
         f"数据覆盖至 {last.isoformat()}（来源：{src_label or '未知'}）"
         if last and src_label
@@ -495,8 +563,10 @@ def data_coverage(**_extra: Any) -> ToolResult:
     return ToolResult(
         data={
             "last_trade_date": last.isoformat() if last else None,
-            "trading_days_behind": gap,
+            "expected_trade_date": ev.get("expected"),
+            "trading_days_behind": ev.get("trading_days_behind") if last else gap,
             "stale_threshold": STALE_TRADING_DAYS,
+            "down_threshold": DOWN_TRADING_DAYS,
             "status": status,
             "qlib_data_dir": str(root) if root else None,
             "qlib_ready": ok and not stub,
@@ -509,7 +579,7 @@ def data_coverage(**_extra: Any) -> ToolResult:
             "stub": stub,
         },
         summary=(
-            f"{coverage_text}，落后 {gap} 个交易日（阈值 {STALE_TRADING_DAYS}）→ {status}"
+            str(ev.get("detail") or coverage_text)
             if last is not None
             else note or "数据集未就绪"
         ),
@@ -618,7 +688,7 @@ class QlibBridgePlugin(AlphaFlowPlugin):
             return False
 
     def freshness(self) -> FreshnessReport:
-        """Dataset snapshot freshness: stale if >5 trading days behind."""
+        """Dataset freshness: stale if behind ≥1 session; down if behind >3."""
         from server.market.qlib_pipeline import read_meta, source_display
 
         root = data_dir()
@@ -628,33 +698,25 @@ class QlibBridgePlugin(AlphaFlowPlugin):
         meta = read_meta(root) if root else {}
         src_label = meta.get("source_label") or source_display(meta.get("primary_source"))
 
-        if last is None:
+        if last is None and not (root and str(get_settings().qlib_data_dir or "").strip()):
             return FreshnessReport(
                 source="plugin.qlib_bridge",
                 category="compute",
                 last_success_at=_LAST_SUCCESS,
                 last_data_asof=_LAST_ASOF,
-                status="down" if not (root and str(get_settings().qlib_data_dir or "").strip()) else "n/a",
+                status="down",
                 detail="无数据集覆盖日；请配置 QLIB_DATA_DIR 并运行 qlib_data_build.py --full / 18:35 增量 job",
             )
 
-        gap = trading_days_between(last, date.today())
-        if gap > STALE_TRADING_DAYS:
-            status: str = "stale"
-            detail = (
-                f"数据覆盖至 {last.isoformat()}（来源：{src_label}）；"
-                f"落后 {gap} 个交易日（>{STALE_TRADING_DAYS}）— 请跑 qlib 数据更新"
-            )
-        else:
-            status = "fresh"
-            detail = f"数据覆盖至 {last.isoformat()}（来源：{src_label}）"
-
-        asof = datetime.combine(last, datetime.min.time(), tzinfo=timezone.utc)
+        ev = evaluate_qlib_coverage(last, source_label=src_label)
+        asof = (
+            datetime.combine(last, datetime.min.time(), tzinfo=timezone.utc) if last else None
+        )
         return FreshnessReport(
             source="plugin.qlib_bridge",
             category="compute",
             last_success_at=_LAST_SUCCESS or _LAST_UPDATE_AT,
             last_data_asof=asof,
-            status=status,  # type: ignore[arg-type]
-            detail=detail[:500],
+            status=ev["status"],  # type: ignore[arg-type]
+            detail=str(ev["detail"])[:500],
         )

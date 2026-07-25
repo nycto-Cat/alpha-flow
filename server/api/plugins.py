@@ -146,14 +146,32 @@ async def api_freshness() -> dict[str, Any]:
             if asof and asof.tzinfo is None:
                 asof = asof.replace(tzinfo=timezone.utc)
             age = (now - asof).total_seconds() / 60.0 if asof else None
+            trading_day = cat in ("compute", "dataset")
             thr = best.threshold_min or (
-                settings.freshness_quote_min if cat in ("quote", "fundamental") else settings.freshness_news_min
+                0
+                if trading_day
+                else (
+                    settings.freshness_quote_min
+                    if cat in ("quote", "fundamental")
+                    else settings.freshness_news_min
+                )
             )
             status = best.status
-            if age is not None and age > thr and status == "fresh":
+            # Trading-day datasets use calendar gap status from the plugin/job —
+            # do not overwrite with wall-clock minute age.
+            if (
+                not trading_day
+                and age is not None
+                and age > thr
+                and status == "fresh"
+            ):
                 status = "stale"
             info["status"] = status
-            info["age_minutes"] = round(age, 1) if age is not None else info.get("age_minutes")
+            info["age_minutes"] = (
+                None
+                if trading_day
+                else (round(age, 1) if age is not None else info.get("age_minutes"))
+            )
             info["last_data_asof"] = asof.isoformat() if asof else info.get("last_data_asof")
             info["from_job"] = True
     return {

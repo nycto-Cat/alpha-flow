@@ -501,7 +501,7 @@ class FactorToolkitPlugin(AlphaFlowPlugin):
         category="compute",
         description="因子 IC/ICIR/分层 + 自主挖掘 mine/evaluate/rank + 复合打分 + 另类 Alt.*；量价经 qlib_bridge",
         env_keys=["QLIB_DATA_DIR"],
-        status="stub",
+        status="active",
     )
 
     def tools(self) -> list[Tool]:

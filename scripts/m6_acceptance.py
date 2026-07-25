@@ -37,9 +37,9 @@ def test_registry_and_missing_env() -> None:
         "factor_toolkit",
         "notifier",
         "qlib_bridge",
-        "tushare_bridge",
         "akshare_bridge",
         "announcement_crawler",
+        "classification",
         "rss_news",
         "market_sentiment",
         "valuation",
@@ -51,15 +51,16 @@ def test_registry_and_missing_env() -> None:
     tech = next(i for i in items if i["name"] == "tech_indicators")
     assert tech["status"] == "active"
     assert tech["health"] is True
-    tushare = next(i for i in items if i["name"] == "tushare_bridge")
-    # TOKEN empty in typical .env → missing highlighted
-    assert "TUSHARE_TOKEN" in tushare["env_keys"]
-    assert "TUSHARE_TOKEN" in tushare["missing_env"] or tushare["missing_env"] == []
-    # If token empty, must be in missing
-    from server.config import get_settings
-
-    if not get_settings().tushare_token:
-        assert "TUSHARE_TOKEN" in tushare["missing_env"]
+    ft = next(i for i in items if i["name"] == "factor_toolkit")
+    assert ft["status"] == "active"
+    rss = next(i for i in items if i["name"] == "rss_news")
+    assert rss["status"] == "active"
+    assert rss["health"] is True
+    clf = next(i for i in items if i["name"] == "classification")
+    assert clf["status"] == "active"
+    # QLIB_DATA_DIR missing-env surface for compute plugins that declare it
+    qlib = next(i for i in items if i["name"] == "qlib_bridge")
+    assert "QLIB_DATA_DIR" in qlib["env_keys"]
     print(f"PASS: registry lists {len(items)} plugins; missing env surfaced")
 
 

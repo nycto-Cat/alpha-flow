@@ -10,8 +10,7 @@ from uuid import uuid4
 from server.core.guardrails import GateResult, check_banned_phrases, check_evidence_chain, check_numbers
 from server.core.stream import new_session_id
 from server.core.tools import ToolResult
-from server.plugins.notifier import notifier
-from server.plugins.notifier_plugin import mark_notifier_activity
+from server.plugins.notifier import mark_notifier_activity, notifier
 from server.services.sessions import add_message, ensure_session, update_summary
 from server.storage.db import get_session_factory
 from server.storage.models import JobRunLog, ProactiveMessage, ScheduledJob

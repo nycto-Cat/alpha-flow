@@ -11,14 +11,13 @@ from server.plugins.base import AlphaFlowPlugin, FreshnessReport
 from server.plugins.akshare_bridge import AkshareBridgePlugin
 from server.plugins.backtest_engine import BacktestEnginePlugin
 from server.plugins.factor_toolkit import FactorToolkitPlugin
-from server.plugins.notifier_plugin import NotifierPlugin
+from server.plugins.notifier import NotifierPlugin
 from server.plugins.qlib_bridge import QlibBridgePlugin
+from server.plugins.rss_news import RssNewsPlugin
 from server.plugins.stubs import (
     BrokerGatewayPlugin,
     MarketSentimentPlugin,
     PaperTradingPlugin,
-    RssNewsPlugin,
-    TushareBridgePlugin,
     ValuationPlugin,
 )
 from server.plugins.announcement_crawler import AnnouncementCrawlerPlugin
@@ -32,7 +31,6 @@ _PLUGINS: list[AlphaFlowPlugin] | None = None
 
 def _build_plugins() -> list[AlphaFlowPlugin]:
     return [
-        TushareBridgePlugin(),
         AkshareBridgePlugin(),
         AnnouncementCrawlerPlugin(),
         ClassificationPlugin(),
@@ -99,7 +97,6 @@ def _env_map() -> dict[str, str]:
     settings = get_settings()
     # Expose settings-backed keys for missing_env checks
     mapping = dict(os.environ)
-    mapping.setdefault("TUSHARE_TOKEN", settings.tushare_token or "")
     mapping.setdefault("QLIB_DATA_DIR", settings.qlib_data_dir or "")
     mapping.setdefault("BROKER_API_KEY", os.environ.get("BROKER_API_KEY", ""))
     mapping.setdefault("BROKER_API_SECRET", os.environ.get("BROKER_API_SECRET", ""))
@@ -140,36 +137,48 @@ def collect_freshness() -> list[FreshnessReport]:
 
 
 def freshness_by_category() -> dict[str, dict[str, Any]]:
-    """Aggregate for Dashboard bar: quote/news/announcement/fundamental."""
+    """Aggregate for Dashboard bar: quote/news/announcement/fundamental/compute(qlib)."""
     settings = get_settings()
+    labels = {
+        "quote": "行情",
+        "news": "资讯",
+        "announcement": "公告",
+        "fundamental": "基本面",
+        "compute": "研究数据",
+    }
     thresholds = {
         "quote": settings.freshness_quote_min,
         "news": settings.freshness_news_min,
         "announcement": settings.freshness_news_min,
         "fundamental": settings.freshness_quote_min,
+        "compute": 0,  # trading-day dataset — gap-based, not minute-age
     }
     buckets: dict[str, list[FreshnessReport]] = {
         "quote": [],
         "news": [],
         "announcement": [],
         "fundamental": [],
+        "compute": [],
     }
     for fr in collect_freshness():
-        if fr.category in buckets:
+        if fr.category == "compute":
+            # Top bar only surfaces qlib research dataset (not other compute plugins)
+            if fr.source == "plugin.qlib_bridge":
+                buckets["compute"].append(fr)
+        elif fr.category in buckets:
             buckets[fr.category].append(fr)
 
     out: dict[str, dict[str, Any]] = {}
     for cat, reports in buckets.items():
         thr = thresholds[cat]
+        trading_day = cat == "compute"
         if not reports:
             out[cat] = {
                 "category": cat,
                 "status": "down",
                 "age_minutes": None,
                 "last_data_asof": None,
-                "label": {"quote": "行情", "news": "资讯", "announcement": "公告", "fundamental": "基本面"}[
-                    cat
-                ],
+                "label": labels[cat],
                 "threshold_min": thr,
             }
             continue
@@ -185,19 +194,24 @@ def freshness_by_category() -> dict[str, dict[str, Any]]:
             status = "fresh"
         ages = [r.age_minutes() for r in reports if r.age_minutes() is not None]
         age = max(ages) if ages else None
-        if age is not None and age > thr and status == "fresh":
+        if (
+            not trading_day
+            and age is not None
+            and age > thr
+            and status == "fresh"
+        ):
             status = "stale"
         asofs = [r.last_data_asof for r in reports if r.last_data_asof]
         last_asof = max(asofs) if asofs else None
+        detail = next((r.detail for r in reports if r.detail), None)
         out[cat] = {
             "category": cat,
             "status": status,
-            "age_minutes": round(age, 1) if age is not None else None,
+            "age_minutes": None if trading_day else (round(age, 1) if age is not None else None),
             "last_data_asof": last_asof.isoformat() if last_asof else None,
-            "label": {"quote": "行情", "news": "资讯", "announcement": "公告", "fundamental": "基本面"}[
-                cat
-            ],
+            "label": labels[cat],
             "threshold_min": thr,
             "sources": [r.source for r in reports],
+            "detail": detail,
         }
     return out

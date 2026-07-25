@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import select
@@ -145,9 +146,13 @@ async def job_freshness_scan(job_id: str, **_kw: Any) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
     reports = collect_freshness()
     stale = 0
+    down_alerts: list[str] = []
     factory = get_session_factory()
     async with factory() as db:
         for fr in reports:
+            # Trading-day datasets (qlib / compute): trust plugin status — do NOT
+            # apply minute-age thresholds (asof is a calendar date, age is days).
+            trading_day_cat = fr.category in ("compute", "dataset")
             thr = (
                 settings.freshness_news_min
                 if fr.category in ("news", "announcement")
@@ -157,10 +162,17 @@ async def job_freshness_scan(job_id: str, **_kw: Any) -> dict[str, Any]:
             age = fr.age_minutes(now)
             if status == "n/a":
                 status = "down"
-            elif age is not None and age > thr and status == "fresh":
+            elif (
+                not trading_day_cat
+                and age is not None
+                and age > thr
+                and status == "fresh"
+            ):
                 status = "stale"
             if status in ("stale", "down"):
                 stale += 1
+            if status == "down" and fr.source == "plugin.qlib_bridge":
+                down_alerts.append(fr.detail or "qlib_bridge down")
             row = await db.get(DataSourceStatus, fr.source)
             success_at = fr.last_success_at or (row.last_success_at if row else None) or now
             asof_at = fr.last_data_asof or fr.last_success_at or (row.last_data_asof if row else None) or now
@@ -171,7 +183,7 @@ async def job_freshness_scan(job_id: str, **_kw: Any) -> dict[str, Any]:
                     category=fr.category,
                     last_success_at=success_at,
                     last_data_asof=asof_at,
-                    threshold_min=thr,
+                    threshold_min=0 if trading_day_cat else thr,
                     status=resolved,
                     detail=append_status_history(
                         {"note": fr.detail},
@@ -187,7 +199,7 @@ async def job_freshness_scan(job_id: str, **_kw: Any) -> dict[str, Any]:
                 row.category = fr.category
                 row.last_success_at = fr.last_success_at or row.last_success_at or now
                 row.last_data_asof = fr.last_data_asof or fr.last_success_at or now
-                row.threshold_min = thr
+                row.threshold_min = 0 if trading_day_cat else thr
                 row.status = resolved
                 row.detail = append_status_history(
                     row.detail,
@@ -203,12 +215,20 @@ async def job_freshness_scan(job_id: str, **_kw: Any) -> dict[str, Any]:
         f"【数据新鲜度巡检】已采集 {len(reports)} 个插件 freshness()；"
         f"过期/不可用 {stale} 个。"
     )
-    return await publish_proactive(
+    pub = await publish_proactive(
         job_id=job_id,
         title="数据新鲜度巡检",
         body=body,
         role_id="data_analyst",
     )
+    if down_alerts:
+        await publish_proactive(
+            job_id=job_id,
+            title="告警：Qlib 数据严重滞后",
+            body="【Dashboard】研究数据集（qlib）状态=down：\n" + "\n".join(down_alerts[:5]),
+            role_id="quant_researcher",
+        )
+    return pub
 
 
 async def job_factor_eval(job_id: str, **_kw: Any) -> dict[str, Any]:
@@ -259,14 +279,94 @@ async def job_factor_mining(job_id: str, **_kw: Any) -> dict[str, Any]:
     return {**pub, **result}
 
 
-async def job_qlib_data_update(job_id: str, **_kw: Any) -> dict[str, Any]:
-    """Daily 18:35 research-dataset incremental update (akshare → qlib binary)."""
-    import asyncio
+_QLIB_UPDATE_FAIL_STREAK = 0
+_QLIB_RETRY_SCHEDULED = False
 
-    from server.plugins.qlib_bridge import update_dataset_incremental
+
+async def _stock_daily_count_for(day: date) -> int:
+    from sqlalchemy import func, select
+
+    from server.storage.models import StockDaily
+
+    factory = get_session_factory()
+    async with factory() as db:
+        n = (
+            await db.execute(
+                select(func.count()).select_from(StockDaily).where(StockDaily.trade_date == day)
+            )
+        ).scalar_one()
+    return int(n or 0)
+
+
+async def _schedule_qlib_retry(job_id: str) -> None:
+    """One deferred retry 30 minutes after a failed update (in-process)."""
+    global _QLIB_RETRY_SCHEDULED
+    if _QLIB_RETRY_SCHEDULED:
+        return
+    _QLIB_RETRY_SCHEDULED = True
+
+    async def _run() -> None:
+        global _QLIB_RETRY_SCHEDULED
+        try:
+            await asyncio.sleep(30 * 60)
+            await job_qlib_data_update(job_id, is_retry=True)
+        finally:
+            _QLIB_RETRY_SCHEDULED = False
+
+    asyncio.create_task(_run())
+
+
+async def job_qlib_data_update(
+    job_id: str,
+    *,
+    is_retry: bool = False,
+    **_kw: Any,
+) -> dict[str, Any]:
+    """Daily 18:35 research-dataset incremental update (akshare → qlib binary).
+
+    Preflight: warn if stock_daily for the expected session is not archived yet.
+    On failure: schedule one retry after 30 minutes; consecutive fail → alert.
+    """
+    global _QLIB_UPDATE_FAIL_STREAK
+
+    from server.plugins.qlib_bridge import (
+        expected_qlib_coverage_date,
+        update_dataset_incremental,
+    )
     from server.plugins.registry import get_plugins
 
     get_plugins(force=False)
+    expected = expected_qlib_coverage_date()
+    # Prefer today's session after close for the update target
+    try:
+        from zoneinfo import ZoneInfo
+
+        now_cn = datetime.now(ZoneInfo(get_settings().timezone or "Asia/Shanghai"))
+    except Exception:  # noqa: BLE001
+        now_cn = datetime.now(timezone(timedelta(hours=8)))
+    session_day = now_cn.date() if now_cn.weekday() < 5 else expected
+
+    archived_n = await _stock_daily_count_for(session_day)
+    preflight_warn = ""
+    if archived_n < 100:
+        preflight_warn = (
+            f"前置校验：stock_daily 交易日 {session_day.isoformat()} 仅 {archived_n} 行"
+            "（15:35 收盘快照可能未归档）；仍继续尝试 qlib 增量，但结果可能不完整。"
+            f" 期望覆盖日={expected.isoformat()}。"
+        )
+        await append_run_log(
+            job_id,
+            status="warn",
+            message=preflight_warn,
+            detail={"session_day": session_day.isoformat(), "stock_daily_rows": archived_n},
+        )
+        await publish_proactive(
+            job_id=job_id,
+            title="告警：收盘快照未归档（Qlib 更新前置）",
+            body=preflight_warn,
+            role_id="quant_researcher",
+        )
+
     result = await asyncio.to_thread(update_dataset_incremental)
     msg = result.get("message") or ("ok" if result.get("ok") else "failed")
     if result.get("skipped"):
@@ -283,22 +383,36 @@ async def job_qlib_data_update(job_id: str, **_kw: Any) -> dict[str, Any]:
         )
     except Exception:  # noqa: BLE001
         src = ""
-    body = f"【Qlib 数据集增量更新】{msg}"
+    body = f"【Qlib 数据集增量更新】{'（重试）' if is_retry else ''}{msg}"
+    if preflight_warn:
+        body = preflight_warn + "\n" + body
     if src:
         body += f"\n来源：{src}"
     if not ok:
+        _QLIB_UPDATE_FAIL_STREAK += 1
         errs = (result.get("validation") or {}).get("errors") or []
         if errs:
             body += "\n校验问题：" + "；".join(str(e) for e in errs[:5])
         await append_run_log(job_id, status="error", message=msg, detail=result)
+        if not is_retry:
+            await _schedule_qlib_retry(job_id)
+            body += "\n已安排 30 分钟后自动重试一次。"
+        title = (
+            "告警：Qlib 数据更新连续失败"
+            if is_retry or _QLIB_UPDATE_FAIL_STREAK >= 2
+            else "告警：Qlib 数据更新失败"
+        )
+        if is_retry or _QLIB_UPDATE_FAIL_STREAK >= 2:
+            body += f"\n连续失败 {_QLIB_UPDATE_FAIL_STREAK} 次；因子/回测/T+1 预测可能不可用。"
         pub = await publish_proactive(
             job_id=job_id,
-            title="告警：Qlib 数据更新失败",
+            title=title,
             body=body,
             role_id="quant_researcher",
         )
-        return {**pub, **result, "ok": False}
+        return {**pub, **result, "ok": False, "fail_streak": _QLIB_UPDATE_FAIL_STREAK}
 
+    _QLIB_UPDATE_FAIL_STREAK = 0
     await append_run_log(job_id, status="ok", message=msg, detail=result)
     pub = await publish_proactive(
         job_id=job_id,
@@ -543,29 +657,69 @@ async def job_data_reconcile(job_id: str, **_kw: Any) -> dict[str, Any]:
 
 
 async def job_t1_prediction(job_id: str, **_kw: Any) -> dict[str, Any]:
-    """Daily 19:00 T+1 composite prediction (after qlib 18:35). Skip if qlib stale."""
-    import asyncio
+    """Daily 19:00 T+1 composite prediction (after qlib 18:35).
 
+    If qlib does not cover the expected session, trigger one incremental update.
+    Still stale → skip with an explicit reason (never emit fake「明日预测」on T-2).
+    """
+    from server.plugins.qlib_bridge import update_dataset_incremental
+    from server.plugins.registry import get_plugins
     from server.research.composite import (
+        assert_qlib_fresh_for_prediction,
         format_prediction_table,
         persist_prediction_cards,
         rank_by_composite,
     )
 
+    get_plugins(force=False)
+    fresh, reason, cov = await asyncio.to_thread(assert_qlib_fresh_for_prediction)
+    update_detail: dict[str, Any] | None = None
+    if not fresh:
+        await append_run_log(
+            job_id,
+            status="warn",
+            message=f"qlib 未覆盖期望交易日，先触发增量更新：{reason}",
+            detail={"coverage_last": cov.isoformat() if cov else None},
+        )
+        update_detail = await asyncio.to_thread(update_dataset_incremental)
+        fresh, reason, cov = await asyncio.to_thread(assert_qlib_fresh_for_prediction)
+        if not fresh:
+            skip_body = (
+                f"【明日预测清单】已跳过：{reason}\n"
+                "已尝试自动增量更新仍失败；禁止用旧数据假装新预测。"
+            )
+            if update_detail:
+                skip_body += (
+                    f"\n增量结果：ok={update_detail.get('ok')} "
+                    f"msg={update_detail.get('message') or ''}"
+                )
+            await append_run_log(
+                job_id,
+                status="skipped",
+                message=reason[:4000],
+                detail={"reason": reason, "update": update_detail},
+            )
+            return await publish_proactive(
+                job_id=job_id,
+                title="明日预测清单（已跳过）",
+                body=skip_body,
+                role_id="quant_researcher",
+            )
+
     result = await asyncio.to_thread(rank_by_composite)
     table = format_prediction_table(result)
     if result.get("skipped") or not result.get("ok"):
-        reason = result.get("reason") or "未知原因"
+        reason2 = result.get("reason") or "未知原因"
         await append_run_log(
             job_id,
             status="skipped",
-            message=reason[:4000],
+            message=reason2[:4000],
             detail=result,
         )
         return await publish_proactive(
             job_id=job_id,
             title="明日预测清单（已跳过）",
-            body=f"【明日预测清单】已跳过：{reason}\n禁止用旧数据假装新预测。",
+            body=f"【明日预测清单】已跳过：{reason2}\n禁止用旧数据假装新预测。",
             role_id="quant_researcher",
         )
 
@@ -576,6 +730,8 @@ async def job_t1_prediction(job_id: str, **_kw: Any) -> dict[str, Any]:
         f"覆盖={result.get('coverage_last')}；"
         f"universe={result.get('universe_size')}。"
     )
+    if update_detail and update_detail.get("ok"):
+        body += "\n（预测前已自动补齐一次 qlib 增量）"
     pub = await publish_proactive(
         job_id=job_id,
         title="明日预测清单",

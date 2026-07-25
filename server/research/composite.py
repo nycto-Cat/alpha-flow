@@ -171,18 +171,19 @@ def _factor_cross_section(formula: str, universe: str, as_of: date) -> dict[str,
 
 
 def assert_qlib_fresh_for_prediction(*, as_of: date | None = None) -> tuple[bool, str, date | None]:
-    """Require qlib calendar last >= as_of (default: today). No fake predictions on stale data."""
+    """Require qlib calendar last >= expected session (default: today if after close)."""
     ok, msg = ensure_qlib_init()
     if not ok:
         return False, f"qlib 未初始化：{msg}", None
     first, last = calendar_coverage()
-    target = as_of or date.today()
+    target = expected_qlib_coverage_date(as_of=as_of)
     if last is None:
         return False, "Qlib 日历缺失，无法生成 T+1 预测", None
     if last < target:
         return (
             False,
-            f"Qlib 数据未更新到今日：覆盖至 {last.isoformat()}，期望 ≥ {target.isoformat()}；已跳过预测（禁止用旧数据假装新预测）",
+            f"Qlib 数据未更新到最近交易日：覆盖至 {last.isoformat()}，期望 ≥ {target.isoformat()}；"
+            "已跳过预测（禁止用旧数据假装新预测）",
             last,
         )
     return True, "ok", last
@@ -219,7 +220,9 @@ def rank_by_composite(
     universe: str = "CSI300",
 ) -> dict[str, Any]:
     """Compute composite scores and return top_n / bottom_n with factor contributions."""
-    as_of = date.fromisoformat(date_s[:10]) if date_s else date.today()
+    from server.plugins.qlib_bridge import expected_qlib_coverage_date
+
+    as_of = date.fromisoformat(date_s[:10]) if date_s else expected_qlib_coverage_date()
     fresh, reason, cov_last = assert_qlib_fresh_for_prediction(as_of=as_of)
     if not fresh:
         return {

@@ -92,7 +92,6 @@ class Settings(BaseSettings):
     )
 
     # Plugin placeholders
-    tushare_token: str = Field(default="", alias="TUSHARE_TOKEN")
     qlib_data_dir: str = Field(default="", alias="QLIB_DATA_DIR")
 
     @field_validator("database_url", "milvus_uri", "neo4j_uri", "neo4j_password", mode="before")

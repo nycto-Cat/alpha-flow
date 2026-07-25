@@ -70,7 +70,7 @@ export function PluginsPage() {
       <div>
         <h1 className="text-page font-semibold text-ink">插件</h1>
         <p className="mt-1 text-[13px] text-muted">
-          契约见 plugins.spec；active 可调用，stub/planned 展示配置与新鲜度。
+          数据来自运行时插件注册表（GET /api/plugins）；active 可调用，stub/planned 展示配置与新鲜度。
         </p>
       </div>
 
@@ -122,9 +122,11 @@ export function PluginsPage() {
                       <p className="text-[11px] uppercase tracking-wide text-muted">新鲜度</p>
                       <p className="mt-1 text-[12px] text-ink">
                         状态 {p.freshness?.status || "—"}
-                        {p.freshness?.last_data_asof
-                          ? ` · 截至 ${String(p.freshness.last_data_asof).slice(0, 10)}`
-                          : ""}
+                        {p.name === "qlib_bridge" && p.freshness?.status === "fresh"
+                          ? " · 截至最近交易日"
+                          : p.freshness?.last_data_asof
+                            ? ` · 截至 ${String(p.freshness.last_data_asof).slice(0, 10)}`
+                            : ""}
                       </p>
                       <p
                         className={[
