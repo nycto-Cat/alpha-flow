@@ -260,7 +260,13 @@ function GraphTab({ onError }: { onError: (e: string | null) => void }) {
   const [rel, setRel] = useState("");
   const [pathA, setPathA] = useState("");
   const [pathB, setPathB] = useState("");
-  const [graph, setGraph] = useState<{ nodes: any[]; edges: any[]; stats?: any }>({
+  const [graph, setGraph] = useState<{
+    nodes: any[];
+    edges: any[];
+    stats?: any;
+    sampled?: boolean;
+    sample_note?: string;
+  }>({
     nodes: [],
     edges: [],
   });
@@ -295,6 +301,16 @@ function GraphTab({ onError }: { onError: (e: string | null) => void }) {
         backgroundColor: tokens.bg.elevated,
         borderColor: tokens.border.line,
         textStyle: { color: tokens.text.primary },
+        formatter: (p: any) => {
+          if (p?.dataType === "edge") {
+            return p.data?.relType || p.data?.name || "";
+          }
+          const d = p?.data || {};
+          const title = d.name || "";
+          // stockCode: API `symbol` remapped — echarts reserves `symbol` for marker shape
+          if (d.stockCode) return `${title}<br/>代码 ${d.stockCode}`;
+          return title;
+        },
       },
       legend: {
         data: cats,
@@ -320,6 +336,7 @@ function GraphTab({ onError }: { onError: (e: string | null) => void }) {
           data: (graph.nodes || []).map((n) => ({
             id: n.id,
             name: n.name,
+            stockCode: n.symbol || undefined,
             category: Math.max(0, cats.indexOf(n.label)),
             symbolSize: highlight.has(n.id) ? 28 : 18,
             itemStyle: highlight.has(n.id)
@@ -378,7 +395,7 @@ function GraphTab({ onError }: { onError: (e: string | null) => void }) {
             className="mt-1 w-full rounded-[6px] border border-line bg-base px-2 py-1.5 text-ink"
             value={q}
             onChange={(e) => setQ(e.target.value)}
-            placeholder="公司_600519"
+            placeholder="平安银行 / 000001"
           />
         </label>
         <label className="block text-[12px] text-muted">
@@ -416,6 +433,12 @@ function GraphTab({ onError }: { onError: (e: string | null) => void }) {
         <p className="text-[12px] text-muted">
           节点 {(graph.stats || {}).nodes ?? graph.nodes.length} · 关系{" "}
           {(graph.stats || {}).relationships ?? graph.edges.length}
+          {graph.sampled && graph.sample_note ? (
+            <>
+              <br />
+              <span className="text-muted">{graph.sample_note}</span>
+            </>
+          ) : null}
         </p>
         <p className="text-[11px] text-muted">点击节点展开 1 度关系；边上文字为关系类型。</p>
       </aside>

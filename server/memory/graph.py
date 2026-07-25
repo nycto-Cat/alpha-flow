@@ -74,57 +74,153 @@ def stats() -> dict[str, int]:
         return {"nodes": int(n["c"] if n else 0), "relationships": int(r["c"] if r else 0)}
 
 
+_SAMPLE_NOTE = "概览按行业分层抽样，检索或展开查看完整图谱"
+
+
+def _node_payload(
+    nid: str,
+    name: str | None,
+    labs: list[str] | None,
+    symbol: str | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": nid,
+        "name": name,
+        "label": (labs or ["Concept"])[0],
+    }
+    if symbol:
+        out["symbol"] = str(symbol)
+    return out
+
+
+def _ingest_edge_row(
+    nodes: dict[str, dict[str, Any]],
+    edges: list[dict[str, Any]],
+    rec: Any,
+) -> None:
+    for nid, nname, labs, sym in (
+        (str(rec["aid"]), rec["aname"], rec["alabels"], rec.get("asymbol")),
+        (str(rec["bid"]), rec["bname"], rec["blabels"], rec.get("bsymbol")),
+    ):
+        nodes[nid] = _node_payload(nid, nname, labs, sym)
+    edges.append(
+        {
+            "id": str(rec["rid"]),
+            "source": str(rec["aid"]),
+            "target": str(rec["bid"]),
+            "type": rec["rtype"],
+        }
+    )
+
+
 def overview(*, limit: int = 60, rel_filter: list[str] | None = None) -> dict[str, Any]:
     driver = get_neo4j_driver()
-    params: dict[str, Any] = {"limit": limit}
-    where = ""
-    if rel_filter:
-        where = "WHERE type(r) IN $rels"
-        params["rels"] = rel_filter
     nodes: dict[str, dict[str, Any]] = {}
     edges: list[dict[str, Any]] = []
-    with driver.session() as session:
-        records = session.run(
-            f"""
-            MATCH (a)-[r]->(b)
-            {where}
-            RETURN elementId(a) AS aid, a.name AS aname, labels(a) AS alabels,
-                   elementId(b) AS bid, b.name AS bname, labels(b) AS blabels,
-                   elementId(r) AS rid, type(r) AS rtype
-            LIMIT $limit
-            """,
-            **params,
-        )
-        for rec in records:
-            for nid, nname, labs in (
-                (str(rec["aid"]), rec["aname"], rec["alabels"]),
-                (str(rec["bid"]), rec["bname"], rec["blabels"]),
-            ):
-                nodes[nid] = {"id": nid, "name": nname, "label": (labs or ["Concept"])[0]}
-            edges.append(
-                {
-                    "id": str(rec["rid"]),
-                    "source": str(rec["aid"]),
-                    "target": str(rec["bid"]),
-                    "type": rec["rtype"],
-                }
+
+    # Filtered path: keep previous LIMIT-N relationship scan (with display names).
+    if rel_filter:
+        params: dict[str, Any] = {"limit": limit, "rels": rel_filter}
+        with driver.session() as session:
+            records = session.run(
+                """
+                MATCH (a)-[r]->(b)
+                WHERE type(r) IN $rels
+                RETURN elementId(a) AS aid,
+                       COALESCE(a.display_name, a.name) AS aname,
+                       labels(a) AS alabels,
+                       a.symbol AS asymbol,
+                       elementId(b) AS bid,
+                       COALESCE(b.display_name, b.name) AS bname,
+                       labels(b) AS blabels,
+                       b.symbol AS bsymbol,
+                       elementId(r) AS rid, type(r) AS rtype
+                LIMIT $limit
+                """,
+                **params,
             )
+            for rec in records:
+                _ingest_edge_row(nodes, edges, rec)
+            if not nodes:
+                alone = session.run(
+                    """
+                    MATCH (n)
+                    RETURN elementId(n) AS id,
+                           COALESCE(n.display_name, n.name) AS name,
+                           labels(n) AS labs,
+                           n.symbol AS symbol
+                    LIMIT $limit
+                    """,
+                    limit=limit,
+                )
+                for rec in alone:
+                    nodes[str(rec["id"])] = _node_payload(
+                        str(rec["id"]), rec["name"], rec["labs"], rec.get("symbol")
+                    )
+        return {"nodes": list(nodes.values()), "edges": edges, "stats": stats()}
+
+    # Default overview: stratified Industry → Company sample (deterministic).
+    with driver.session() as session:
+        top_industries = list(
+            session.run(
+                """
+                MATCH (i:Industry)<-[:BELONGS_TO]-(c:Company)
+                RETURN i.name AS name, count(c) AS cnt
+                ORDER BY cnt DESC
+                LIMIT 12
+                """
+            )
+        )
+        for ind in top_industries:
+            iname = ind["name"]
+            if not iname:
+                continue
+            records = session.run(
+                """
+                MATCH (i:Industry {name: $iname})<-[r:BELONGS_TO]-(c:Company)
+                WITH i, c, r
+                ORDER BY coalesce(c.symbol, c.name) ASC
+                LIMIT 5
+                RETURN elementId(c) AS aid,
+                       COALESCE(c.display_name, c.name) AS aname,
+                       labels(c) AS alabels,
+                       c.symbol AS asymbol,
+                       elementId(i) AS bid,
+                       COALESCE(i.display_name, i.name) AS bname,
+                       labels(i) AS blabels,
+                       i.symbol AS bsymbol,
+                       elementId(r) AS rid,
+                       type(r) AS rtype
+                """,
+                iname=iname,
+            )
+            for rec in records:
+                _ingest_edge_row(nodes, edges, rec)
         if not nodes:
             alone = session.run(
                 """
                 MATCH (n)
-                RETURN elementId(n) AS id, n.name AS name, labels(n) AS labs
+                RETURN elementId(n) AS id,
+                       COALESCE(n.display_name, n.name) AS name,
+                       labels(n) AS labs,
+                       n.symbol AS symbol
                 LIMIT $limit
                 """,
                 limit=limit,
             )
             for rec in alone:
-                nodes[str(rec["id"])] = {
-                    "id": str(rec["id"]),
-                    "name": rec["name"],
-                    "label": (rec["labs"] or ["Concept"])[0],
-                }
-    return {"nodes": list(nodes.values()), "edges": edges, "stats": stats()}
+                nodes[str(rec["id"])] = _node_payload(
+                    str(rec["id"]), rec["name"], rec["labs"], rec.get("symbol")
+                )
+            return {"nodes": list(nodes.values()), "edges": edges, "stats": stats()}
+
+    return {
+        "nodes": list(nodes.values()),
+        "edges": edges,
+        "stats": stats(),
+        "sampled": True,
+        "sample_note": _SAMPLE_NOTE,
+    }
 
 
 def neighborhood(
@@ -137,6 +233,7 @@ def neighborhood(
 
     If the seed entity does not exist, returns an empty graph (does **not** fall back to
     global overview — that falsely implied unrelated stocks were connected).
+    Seed may be matched by internal name, display_name, or symbol (code).
     """
     driver = get_neo4j_driver()
     params: dict[str, Any] = {"name": name, "limit": limit}
@@ -149,44 +246,49 @@ def neighborhood(
     with driver.session() as session:
         seed = session.run(
             """
-            MATCH (seed {name: $name})
-            RETURN elementId(seed) AS id, seed.name AS name, labels(seed) AS labs
+            MATCH (seed)
+            WHERE seed.name = $name
+               OR coalesce(seed.display_name, '') = $name
+               OR coalesce(seed.symbol, '') = $name
+               OR toLower(coalesce(seed.display_name, '')) CONTAINS toLower($name)
+            RETURN elementId(seed) AS id,
+                   COALESCE(seed.display_name, seed.name) AS name,
+                   labels(seed) AS labs,
+                   seed.symbol AS symbol
+            ORDER BY CASE
+              WHEN seed.name = $name THEN 0
+              WHEN coalesce(seed.symbol, '') = $name THEN 1
+              WHEN coalesce(seed.display_name, '') = $name THEN 2
+              ELSE 3
+            END
             LIMIT 1
             """,
             name=name,
         ).single()
         if not seed:
             return {"nodes": [], "edges": [], "stats": stats(), "seed_missing": True}
-        nodes[str(seed["id"])] = {
-            "id": str(seed["id"]),
-            "name": seed["name"],
-            "label": (seed["labs"] or ["Concept"])[0],
-        }
+        sid = str(seed["id"])
+        nodes[sid] = _node_payload(sid, seed["name"], seed["labs"], seed.get("symbol"))
+        params["sid"] = sid
         records = session.run(
             f"""
-            MATCH (a {{name: $name}})-[r]-(b)
-            WHERE true {rel_clause}
-            RETURN elementId(a) AS aid, a.name AS aname, labels(a) AS alabels,
-                   elementId(b) AS bid, b.name AS bname, labels(b) AS blabels,
+            MATCH (a)-[r]-(b)
+            WHERE elementId(a) = $sid {rel_clause}
+            RETURN elementId(a) AS aid,
+                   COALESCE(a.display_name, a.name) AS aname,
+                   labels(a) AS alabels,
+                   a.symbol AS asymbol,
+                   elementId(b) AS bid,
+                   COALESCE(b.display_name, b.name) AS bname,
+                   labels(b) AS blabels,
+                   b.symbol AS bsymbol,
                    elementId(r) AS rid, type(r) AS rtype
             LIMIT $limit
             """,
             **params,
         )
         for rec in records:
-            for nid, nname, labs in (
-                (str(rec["aid"]), rec["aname"], rec["alabels"]),
-                (str(rec["bid"]), rec["bname"], rec["blabels"]),
-            ):
-                nodes[nid] = {"id": nid, "name": nname, "label": (labs or ["Concept"])[0]}
-            edges.append(
-                {
-                    "id": str(rec["rid"]),
-                    "source": str(rec["aid"]),
-                    "target": str(rec["bid"]),
-                    "type": rec["rtype"],
-                }
-            )
+            _ingest_edge_row(nodes, edges, rec)
     return {"nodes": list(nodes.values()), "edges": edges, "stats": stats()}
 
 
@@ -326,8 +428,14 @@ def expand_node(node_id: str, *, limit: int = 40) -> dict[str, Any]:
             """
             MATCH (a)-[r]-(b)
             WHERE elementId(a) = $nid
-            RETURN elementId(a) AS aid, a.name AS aname, labels(a) AS alabels,
-                   elementId(b) AS bid, b.name AS bname, labels(b) AS blabels,
+            RETURN elementId(a) AS aid,
+                   COALESCE(a.display_name, a.name) AS aname,
+                   labels(a) AS alabels,
+                   a.symbol AS asymbol,
+                   elementId(b) AS bid,
+                   COALESCE(b.display_name, b.name) AS bname,
+                   labels(b) AS blabels,
+                   b.symbol AS bsymbol,
                    elementId(r) AS rid, type(r) AS rtype
             LIMIT $limit
             """,
@@ -335,19 +443,7 @@ def expand_node(node_id: str, *, limit: int = 40) -> dict[str, Any]:
             limit=limit,
         )
         for rec in records:
-            for nid, nname, labs in (
-                (str(rec["aid"]), rec["aname"], rec["alabels"]),
-                (str(rec["bid"]), rec["bname"], rec["blabels"]),
-            ):
-                nodes[nid] = {"id": nid, "name": nname, "label": (labs or ["Concept"])[0]}
-            edges.append(
-                {
-                    "id": str(rec["rid"]),
-                    "source": str(rec["aid"]),
-                    "target": str(rec["bid"]),
-                    "type": rec["rtype"],
-                }
-            )
+            _ingest_edge_row(nodes, edges, rec)
     return {"nodes": list(nodes.values()), "edges": edges}
 
 
@@ -358,33 +454,30 @@ def shortest_path(name_a: str, name_b: str, *, max_depth: int = 4) -> dict[str, 
     with driver.session() as session:
         records = session.run(
             f"""
-            MATCH (a {{name: $a}}), (b {{name: $b}}),
-                  p = shortestPath((a)-[*1..{max_depth}]-(b))
+            MATCH (a), (b)
+            WHERE (a.name = $a OR coalesce(a.display_name, '') = $a OR coalesce(a.symbol, '') = $a)
+              AND (b.name = $b OR coalesce(b.display_name, '') = $b OR coalesce(b.symbol, '') = $b)
+            WITH a, b LIMIT 1
+            MATCH p = shortestPath((a)-[*1..{max_depth}]-(b))
             WITH relationships(p) AS rs, nodes(p) AS ns
             WHERE size(rs) > 0
             UNWIND range(0, size(rs)-1) AS i
             WITH ns[i] AS a, rs[i] AS r, ns[i+1] AS b
-            RETURN elementId(a) AS aid, a.name AS aname, labels(a) AS alabels,
-                   elementId(b) AS bid, b.name AS bname, labels(b) AS blabels,
+            RETURN elementId(a) AS aid,
+                   COALESCE(a.display_name, a.name) AS aname,
+                   labels(a) AS alabels,
+                   a.symbol AS asymbol,
+                   elementId(b) AS bid,
+                   COALESCE(b.display_name, b.name) AS bname,
+                   labels(b) AS blabels,
+                   b.symbol AS bsymbol,
                    elementId(r) AS rid, type(r) AS rtype
             """,
             a=name_a,
             b=name_b,
         )
         for row in records:
-            for nid, nname, labs in (
-                (str(row["aid"]), row["aname"], row["alabels"]),
-                (str(row["bid"]), row["bname"], row["blabels"]),
-            ):
-                nodes[nid] = {"id": nid, "name": nname, "label": (labs or ["Concept"])[0]}
-            edges.append(
-                {
-                    "id": str(row["rid"]),
-                    "source": str(row["aid"]),
-                    "target": str(row["bid"]),
-                    "type": row["rtype"],
-                }
-            )
+            _ingest_edge_row(nodes, edges, row)
     return {"nodes": list(nodes.values()), "edges": edges, "found": bool(edges or nodes)}
 
 
@@ -395,14 +488,19 @@ def search_entities(q: str, *, limit: int = 20) -> list[dict[str, Any]]:
             """
             MATCH (n)
             WHERE toLower(coalesce(n.name, '')) CONTAINS toLower($q)
-            RETURN elementId(n) AS id, n.name AS name, labels(n) AS labs
+               OR toLower(coalesce(n.display_name, '')) CONTAINS toLower($q)
+               OR coalesce(n.symbol, '') CONTAINS $q
+            RETURN elementId(n) AS id,
+                   COALESCE(n.display_name, n.name) AS name,
+                   labels(n) AS labs,
+                   n.symbol AS symbol
             LIMIT $limit
             """,
             q=q,
             limit=limit,
         )
         return [
-            {"id": str(r["id"]), "name": r["name"], "label": (r["labs"] or ["Concept"])[0]}
+            _node_payload(str(r["id"]), r["name"], r["labs"], r.get("symbol"))
             for r in rows
         ]
 
