@@ -38,6 +38,82 @@ def _to_a_code(instrument: str) -> str:
     return m.group(1) if m else s
 
 
+def enrich_prediction_market_fields(
+    symbols: list[str],
+    *,
+    as_of: date | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Batch attach name / last / MA5 support for prediction rows (sync psycopg).
+
+    - name: instrument registry, fallback stock_snapshots
+    - last: stock_snapshots.latest（当前价位）
+    - support_ma5: 截至 as_of（缺省今天）最近 5 根日线收盘均价（5日线作支撑参考）
+    """
+    from sqlalchemy import select
+
+    from server.market import instrument_registry as ireg
+    from server.storage.db_sync import sync_session
+    from server.storage.models import StockDaily, StockSnapshot
+
+    codes = [_to_a_code(s) for s in symbols if _to_a_code(s)]
+    codes = list(dict.fromkeys(codes))
+    if not codes:
+        return {}
+    ref = as_of or date.today()
+    out: dict[str, dict[str, Any]] = {c: {} for c in codes}
+
+    for c in codes:
+        nm = ireg.stock_name(c)
+        if nm:
+            out[c]["name"] = nm
+
+    with sync_session() as db:
+        snap_rows = (
+            db.execute(select(StockSnapshot).where(StockSnapshot.symbol.in_(codes))).scalars().all()
+        )
+        for r in snap_rows:
+            code = str(r.symbol)
+            bucket = out.setdefault(code, {})
+            if r.name and not bucket.get("name"):
+                bucket["name"] = r.name
+            if r.latest is not None:
+                bucket["last"] = round(float(r.latest), 4)
+
+        for code in codes:
+            closes = (
+                db.execute(
+                    select(StockDaily.close)
+                    .where(
+                        StockDaily.symbol == code,
+                        StockDaily.trade_date <= ref,
+                        StockDaily.close.is_not(None),
+                    )
+                    .order_by(StockDaily.trade_date.desc())
+                    .limit(5)
+                )
+            ).scalars().all()
+            vals = [float(x) for x in closes if x is not None]
+            if vals:
+                out[code]["support_ma5"] = round(sum(vals) / len(vals), 4)
+                # If snapshot missing, fall back to latest daily close as 价位
+                if out[code].get("last") is None:
+                    out[code]["last"] = round(vals[0], 4)
+
+    return out
+
+
+def _attach_market_fields(items: list[dict[str, Any]], market: dict[str, dict[str, Any]]) -> None:
+    for it in items:
+        code = _to_a_code(str(it.get("symbol") or ""))
+        m = market.get(code) or {}
+        if m.get("name"):
+            it["name"] = m["name"]
+        if m.get("last") is not None:
+            it["last"] = m["last"]
+        if m.get("support_ma5") is not None:
+            it["support_ma5"] = m["support_ma5"]
+
+
 def winsorize_zscore(raw: dict[str, float], *, sigma: float = WINSOR_SIGMA) -> dict[str, float]:
     """Cross-section winsorize at ±sigma·std then z-score. Empty → {}."""
     if not raw:
@@ -352,6 +428,13 @@ def rank_by_composite(
             }
         )
 
+    market = enrich_prediction_market_fields(
+        [it["symbol"] for it in long_items + short_items],
+        as_of=as_of,
+    )
+    _attach_market_fields(long_items, market)
+    _attach_market_fields(short_items, market)
+
     mean_icir = float(np.mean([abs(meta_by_id[f]["icir"]) for f in kept])) if kept else 0.0
     target = next_trading_day(as_of)
     return {
@@ -390,19 +473,37 @@ def format_prediction_table(result: dict[str, Any]) -> str:
         f"平均|ICIR|={result.get('mean_abs_icir')}",
         "",
         "看多 Top20：",
+        "  方向 | 代码 | 名称 | 现价 | 5日支撑 | 分数 | 主要贡献因子",
     ]
     for it in result.get("long") or []:
         tops = "、".join(
             f"{c['name']}({c['contrib']:+.2f})" for c in (it.get("contributions") or [])[:3]
         )
-        lines.append(f"  #{it['rank']} {it['symbol']} score={it['score']:+.3f} 贡献: {tops or '—'}")
+        name = it.get("name") or "—"
+        last = it.get("last")
+        ma5 = it.get("support_ma5")
+        last_s = f"{last:.2f}" if isinstance(last, (int, float)) else "—"
+        ma5_s = f"{ma5:.2f}" if isinstance(ma5, (int, float)) else "—"
+        lines.append(
+            f"  看多 | {it['symbol']} | {name} | {last_s} | {ma5_s} | "
+            f"{it['score']:+.3f} | {tops or '—'}"
+        )
     lines.append("")
     lines.append("看空 Bottom10：")
+    lines.append("  方向 | 代码 | 名称 | 现价 | 5日支撑 | 分数 | 主要贡献因子")
     for it in result.get("short") or []:
         tops = "、".join(
             f"{c['name']}({c['contrib']:+.2f})" for c in (it.get("contributions") or [])[:3]
         )
-        lines.append(f"  #{it['rank']} {it['symbol']} score={it['score']:+.3f} 贡献: {tops or '—'}")
+        name = it.get("name") or "—"
+        last = it.get("last")
+        ma5 = it.get("support_ma5")
+        last_s = f"{last:.2f}" if isinstance(last, (int, float)) else "—"
+        ma5_s = f"{ma5:.2f}" if isinstance(ma5, (int, float)) else "—"
+        lines.append(
+            f"  看空 | {it['symbol']} | {name} | {last_s} | {ma5_s} | "
+            f"{it['score']:+.3f} | {tops or '—'}"
+        )
     lines.append("")
     lines.append("模型预测仅供参考，不构成投资建议。")
     return "\n".join(lines)
@@ -440,7 +541,7 @@ async def persist_prediction_cards(result: dict[str, Any]) -> dict[str, Any]:
             {
                 "id": uuid4().hex,
                 "symbol": it["symbol"],
-                "title": f"T+1预测 {it['view']} {it['symbol']} @{pred_date}",
+                "title": f"T+1预测 {it['view']} {it.get('name') or it['symbol']} @{pred_date}",
                 "view": it["view"],
                 "evidence": evidence,
                 "confidence": min(0.85, 0.5 + abs(float(it["score"])) * 0.05),
@@ -456,6 +557,9 @@ async def persist_prediction_cards(result: dict[str, Any]) -> dict[str, Any]:
                     "target_date": target,
                     "contributions": contribs,
                     "mean_abs_icir": result.get("mean_abs_icir"),
+                    "name": it.get("name"),
+                    "last": it.get("last"),
+                    "support_ma5": it.get("support_ma5"),
                 },
             }
         )

@@ -1538,6 +1538,9 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
                 <TR>
                   <TH>方向</TH>
                   <TH>代码</TH>
+                  <TH>名称</TH>
+                  <TH className="text-right">现价</TH>
+                  <TH className="text-right">5日支撑</TH>
                   <TH className="text-right">分数</TH>
                   <TH>贡献因子 Top3</TH>
                   <TH>回检</TH>
@@ -1552,6 +1555,13 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
                       </Badge>
                     </TD>
                     <TD className="font-num text-accent">{it.symbol}</TD>
+                    <TD className="text-[13px]">{it.name || "—"}</TD>
+                    <TD className="text-right font-num">
+                      {it.last == null ? "—" : Number(it.last).toFixed(2)}
+                    </TD>
+                    <TD className="text-right font-num">
+                      {it.support_ma5 == null ? "—" : Number(it.support_ma5).toFixed(2)}
+                    </TD>
                     <TD className="text-right font-num">
                       {it.score == null ? "—" : Number(it.score).toFixed(3)}
                     </TD>

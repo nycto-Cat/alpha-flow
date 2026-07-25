@@ -72,6 +72,9 @@ async def latest_predictions(*, limit: int = 40) -> dict[str, Any]:
             {
                 "id": r.id,
                 "symbol": r.symbol,
+                "name": meta.get("name"),
+                "last": meta.get("last"),
+                "support_ma5": meta.get("support_ma5"),
                 "view": r.view,
                 "side": meta.get("side"),
                 "score": meta.get("score"),
@@ -83,8 +86,32 @@ async def latest_predictions(*, limit: int = 40) -> dict[str, Any]:
             }
         )
     items.sort(key=lambda x: (0 if x.get("side") == "long" else 1, x.get("rank") or 99))
+    items = items[:limit]
+
+    # Live-fill name/price/MA5 for older cards missing market fields
+    need = [
+        it
+        for it in items
+        if not it.get("name") or it.get("last") is None or it.get("support_ma5") is None
+    ]
+    if need:
+        from server.research.composite import _to_a_code, enrich_prediction_market_fields
+
+        market = enrich_prediction_market_fields(
+            [str(it.get("symbol") or "") for it in need],
+            as_of=latest_day,
+        )
+        for it in need:
+            m = market.get(_to_a_code(str(it.get("symbol") or ""))) or {}
+            if not it.get("name") and m.get("name"):
+                it["name"] = m["name"]
+            if it.get("last") is None and m.get("last") is not None:
+                it["last"] = m["last"]
+            if it.get("support_ma5") is None and m.get("support_ma5") is not None:
+                it["support_ma5"] = m["support_ma5"]
+
     return {
-        "items": items[:limit],
+        "items": items,
         "prediction_date": latest_day.isoformat() if latest_day else None,
         "target_date": target,
         "count": len(items),
