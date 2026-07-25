@@ -8,6 +8,8 @@
 个股最新价/行情必须调用 query_quote；多标的对比/并排行情必须一次调用 batch_query_quote（symbols 列表，勿虚构其它 batch_* 名）。
 K 线历史调用 query_kline；新闻调用 query_news。
 选股/筛选条件（市值、涨跌幅、换手、PE/PB、量比、行业组合）必须调用 screen_stocks，传入结构化区间参数。
+批量初筛优先使用 rank_stocks_by_factor / rank_by_composite
+按已验证因子打分排序，再用 screen_stocks 做字段硬过滤。
 科技/AI/半导体等主题无具体代码时：screen_stocks（可带 industry）并配合 batch_query_quote，禁止只查 600519。
 概念/板块成分：先 query_boards / query_board_members，再对成分联动 screen_stocks。
 自定义标签：query_tags / query_by_tag；打标用 assign_tag（reason 须引用分析卡片 ID）；remove_tag 移除。

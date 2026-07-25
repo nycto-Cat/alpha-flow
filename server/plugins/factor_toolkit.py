@@ -480,6 +480,142 @@ def rank_by_composite(
     )
 
 
+def _sync_db_url() -> str:
+    from server.config import get_settings
+
+    raw = get_settings().database_url or ""
+    if "+asyncpg" in raw:
+        return raw.replace("+asyncpg", "+psycopg")
+    if raw.startswith("postgresql://"):
+        return raw.replace("postgresql://", "postgresql+psycopg://", 1)
+    return raw
+
+
+def _bucket_hit_stats(cards: list[Any]) -> dict[str, Any]:
+    """Aggregate cards → cards / reviewed / hits / hit_rate (hit is bool only)."""
+    total = len(cards)
+    reviewed = 0
+    hits = 0
+    by_role: dict[str, dict[str, Any]] = {}
+    for card in cards:
+        role = str(getattr(card, "created_by", None) or "unknown")
+        rr = getattr(card, "review_result", None) or {}
+        hit = rr.get("hit") if isinstance(rr, dict) else None
+        slot = by_role.setdefault(
+            role,
+            {"role_id": role, "cards": 0, "reviewed": 0, "hits": 0, "hit_rate": None},
+        )
+        slot["cards"] += 1
+        if hit is True or hit is False:
+            reviewed += 1
+            slot["reviewed"] += 1
+            if hit is True:
+                hits += 1
+                slot["hits"] += 1
+    for slot in by_role.values():
+        r = int(slot["reviewed"])
+        slot["hit_rate"] = round(float(slot["hits"]) / r, 4) if r else None
+    return {
+        "cards": total,
+        "reviewed": reviewed,
+        "hits": hits,
+        "hit_rate": round(hits / reviewed, 4) if reviewed else None,
+        "by_role": sorted(by_role.values(), key=lambda x: (-int(x["cards"]), str(x["role_id"]))),
+    }
+
+
+def factor_usage_stats(
+    factor: str | None = None,
+    days: int = 90,
+    **_extra: Any,
+) -> ToolResult:
+    """按角色 × 是否消费因子分组统计卡片命中率（数据式反馈，非角色汇报）。"""
+    from datetime import timedelta
+
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    from server.storage.models import AnalysisCard
+
+    global _LAST_SUCCESS, _LAST_ASOF
+
+    days_n = max(1, min(int(days or _extra.get("lookback_days") or 90), 730))
+    factor_name = str(factor or _extra.get("factor_name") or "").strip() or None
+    cutoff = _now() - timedelta(days=days_n)
+    asof = _now()
+
+    engine = create_engine(_sync_db_url(), pool_pre_ping=True)
+    Session = sessionmaker(engine, expire_on_commit=False)
+    try:
+        with Session() as db:
+            rows = (
+                db.execute(
+                    select(AnalysisCard).where(AnalysisCard.created_at >= cutoff)
+                )
+            ).scalars().all()
+    finally:
+        engine.dispose()
+
+    consumed: list[Any] = []
+    baseline: list[Any] = []
+    for card in rows:
+        meta = dict(getattr(card, "meta", None) or {})
+        tools = meta.get("factor_tools") or []
+        has_consume = isinstance(tools, list) and len(tools) > 0
+        if has_consume:
+            if factor_name:
+                refs = meta.get("factor_refs") or []
+                if not (isinstance(refs, list) and factor_name in refs):
+                    continue
+            consumed.append(card)
+        else:
+            # Contrast group is always "no factor consumption" in the window
+            baseline.append(card)
+
+    consumed_stats = _bucket_hit_stats(consumed)
+    baseline_stats = _bucket_hit_stats(baseline)
+
+    def _pct(rate: float | None) -> str:
+        if rate is None:
+            return "n/a"
+        return f"{rate * 100:.0f}%"
+
+    if factor_name:
+        summary = (
+            f"因子「{factor_name}」消费卡片命中率 {_pct(consumed_stats['hit_rate'])}"
+            f"（n={consumed_stats['reviewed']}），"
+            f"未消费 {_pct(baseline_stats['hit_rate'])}（n={baseline_stats['reviewed']}）"
+        )
+    else:
+        summary = (
+            f"消费因子卡片命中率 {_pct(consumed_stats['hit_rate'])}"
+            f"（n={consumed_stats['reviewed']}），"
+            f"未消费 {_pct(baseline_stats['hit_rate'])}（n={baseline_stats['reviewed']}）"
+        )
+
+    data: dict[str, Any] = {
+        "days": days_n,
+        "factor": factor_name,
+        "cutoff": cutoff.isoformat(),
+        "consumed": consumed_stats,
+        "baseline": baseline_stats,
+        "comparison": {
+            "consumed_hit_rate": consumed_stats["hit_rate"],
+            "baseline_hit_rate": baseline_stats["hit_rate"],
+            "consumed_reviewed": consumed_stats["reviewed"],
+            "baseline_reviewed": baseline_stats["reviewed"],
+        },
+    }
+    _LAST_SUCCESS = asof
+    _LAST_ASOF = asof
+    return ToolResult(
+        data=data,
+        summary=summary,
+        source="plugin.factor_toolkit.factor_usage_stats",
+        data_asof=asof,
+    )
+
+
 class FactorToolkitPlugin(AlphaFlowPlugin):
     spec = PluginSpec(
         name="factor_toolkit",
@@ -630,6 +766,28 @@ class FactorToolkitPlugin(AlphaFlowPlugin):
                     "required": [],
                 },
             ),
+            Tool(
+                name="factor_usage_stats",
+                description=(
+                    "因子消费留痕统计：近 N 日分析卡片按「是否消费因子」与角色分组，"
+                    "对比已判定命中率；可选按 factor_refs 过滤单因子。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "factor": {
+                            "type": "string",
+                            "description": "可选：因子名称（匹配 meta.factor_refs）",
+                        },
+                        "days": {
+                            "type": "integer",
+                            "default": 90,
+                            "description": "回看天数，默认 90",
+                        },
+                    },
+                    "required": [],
+                },
+            ),
         ]
 
     def handlers(self) -> dict[str, ToolHandler]:
@@ -644,6 +802,7 @@ class FactorToolkitPlugin(AlphaFlowPlugin):
             "rank_stocks_by_factor": rank_stocks_by_factor,
             "list_valid_factors": list_valid_factors,
             "rank_by_composite": rank_by_composite,
+            "factor_usage_stats": factor_usage_stats,
         }
 
     def healthcheck(self) -> bool:

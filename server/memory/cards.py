@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import date, datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Sequence
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -19,9 +20,20 @@ from server.research.composite import spearman_ic
 from server.research.prediction_stats import prediction_growth_for_role
 from server.storage.db import get_session_factory
 from server.storage.milvus import upsert_vectors
-from server.storage.models import AnalysisCard, RoleGrowth, StockDaily
+from server.storage.models import AnalysisCard, Factor, RoleGrowth, StockDaily
 
 logger = logging.getLogger(__name__)
+
+# Read-only factor consumption tools (must match plugin.factor_toolkit.*)
+FACTOR_CONSUME_TOOLS: frozenset[str] = frozenset(
+    {
+        "list_valid_factors",
+        "rank_stocks_by_factor",
+        "rank_by_composite",
+    }
+)
+
+_EVIDENCE_BRACKET_RE = re.compile(r"^\[([^,\]]+)(?:,[^\]]*)?\]\s*(.*)$", re.DOTALL)
 
 
 def _expires_at() -> datetime:
@@ -48,6 +60,94 @@ def normalize_evidence(evidence: list[Any], tool_fallback: list[dict[str, Any]] 
             out.append(
                 f"[{t.get('source')}, {t.get('data_asof')}] {t.get('summary') or ''}"
             )
+    return out
+
+
+def _parse_evidence_line(line: str) -> tuple[str, str]:
+    """Return (source, body_text) from a normalized evidence line."""
+    raw = str(line or "").strip()
+    m = _EVIDENCE_BRACKET_RE.match(raw)
+    if not m:
+        return "", raw
+    return m.group(1).strip(), (m.group(2) or "").strip()
+
+
+def extract_factor_tools_from_evidence(evidence: Sequence[Any]) -> list[str]:
+    """Detect factor consumption tool names from evidence source strings."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for e in evidence or []:
+        line = e if isinstance(e, str) else str(e)
+        source, body = _parse_evidence_line(line)
+        hay = f"{source} {body}"
+        for tool in FACTOR_CONSUME_TOOLS:
+            if tool in seen:
+                continue
+            if (
+                f"plugin.factor_toolkit.{tool}" in hay
+                or source.endswith(f".{tool}")
+                or source == tool
+            ):
+                seen.add(tool)
+                found.append(tool)
+    return found
+
+
+def _factor_name_in_text(name: str, text: str) -> bool:
+    """Conservative name match — prefer miss over false positive."""
+    n = (name or "").strip()
+    if len(n) < 2 or not text:
+        return False
+    if n not in text:
+        return False
+    if re.fullmatch(r"[A-Za-z0-9_.\-]+", n):
+        return (
+            re.search(rf"(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])", text) is not None
+        )
+    return True
+
+
+def extract_factor_refs_from_evidence(
+    evidence: Sequence[Any],
+    factor_names: Sequence[str],
+) -> list[str]:
+    """Match known factor names appearing in evidence text (longest-first)."""
+    names = sorted(
+        {str(n).strip() for n in factor_names if n and str(n).strip()},
+        key=len,
+        reverse=True,
+    )
+    if not names:
+        return []
+    blob_parts: list[str] = []
+    for e in evidence or []:
+        line = e if isinstance(e, str) else str(e)
+        _src, body = _parse_evidence_line(line)
+        blob_parts.append(body or line)
+    blob = "\n".join(blob_parts)
+    hits: list[str] = []
+    remaining = blob
+    for name in names:
+        if _factor_name_in_text(name, remaining):
+            hits.append(name)
+            remaining = remaining.replace(name, " " * len(name))
+    return hits
+
+
+def merge_factor_consumption_meta(
+    meta: dict[str, Any] | None,
+    evidence: Sequence[Any],
+    *,
+    factor_names: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Return meta copy with factor_tools / factor_refs when detected; else unchanged keys."""
+    out = dict(meta or {})
+    tools = extract_factor_tools_from_evidence(evidence)
+    if tools:
+        out["factor_tools"] = tools
+        refs = extract_factor_refs_from_evidence(evidence, list(factor_names or []))
+        if refs:
+            out["factor_refs"] = refs
     return out
 
 
@@ -79,8 +179,20 @@ async def save_card(card: dict[str, Any], *, session_id: str | None = None) -> d
             pass
     milvus_id = f"card:{cid}"
 
+    meta = dict(card.get("meta") or {})
     factory = get_session_factory()
     async with factory() as db:
+        factor_names: list[str] = []
+        if extract_factor_tools_from_evidence(evidence):
+            try:
+                factor_names = list(
+                    (await db.execute(select(Factor.name))).scalars().all()
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("save_card: failed to load factor names for refs", exc_info=True)
+                factor_names = []
+        meta = merge_factor_consumption_meta(meta, evidence, factor_names=factor_names)
+
         row = AnalysisCard(
             id=cid,
             symbol=symbol,
@@ -94,7 +206,7 @@ async def save_card(card: dict[str, Any], *, session_id: str | None = None) -> d
             review_result=None,
             milvus_id=milvus_id,
             session_id=session_id,
-            meta=dict(card.get("meta") or {}),
+            meta=meta,
         )
         db.add(row)
         # growth counter
@@ -161,6 +273,7 @@ async def save_card(card: dict[str, Any], *, session_id: str | None = None) -> d
         "review_result": None,
         "milvus_id": milvus_id,
         "session_id": session_id,
+        "meta": meta,
     }
 
 

@@ -4,9 +4,9 @@ builtin: true
 description: 拉取行情/财报数据、计算指标，只输出结构化数据事实，不下投资结论。
 system_prompt_file: prompts/data_analyst.md
 model: null
-allowed_tools: [query_quote, batch_query_quote, query_kline, query_news, query_financials, query_macro, query_index, screen_stocks, query_boards, query_board_members, assign_tag, remove_tag, query_tags, query_by_tag]
+allowed_tools: [query_quote, batch_query_quote, query_kline, query_news, query_financials, query_macro, query_index, screen_stocks, list_valid_factors, rank_stocks_by_factor, rank_by_composite, query_boards, query_board_members, assign_tag, remove_tag, query_tags, query_by_tag]
 memory_policy:
-  read: [working, knowledge]
+  read: [working, knowledge, cards]
   write: []
 can_delegate_to: []
 max_iterations: 8
