@@ -605,14 +605,17 @@ def enrich_hist_bars(
 def fetch_kline_em(symbol: str, start_s: str, end_s: str, adjust: str) -> list[dict[str, Any]]:
     import akshare as ak
 
+    from server.market.no_proxy import without_system_proxy
+
     code = normalize_symbol(symbol)
-    df = ak.stock_zh_a_hist(
-        symbol=code,
-        period="daily",
-        start_date=start_s,
-        end_date=end_s,
-        adjust=adjust or "qfq",
-    )
+    with without_system_proxy():
+        df = ak.stock_zh_a_hist(
+            symbol=code,
+            period="daily",
+            start_date=start_s,
+            end_date=end_s,
+            adjust=adjust or "qfq",
+        )
     if df is None or getattr(df, "empty", True):
         raise RuntimeError("empty EM kline")
     return _normalize_bars(df)
@@ -621,13 +624,16 @@ def fetch_kline_em(symbol: str, start_s: str, end_s: str, adjust: str) -> list[d
 def fetch_kline_tx(symbol: str, start_s: str, end_s: str, adjust: str) -> list[dict[str, Any]]:
     import akshare as ak
 
+    from server.market.no_proxy import without_system_proxy
+
     pref = to_prefixed(symbol)
-    df = ak.stock_zh_a_hist_tx(
-        symbol=pref,
-        start_date=start_s,
-        end_date=end_s,
-        adjust=adjust or "qfq",
-    )
+    with without_system_proxy():
+        df = ak.stock_zh_a_hist_tx(
+            symbol=pref,
+            start_date=start_s,
+            end_date=end_s,
+            adjust=adjust or "qfq",
+        )
     if df is None or getattr(df, "empty", True):
         raise RuntimeError("empty Tencent kline")
     return _normalize_bars(df)
@@ -636,13 +642,16 @@ def fetch_kline_tx(symbol: str, start_s: str, end_s: str, adjust: str) -> list[d
 def fetch_kline_sina(symbol: str, start_s: str, end_s: str, adjust: str) -> list[dict[str, Any]]:
     import akshare as ak
 
+    from server.market.no_proxy import without_system_proxy
+
     pref = to_prefixed(symbol)
-    df = ak.stock_zh_a_daily(
-        symbol=pref,
-        start_date=start_s,
-        end_date=end_s,
-        adjust=adjust or "qfq",
-    )
+    with without_system_proxy():
+        df = ak.stock_zh_a_daily(
+            symbol=pref,
+            start_date=start_s,
+            end_date=end_s,
+            adjust=adjust or "qfq",
+        )
     if df is None or getattr(df, "empty", True):
         raise RuntimeError("empty Sina kline")
     return _normalize_bars(df)

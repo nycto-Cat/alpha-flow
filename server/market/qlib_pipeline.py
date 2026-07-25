@@ -145,7 +145,9 @@ def fetch_kline_failover(
     adj = adjust if adjust is not None else ""
 
     bars, tag = run_chain(
-        f"qlib_build:{code}:{adj or 'raw'}",
+        # Shared across symbols so a dead system proxy trips EM cooldown once,
+        # instead of ProxyError-logging every ticker (qlib_build:CODE:adj).
+        f"qlib_kline:{adj or 'raw'}",
         [
             SourceSpec(
                 "em",
@@ -567,6 +569,10 @@ def run_full(
     workers: int = 8,
     skip_existing: bool = True,
 ) -> dict[str, Any]:
+    from server.market.no_proxy import disable_system_proxy_process_wide
+
+    # Windows IE proxy (e.g. dead Clash :7897) otherwise ProxyError-floods every EM try.
+    disable_system_proxy_process_wide()
     root = qlib_data_root()
     end = end or expected_last_trade_day().isoformat()
     stage = staging_dir(root)
@@ -652,6 +658,9 @@ def run_update(
     lookback_days: int = 5,
     workers: int = 8,
 ) -> dict[str, Any]:
+    from server.market.no_proxy import disable_system_proxy_process_wide
+
+    disable_system_proxy_process_wide()
     root = qlib_data_root()
     if not root.exists() or not (root / "calendars" / "day.txt").is_file():
         return {

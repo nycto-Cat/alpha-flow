@@ -17,6 +17,20 @@ DEFAULT_FAIL_THRESHOLD = 3
 DEFAULT_COOLDOWN_S = 30 * 60
 
 
+def _is_infra_proxy_fail(msg: str) -> bool:
+    """Dead local Clash / system proxy — trip source cooldown immediately."""
+    low = (msg or "").lower()
+    return any(
+        x in low
+        for x in (
+            "proxyerror",
+            "unable to connect to proxy",
+            "cannot connect to proxy",
+            "proxy connection",
+        )
+    )
+
+
 @dataclass
 class SourceSpec(Generic[T]):
     """One attempt in a failover chain."""
@@ -151,17 +165,19 @@ def run_chain(
     def _note_fail(spec: SourceSpec[T], msg: str) -> None:
         errors[spec.source_tag] = msg[:280]
         st.last_error = msg[:280]
+        infra = _is_infra_proxy_fail(msg)
         if per_source_cooldown:
             ss = _src(st, spec.id)
-            ss.fail_count += 1
+            ss.fail_count += fail_threshold if infra else 1
             ss.last_error = msg[:280]
             if ss.fail_count >= fail_threshold:
                 ss.skip_until_mono = time.monotonic() + cooldown_s
                 logger.warning(
-                    "failover %s: %s failed %d× — skip %.0fs",
+                    "failover %s: %s failed %d×%s — skip %.0fs",
                     key,
                     spec.source_tag,
                     ss.fail_count,
+                    " (proxy/infra)" if infra else "",
                     cooldown_s,
                 )
             if spec.id == primary.id:
@@ -169,13 +185,14 @@ def run_chain(
                 st.skip_until_mono = ss.skip_until_mono
             return
         if spec.id == primary.id:
-            st.fail_count += 1
+            st.fail_count += fail_threshold if infra else 1
             if st.fail_count >= fail_threshold:
                 st.skip_until_mono = time.monotonic() + cooldown_s
                 logger.warning(
-                    "failover %s: primary failed %d× — skip %.0fs",
+                    "failover %s: primary failed %d×%s — skip %.0fs",
                     key,
                     st.fail_count,
+                    " (proxy/infra)" if infra else "",
                     cooldown_s,
                 )
 
