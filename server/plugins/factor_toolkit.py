@@ -313,26 +313,12 @@ def list_alt_families(**_extra: Any) -> ToolResult:
 
 def seed_alt_factors(**_extra: Any) -> ToolResult:
     """将另类因子模板写入因子目录（origin=alt_data）。"""
-    import asyncio
-    from concurrent.futures import ThreadPoolExecutor
-
     from server.research.alt_factors import ensure_alt_factors_seeded
+    from server.storage.db import run_coro_isolated
 
     global _LAST_SUCCESS, _LAST_ASOF
 
-    async def _run() -> dict[str, Any]:
-        return await ensure_alt_factors_seeded()
-
-    try:
-        asyncio.get_running_loop()
-        running = True
-    except RuntimeError:
-        running = False
-    if running:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            data = pool.submit(lambda: asyncio.run(_run())).result(timeout=120)
-    else:
-        data = asyncio.run(_run())
+    data = run_coro_isolated(lambda: ensure_alt_factors_seeded(), timeout=120)
     _LAST_SUCCESS = _now()
     _LAST_ASOF = _LAST_SUCCESS
     return ToolResult(

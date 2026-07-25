@@ -98,9 +98,40 @@ export function JobsPage() {
   };
 
   const runNow = async (id: string) => {
+    setError(null);
+    // Optimistic: show running immediately (previous status stays until this)
+    setItems((prev) =>
+      prev.map((j) =>
+        j.id === id
+          ? { ...j, last_status: "running", last_error: null, last_run_at: new Date().toISOString() }
+          : j,
+      ),
+    );
     const res = await fetch(`/api/jobs/${id}/run`, { method: "POST" });
-    if (!res.ok) throw new Error(await res.text());
+    const raw = await res.text();
+    let data: { ok?: boolean; error?: string; detail?: string; skipped?: boolean } = {};
+    try {
+      data = raw ? (JSON.parse(raw) as typeof data) : {};
+    } catch {
+      throw new Error(raw.slice(0, 240) || `HTTP ${res.status}`);
+    }
+    if (!res.ok) {
+      const detail = data.detail || data.error;
+      throw new Error(typeof detail === "string" ? detail : raw.slice(0, 240) || `HTTP ${res.status}`);
+    }
+    if (data.ok === false && data.error) {
+      setError(data.error);
+    }
+    // Poll a few times — publish/append_run_log may finish just after response
     await load();
+    for (const ms of [800, 1600, 3200]) {
+      await new Promise((r) => window.setTimeout(r, ms));
+      await load();
+      const row = (await fetch("/api/jobs").then((r) => r.json())).items?.find(
+        (j: JobItem) => j.id === id,
+      );
+      if (row && row.last_status && row.last_status !== "running") break;
+    }
   };
 
   const openLogs = async (id: string) => {
@@ -212,13 +243,21 @@ export function JobsPage() {
                     tone={
                       j.last_status === "pushed" || j.last_status === "ok"
                         ? "fresh"
-                        : j.last_status === "blocked"
-                          ? "up"
-                          : "muted"
+                        : j.last_status === "running"
+                          ? "info"
+                          : j.last_status === "error" || j.last_status === "blocked"
+                            ? "up"
+                            : "muted"
                     }
+                    title={j.last_error || undefined}
                   >
                     {j.last_status || "—"}
                   </Badge>
+                  {j.last_status === "error" && j.last_error ? (
+                    <p className="mt-0.5 max-w-[180px] truncate text-[10px] text-up" title={j.last_error}>
+                      {j.last_error}
+                    </p>
+                  ) : null}
                 </TD>
                 <TD>
                   <button

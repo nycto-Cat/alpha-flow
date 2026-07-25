@@ -80,7 +80,11 @@ async def append_run_log(
         if job is not None:
             job.last_status = status
             job.last_run_at = datetime.now(timezone.utc)
-            job.last_error = None if status in ("ok", "pushed", "skipped") else message[:2000]
+            job.last_error = (
+                None
+                if status in ("ok", "pushed", "skipped", "running", "warn")
+                else message[:2000]
+            )
         await db.commit()
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
@@ -488,7 +489,11 @@ async def evaluate_and_store_factor(
         return {"skipped": True, "reason": "pending_data", "factor_id": fid, "name": name}
 
     try:
-        metrics = evaluate_factor_via_toolkit(name, formula, start=start, end=end)
+        # Offload sync qlib work so the uvicorn loop stays responsive; alt-panel
+        # paths use run_coro_isolated and must not touch the global asyncpg pool.
+        metrics = await asyncio.to_thread(
+            lambda: evaluate_factor_via_toolkit(name, formula, start=start, end=end)
+        )
     except Exception:  # noqa: BLE001
         metrics = synthesize_evaluation_metrics(name)
         metrics["passed"] = False

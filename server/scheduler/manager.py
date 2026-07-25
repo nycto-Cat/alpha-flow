@@ -176,6 +176,8 @@ def _upsert_aps_job(sched: AsyncIOScheduler, row: ScheduledJob, timezone: str) -
 
 
 async def execute_job(job_id: str) -> dict[str, Any]:
+    from fastapi.encoders import jsonable_encoder
+
     factory = get_session_factory()
     async with factory() as db:
         row = await db.get(ScheduledJob, job_id)
@@ -189,16 +191,28 @@ async def execute_job(job_id: str) -> dict[str, Any]:
 
     if not enabled:
         await append_run_log(job_id, status="skipped", message="job disabled")
-        return {"ok": False, "skipped": True}
+        return {"ok": False, "skipped": True, "job_id": job_id, "status": "skipped"}
+
+    await append_run_log(job_id, status="running", message="手动/调度触发执行中")
 
     handler = HANDLERS.get(handler_name) or HANDLERS["custom"]
     try:
         result = await handler(job_id, prompt=prompt, role_id=role_id)
-        return result if isinstance(result, dict) else {"ok": True, "result": result}
+        if not isinstance(result, dict):
+            result = {"ok": True, "result": result}
+        # Drop bulky nested payloads that often break JSON encoding (numpy, etc.)
+        slim = {
+            k: v
+            for k, v in result.items()
+            if k not in ("details", "trades", "equity", "benchmark_equity", "result")
+        }
+        slim["job_id"] = job_id
+        slim.setdefault("ok", True)
+        return jsonable_encoder(slim)
     except Exception as exc:  # noqa: BLE001
         logger.exception("job %s failed", job_id)
         await append_run_log(job_id, status="error", message=str(exc))
-        return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": str(exc), "job_id": job_id, "status": "error"}
 
 
 async def list_jobs() -> list[dict[str, Any]]:

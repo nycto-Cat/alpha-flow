@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TypeVar
 
 from alembic import command
 from alembic.config import Config
@@ -22,6 +25,15 @@ from server.config import ROOT_DIR, Settings
 
 _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
+
+# Worker-thread override so asyncio.run() never puts foreign-loop connections
+# into the process-global asyncpg pool (would poison uvicorn's loop).
+_session_factory_override: contextvars.ContextVar[async_sessionmaker[AsyncSession] | None] = contextvars.ContextVar(
+    "alphaflow_session_factory_override",
+    default=None,
+)
+
+T = TypeVar("T")
 
 
 class Base(DeclarativeBase):
@@ -48,10 +60,56 @@ def get_engine(settings: Settings | None = None) -> AsyncEngine:
 
 
 def get_session_factory() -> async_sessionmaker[AsyncSession]:
+    override = _session_factory_override.get()
+    if override is not None:
+        return override
     if _session_factory is None:
         get_engine()
     assert _session_factory is not None
     return _session_factory
+
+
+def run_coro_isolated(factory: Callable[[], Awaitable[T]], *, timeout: float = 300) -> T:
+    """Run ``factory()`` async work on a private loop + temporary engine.
+
+    Pass a zero-arg callable that *creates* the coroutine (not a pre-built
+    coro), so it is bound to the worker loop. Safe under uvicorn's running
+    loop — avoids poisoning the process-global asyncpg pool.
+    """
+
+    async def _main() -> T:
+        from server.config import get_settings
+
+        settings = get_settings()
+        if not settings.database_url:
+            raise RuntimeError("ALPHAFLOW_DATABASE_URL is not configured")
+        engine = create_async_engine(
+            settings.database_url,
+            pool_pre_ping=True,
+            pool_size=2,
+            max_overflow=0,
+        )
+        session_factory = async_sessionmaker(engine, expire_on_commit=False)
+        token = _session_factory_override.set(session_factory)
+        try:
+            return await factory()
+        finally:
+            _session_factory_override.reset(token)
+            await engine.dispose()
+
+    def _thread_main() -> T:
+        return asyncio.run(_main())
+
+    try:
+        asyncio.get_running_loop()
+        running = True
+    except RuntimeError:
+        running = False
+
+    if not running:
+        return _thread_main()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(_thread_main).result(timeout=timeout)
 
 
 async def get_session() -> AsyncGenerator[AsyncSession, None]:

@@ -99,7 +99,12 @@ async def api_enable_job(job_id: str, body: JobEnableBody) -> dict[str, Any]:
 
 @router.post("/api/jobs/{job_id}/run")
 async def api_run_job(job_id: str) -> dict[str, Any]:
-    result = await sched_mgr.execute_job(job_id)
+    try:
+        result = await sched_mgr.execute_job(job_id)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"任务执行失败：{exc}") from exc
+    if not isinstance(result, dict):
+        return {"ok": True, "job_id": job_id, "result": result}
     return result
 
 

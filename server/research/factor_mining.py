@@ -7,9 +7,7 @@ import json
 import logging
 import math
 import re
-import asyncio
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
@@ -213,21 +211,14 @@ def _load_panel(
     # Alt-data path: platform-native panels (news / announcement / graph / money flow)
     if is_alt_expression(expression):
 
-        async def _build() -> tuple[list[dict[str, Any]], str]:
-            return await build_alt_panel(
-                expression, start=start_d, end=end_d, universe=universe, max_instruments=10
-            )
+        from server.storage.db import run_coro_isolated
 
-        try:
-            asyncio.get_running_loop()
-            running = True
-        except RuntimeError:
-            running = False
-        if running:
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                panel, mode = pool.submit(lambda: asyncio.run(_build())).result(timeout=180)
-        else:
-            panel, mode = asyncio.run(_build())
+        panel, mode = run_coro_isolated(
+            lambda: build_alt_panel(
+                expression, start=start_d, end=end_d, universe=universe, max_instruments=10
+            ),
+            timeout=180,
+        )
         panel = attach_forward_returns(panel, horizon=horizon)
         return panel, mode
 
@@ -830,14 +821,15 @@ def mine_factor_candidates_sync(
     *,
     use_llm: bool = True,
 ) -> dict[str, Any]:
-    """Sync wrapper for ToolHandlers (avoids nested event-loop issues)."""
-    coro = mine_factor_candidates(family=family, count=count, horizon=horizon, use_llm=use_llm)
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(lambda: asyncio.run(coro)).result(timeout=300)
+    """Sync wrapper for ToolHandlers (avoids nested event-loop / asyncpg pool poison)."""
+    from server.storage.db import run_coro_isolated
+
+    return run_coro_isolated(
+        lambda: mine_factor_candidates(
+            family=family, count=count, horizon=horizon, use_llm=use_llm
+        ),
+        timeout=300,
+    )
 
 
 async def write_mining_log(

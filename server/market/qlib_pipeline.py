@@ -287,29 +287,13 @@ def resolve_universe(universe: str = "all") -> list[str]:
             "600276",
         ]
 
-    # Full A from stock_snapshots
+    # Full A from stock_snapshots (sync SQL — never asyncio.run + shared asyncpg)
     try:
-        import asyncio
-        from sqlalchemy import select
+        from server.storage.db_sync import list_snapshot_symbols
 
-        from server.storage.db import get_session_factory
-        from server.storage.models import StockSnapshot
-
-        async def _load() -> list[str]:
-            factory = get_session_factory()
-            async with factory() as db:
-                rows = (await db.execute(select(StockSnapshot.symbol))).scalars().all()
-            return sorted({_norm_code(s) for s in rows if s})
-
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            codes = asyncio.run(_load())
-            if len(codes) >= 100:
-                return codes
-        else:
-            # Called under running loop — use sync fallback
-            pass
+        codes = sorted({_norm_code(s) for s in list_snapshot_symbols() if s})
+        if len(codes) >= 100:
+            return codes
     except Exception as exc:  # noqa: BLE001
         logger.warning("universe from snapshots failed: %s", exc)
 
