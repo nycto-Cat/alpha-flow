@@ -16,7 +16,11 @@ from uuid import uuid4
 
 import numpy as np
 
-from server.plugins.qlib_bridge import calendar_coverage, ensure_qlib_init
+from server.plugins.qlib_bridge import (
+    calendar_coverage,
+    ensure_qlib_init,
+    expected_qlib_coverage_date,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -220,8 +224,6 @@ def rank_by_composite(
     universe: str = "CSI300",
 ) -> dict[str, Any]:
     """Compute composite scores and return top_n / bottom_n with factor contributions."""
-    from server.plugins.qlib_bridge import expected_qlib_coverage_date
-
     as_of = date.fromisoformat(date_s[:10]) if date_s else expected_qlib_coverage_date()
     fresh, reason, cov_last = assert_qlib_fresh_for_prediction(as_of=as_of)
     if not fresh:

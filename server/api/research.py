@@ -268,7 +268,10 @@ class PredictionRunBody(BaseModel):
 async def api_predictions_run(body: PredictionRunBody | None = None) -> dict[str, Any]:
     """Manual trigger: composite score + persist cards (still respects qlib freshness)."""
     date_s = body.date if body else None
-    result = await asyncio.to_thread(rank_by_composite, date_s=date_s)
+    try:
+        result = await asyncio.to_thread(rank_by_composite, date_s=date_s)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"预测生成失败：{exc}") from exc
     if result.get("skipped") or not result.get("ok"):
         return {
             "ok": False,

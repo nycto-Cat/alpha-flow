@@ -1440,7 +1440,19 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
-      const data = await res.json();
+      const raw = await res.text();
+      let data: { skipped?: boolean; reason?: string; detail?: string; ok?: boolean } = {};
+      try {
+        data = raw ? (JSON.parse(raw) as typeof data) : {};
+      } catch {
+        throw new Error(raw.slice(0, 240) || `HTTP ${res.status}`);
+      }
+      if (!res.ok) {
+        const detail = data.detail;
+        throw new Error(
+          typeof detail === "string" ? detail : raw.slice(0, 240) || `HTTP ${res.status}`,
+        );
+      }
       if (data.skipped) {
         onError(data.reason || "预测已跳过");
       } else {
