@@ -361,7 +361,11 @@ export function DashboardPage() {
               </THead>
               <TBody>
                 {(predictions?.items || []).slice(0, 30).map((it: any) => (
-                  <TR key={it.id}>
+                  <TR
+                    key={it.id}
+                    className="cursor-pointer hover:bg-elevated/40"
+                    onClick={() => navigate(`/stock/${encodeURIComponent(it.symbol)}`)}
+                  >
                     <TD>
                       <Badge tone={it.side === "long" ? "up" : "down"}>
                         {it.view || it.side}

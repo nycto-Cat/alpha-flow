@@ -15,6 +15,7 @@ from typing import Any
 from uuid import uuid4
 
 import numpy as np
+from sqlalchemy import delete, select
 
 from server.plugins.qlib_bridge import (
     calendar_coverage,
@@ -33,9 +34,10 @@ PRED_KIND = "t1_prediction"
 
 
 def _to_a_code(instrument: str) -> str:
-    s = str(instrument or "").upper().replace("SH", "").replace("SZ", "").replace("BJ", "")
+    """Normalize qlib/prefixed codes to 6-digit A-share code."""
+    s = str(instrument or "").strip().upper()
     m = re.search(r"(\d{6})", s)
-    return m.group(1) if m else s
+    return m.group(1) if m else s.replace("SH", "").replace("SZ", "").replace("BJ", "")
 
 
 def enrich_prediction_market_fields(
@@ -45,27 +47,21 @@ def enrich_prediction_market_fields(
 ) -> dict[str, dict[str, Any]]:
     """Batch attach name / last / MA5 support for prediction rows (sync psycopg).
 
-    - name: instrument registry, fallback stock_snapshots
+    - name: stock_snapshots first, then instrument registry
     - last: stock_snapshots.latest（当前价位）
     - support_ma5: 截至 as_of（缺省今天）最近 5 根日线收盘均价（5日线作支撑参考）
     """
     from sqlalchemy import select
 
-    from server.market import instrument_registry as ireg
     from server.storage.db_sync import sync_session
     from server.storage.models import StockDaily, StockSnapshot
 
     codes = [_to_a_code(s) for s in symbols if _to_a_code(s)]
-    codes = list(dict.fromkeys(codes))
+    codes = list(dict.fromkeys(c for c in codes if re.fullmatch(r"\d{6}", c)))
     if not codes:
         return {}
     ref = as_of or date.today()
     out: dict[str, dict[str, Any]] = {c: {} for c in codes}
-
-    for c in codes:
-        nm = ireg.stock_name(c)
-        if nm:
-            out[c]["name"] = nm
 
     with sync_session() as db:
         snap_rows = (
@@ -74,8 +70,8 @@ def enrich_prediction_market_fields(
         for r in snap_rows:
             code = str(r.symbol)
             bucket = out.setdefault(code, {})
-            if r.name and not bucket.get("name"):
-                bucket["name"] = r.name
+            if r.name:
+                bucket["name"] = str(r.name).strip()
             if r.latest is not None:
                 bucket["last"] = round(float(r.latest), 4)
 
@@ -95,9 +91,21 @@ def enrich_prediction_market_fields(
             vals = [float(x) for x in closes if x is not None]
             if vals:
                 out[code]["support_ma5"] = round(sum(vals) / len(vals), 4)
-                # If snapshot missing, fall back to latest daily close as 价位
                 if out[code].get("last") is None:
                     out[code]["last"] = round(vals[0], 4)
+
+    # Fill names missing from snapshots via registry (optional; never block enrich)
+    missing = [c for c in codes if not (out.get(c) or {}).get("name")]
+    if missing:
+        try:
+            from server.market import instrument_registry as ireg
+
+            for c in missing:
+                nm = ireg.stock_name(c)
+                if nm:
+                    out.setdefault(c, {})["name"] = str(nm).strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.info("prediction name registry soft-fail: %s", exc)
 
     return out
 
@@ -105,6 +113,8 @@ def enrich_prediction_market_fields(
 def _attach_market_fields(items: list[dict[str, Any]], market: dict[str, dict[str, Any]]) -> None:
     for it in items:
         code = _to_a_code(str(it.get("symbol") or ""))
+        if code:
+            it["symbol"] = code
         m = market.get(code) or {}
         if m.get("name"):
             it["name"] = m["name"]
@@ -510,15 +520,52 @@ def format_prediction_table(result: dict[str, Any]) -> str:
 
 
 async def persist_prediction_cards(result: dict[str, Any]) -> dict[str, Any]:
-    """Write long/short prediction AnalysisCards (expires = target day end)."""
+    """Write long/short prediction AnalysisCards (expires = target day end).
+
+    Re-running for the same prediction_date replaces prior t1_prediction cards
+    so the scoreboard does not accumulate duplicates.
+    """
     from server.memory.cards import save_card
+    from server.storage.db import get_session_factory
+    from server.storage.models import AnalysisCard
 
     if not result.get("ok") or result.get("skipped"):
-        return {"saved": 0, "ids": []}
+        return {"saved": 0, "ids": [], "replaced": 0}
     pred_date = result["date"]
     target = result["target_date"]
     # expires at end of target trading day (UTC+8 approx as 15:30 CN → store as target 16:00 UTC+8)
     expires = datetime.fromisoformat(f"{target}T16:00:00+08:00")
+
+    replaced = 0
+    factory = get_session_factory()
+    async with factory() as db:
+        # JSONB contains: same prediction_date batch (kind + date)
+        day = str(pred_date)[:10]
+        try:
+            res = await db.execute(
+                delete(AnalysisCard).where(
+                    AnalysisCard.meta.contains({"kind": PRED_KIND, "prediction_date": day})
+                )
+            )
+            replaced = int(res.rowcount or 0)
+            await db.commit()
+        except Exception:  # noqa: BLE001
+            await db.rollback()
+            rows = (
+                await db.execute(
+                    select(AnalysisCard).order_by(AnalysisCard.created_at.desc()).limit(2000)
+                )
+            ).scalars().all()
+            for r in rows:
+                meta = r.meta or {}
+                if meta.get("kind") != PRED_KIND:
+                    continue
+                if str(meta.get("prediction_date") or "")[:10] != day:
+                    continue
+                await db.delete(r)
+                replaced += 1
+            await db.commit()
+
     ids: list[str] = []
     for it in list(result.get("long") or []) + list(result.get("short") or []):
         contribs = it.get("contributions") or []
@@ -537,11 +584,12 @@ async def persist_prediction_cards(result: dict[str, Any]) -> dict[str, Any]:
                 f"历史平均|ICIR|={result.get('mean_abs_icir')}；模型预测仅供参考"
             ),
         ]
+        code = _to_a_code(str(it.get("symbol") or ""))
         card = await save_card(
             {
                 "id": uuid4().hex,
-                "symbol": it["symbol"],
-                "title": f"T+1预测 {it['view']} {it.get('name') or it['symbol']} @{pred_date}",
+                "symbol": code or it["symbol"],
+                "title": f"T+1预测 {it['view']} {it.get('name') or code or it['symbol']} @{pred_date}",
                 "view": it["view"],
                 "evidence": evidence,
                 "confidence": min(0.85, 0.5 + abs(float(it["score"])) * 0.05),
@@ -564,7 +612,7 @@ async def persist_prediction_cards(result: dict[str, Any]) -> dict[str, Any]:
             }
         )
         ids.append(card["id"])
-    return {"saved": len(ids), "ids": ids}
+    return {"saved": len(ids), "ids": ids, "replaced": replaced}
 
 
 def spearman_ic(scores: list[float], rets: list[float]) -> float | None:

@@ -48,10 +48,16 @@ async def _hs300_ret(db: Any, d0: date, d1: date) -> float | None:
 
 
 async def latest_predictions(*, limit: int = 40) -> dict[str, Any]:
+    import asyncio
+    import logging
+
+    from server.research.composite import _to_a_code, enrich_prediction_market_fields
+
+    log = logging.getLogger("alphaflow.predictions")
     factory = get_session_factory()
     async with factory() as db:
         rows = (
-            await db.execute(select(AnalysisCard).order_by(AnalysisCard.created_at.desc()).limit(400))
+            await db.execute(select(AnalysisCard).order_by(AnalysisCard.created_at.desc()).limit(800))
         ).scalars().all()
     pred_rows = [r for r in rows if (r.meta or {}).get("kind") == PRED_KIND]
     if not pred_rows:
@@ -62,16 +68,23 @@ async def latest_predictions(*, limit: int = 40) -> dict[str, Any]:
     )
     items = []
     target = None
+    seen: set[tuple[str, str]] = set()
     for r in pred_rows:
         meta = dict(r.meta or {})
         pd = _to_date(meta.get("prediction_date"))
         if latest_day and pd != latest_day:
             continue
+        code = _to_a_code(str(r.symbol or ""))
+        side = str(meta.get("side") or "")
+        dedupe_key = (code, side)
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
         target = target or meta.get("target_date")
         items.append(
             {
                 "id": r.id,
-                "symbol": r.symbol,
+                "symbol": code or r.symbol,
                 "name": meta.get("name"),
                 "last": meta.get("last"),
                 "support_ma5": meta.get("support_ma5"),
@@ -88,26 +101,28 @@ async def latest_predictions(*, limit: int = 40) -> dict[str, Any]:
     items.sort(key=lambda x: (0 if x.get("side") == "long" else 1, x.get("rank") or 99))
     items = items[:limit]
 
-    # Live-fill name/price/MA5 for older cards missing market fields
-    need = [
-        it
-        for it in items
-        if not it.get("name") or it.get("last") is None or it.get("support_ma5") is None
-    ]
-    if need:
-        from server.research.composite import _to_a_code, enrich_prediction_market_fields
+    # Refresh name / last / MA5 off the event loop (sync psycopg)
+    if items:
+        syms = [str(it.get("symbol") or "") for it in items]
 
-        market = enrich_prediction_market_fields(
-            [str(it.get("symbol") or "") for it in need],
-            as_of=latest_day,
-        )
-        for it in need:
-            m = market.get(_to_a_code(str(it.get("symbol") or ""))) or {}
-            if not it.get("name") and m.get("name"):
+        def _enrich() -> dict[str, dict[str, Any]]:
+            return enrich_prediction_market_fields(syms, as_of=latest_day)
+
+        try:
+            market = await asyncio.to_thread(_enrich)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("prediction market enrich failed: %s", exc)
+            market = {}
+        for it in items:
+            code = _to_a_code(str(it.get("symbol") or ""))
+            if code:
+                it["symbol"] = code
+            m = market.get(code) or {}
+            if m.get("name"):
                 it["name"] = m["name"]
-            if it.get("last") is None and m.get("last") is not None:
+            if m.get("last") is not None:
                 it["last"] = m["last"]
-            if it.get("support_ma5") is None and m.get("support_ma5") is not None:
+            if m.get("support_ma5") is not None:
                 it["support_ma5"] = m["support_ma5"]
 
     return {

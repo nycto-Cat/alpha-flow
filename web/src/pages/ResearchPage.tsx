@@ -1554,8 +1554,22 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
                         {it.view || it.side}
                       </Badge>
                     </TD>
-                    <TD className="font-num text-accent">{it.symbol}</TD>
-                    <TD className="text-[13px]">{it.name || "—"}</TD>
+                    <TD className="font-num">
+                      <Link
+                        className="text-accent hover:underline"
+                        to={`/stock/${encodeURIComponent(it.symbol)}`}
+                      >
+                        {it.symbol}
+                      </Link>
+                    </TD>
+                    <TD className="text-[13px]">
+                      <Link
+                        className="text-ink hover:text-accent hover:underline"
+                        to={`/stock/${encodeURIComponent(it.symbol)}`}
+                      >
+                        {it.name || "—"}
+                      </Link>
+                    </TD>
                     <TD className="text-right font-num">
                       {it.last == null ? "—" : Number(it.last).toFixed(2)}
                     </TD>
