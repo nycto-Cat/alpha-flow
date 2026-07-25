@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any
@@ -36,7 +37,7 @@ async def ingest_announcements(
 
     results: list[dict[str, Any]] = []
     for sym in symbols:
-        tr = run_tool("query_announcements", {"symbol": sym, "days": days})
+        tr = await asyncio.to_thread(run_tool, "query_announcements", {"symbol": sym, "days": days})
         items = list((tr.data or {}).get("items") or [])
         entry: dict[str, Any] = {
             "symbol": sym,

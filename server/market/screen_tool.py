@@ -5,8 +5,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from server.core.loopref import run_coro_on_main
 from server.core.tools import ToolResult
-from server.market.screen_sync import screen_sync
+from server.market import snapshots as snap
 
 
 def screen_stocks(
@@ -32,7 +33,8 @@ def screen_stocks(
 ) -> ToolResult:
     """Filter latest full-market snapshot (or stock_daily when as_of set).
 
-    Uses sync psycopg (screen_sync) — never a nested event loop against shared asyncpg.
+    Must run off the main-loop thread (``asyncio.to_thread(run_tool, ...)``).
+    Bridges async screen to the registered main loop; CLI falls back to asyncio.run.
     """
     filters = {
         k: v
@@ -58,7 +60,10 @@ def screen_stocks(
         if v is not None and v != ""
     }
 
-    data = screen_sync(filters, top_n=top_n)
+    async def _run() -> dict[str, Any]:
+        return await snap.screen_async(filters, top_n=top_n)
+
+    data = run_coro_on_main(lambda: _run(), timeout=120, label="screen_stocks")
 
     asof_raw = data.get("snapshot_time")
     if asof_raw:

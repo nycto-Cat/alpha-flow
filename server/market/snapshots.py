@@ -1333,10 +1333,10 @@ async def list_industries(*, as_of: str | date | None = None) -> dict[str, Any]:
 
 
 async def screen_async(filters: dict[str, Any], *, top_n: int = 20) -> dict[str, Any]:
-    """Async wrapper for API routes — delegates to sync psycopg screen_sync.
+    """Async entry for screen — prefers sync psycopg via ``to_thread(screen_sync)``.
 
-    Prefer calling ``screen_sync`` directly from sync tool handlers. Do not
-    ``asyncio.run`` this coroutine on a worker thread against shared asyncpg.
+    Tool handlers must not ``asyncio.run`` this against shared asyncpg; use
+    ``run_coro_on_main`` from a ``to_thread(run_tool)`` worker instead.
     """
     import asyncio
 

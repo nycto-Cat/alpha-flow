@@ -31,7 +31,7 @@ async def job_premarket_brief(job_id: str, **_kw: Any) -> dict[str, Any]:
     lines = ["【开盘前简报】隔夜要点与自选关注（研究辅助，非投资建议）："]
     tools: list[ToolResult] = []
     for sym in symbols[:8]:
-        tr = run_tool("query_quote", {"symbol": sym})
+        tr = await asyncio.to_thread(run_tool, "query_quote", {"symbol": sym})
         tools.append(tr)
         lines.append(f"- {tr.summary}")
     body = "\n".join(lines)
@@ -50,7 +50,7 @@ async def job_close_review(job_id: str, **_kw: Any) -> dict[str, Any]:
     tools: list[ToolResult] = []
     parts = ["【收盘复盘】自选标的日终摘要："]
     for sym in symbols[:6]:
-        tr = run_tool("query_quote", {"symbol": sym})
+        tr = await asyncio.to_thread(run_tool, "query_quote", {"symbol": sym})
         tools.append(tr)
         parts.append(f"- {tr.summary}")
         await cards_mem.save_card(
@@ -78,7 +78,7 @@ async def job_intraday_alert(job_id: str, **_kw: Any) -> dict[str, Any]:
     tools: list[ToolResult] = []
     hits: list[str] = []
     for sym in symbols[:10]:
-        tr = run_tool("query_quote", {"symbol": sym})
+        tr = await asyncio.to_thread(run_tool, "query_quote", {"symbol": sym})
         tools.append(tr)
         chg = float((tr.data or {}).get("change_pct") or 0)
         if abs(chg) >= 0.5:  # demo threshold on pseudo quotes
@@ -512,7 +512,7 @@ async def job_macro_ingest(job_id: str, **_kw: Any) -> dict[str, Any]:
     from server.memory.graph import merge_node
     from server.plugins.akshare_bridge import query_macro
 
-    result = query_macro("all")
+    result = await asyncio.to_thread(query_macro, "all")
     body = (
         f"{result.summary}\n\n"
         f"来源：{result.source}；数据时点：{result.data_asof.isoformat()}。"

@@ -301,15 +301,14 @@ def _period_label(md: str) -> str:
 
 
 def _run_async(async_fn, *args: Any, **kwargs: Any) -> Any:
-    """Run async function from sync ToolHandler in a fresh event loop/thread."""
-    import asyncio
-    import concurrent.futures
+    """Bridge ingest coroutines to the FastAPI main loop (shared asyncpg)."""
+    from server.core.loopref import run_coro_on_main
 
-    def _runner() -> Any:
-        return asyncio.run(async_fn(*args, **kwargs))
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(_runner).result(timeout=120)
+    return run_coro_on_main(
+        lambda: async_fn(*args, **kwargs),
+        timeout=120,
+        label="announcement_crawler",
+    )
 
 
 def fetch_announcement_pdf(url: str = "", *, symbol: str | None = None, title: str | None = None, **_extra: Any) -> ToolResult:

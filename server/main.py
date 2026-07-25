@@ -35,8 +35,11 @@ logger = logging.getLogger("alphaflow.scheduler")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    from server.core.loopref import set_main_loop
+
     setup_logging()
     settings = reload_settings()
+    set_main_loop(asyncio.get_running_loop())
     try:
         await verify_dependencies_or_raise(settings)
         await init_all_storage(settings)
@@ -60,9 +63,13 @@ async def lifespan(_app: FastAPI):
 
             asyncio.create_task(_reconcile_bg())
     except ConfigError as exc:
+        set_main_loop(None)
         raise RuntimeError(str(exc)) from exc
-    yield
-    await stop_scheduler()
+    try:
+        yield
+    finally:
+        await stop_scheduler()
+        set_main_loop(None)
 
 
 app = FastAPI(

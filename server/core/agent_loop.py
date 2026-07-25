@@ -255,7 +255,7 @@ async def run_agent_loop(
                 name=step.tool,
                 arguments=step.arguments,
             )
-            result = run_tool(step.tool, step.arguments)
+            result = await asyncio.to_thread(run_tool, step.tool, step.arguments)
             llm_summary = summarize_for_llm(result)
             tool_summaries.append(llm_summary)
             tool_trace.append(
@@ -400,7 +400,7 @@ async def run_agent_loop(
                     name=tc.name,
                     arguments=tc.arguments,
                 )
-                result = run_tool(tc.name, tc.arguments)
+                result = await asyncio.to_thread(run_tool, tc.name, tc.arguments)
                 llm_summary = summarize_for_llm(result)
                 tool_summaries.append(llm_summary)
                 tool_trace.append(

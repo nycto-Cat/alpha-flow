@@ -217,27 +217,22 @@ async def _ak_call_async(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> A
 
 
 def _ak_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    """Sync ToolHandler entry: run _ak_call_async via to_thread-backed loop.
+    """Sync ToolHandler entry: bridge ``_ak_call_async`` onto the main loop.
 
-    Safe under a running uvicorn loop: ``_ak_call_async`` only does
-    ``asyncio.to_thread(akshare_fn)`` (HTTP / local DF) and never touches
-    ``get_session_factory()`` / shared asyncpg. Do not extend this path to
-    DB coroutines — use ``run_coro_isolated`` or sync psycopg instead.
+    ``_ak_call_async`` only does ``asyncio.to_thread(akshare_fn)`` (HTTP / DF) and
+    does not touch shared asyncpg. Still use ``run_coro_on_main`` so we never spawn
+    a nested loop while the uvicorn loop is live (after ``to_thread(run_tool)``).
     """
+    from server.core.loopref import run_coro_on_main
 
     async def _runner() -> Any:
         return await _ak_call_async(fn, *args, **kwargs)
 
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(_runner())
-
-    # Already inside event loop (orchestrator / FastAPI) — isolate in worker thread
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(lambda: asyncio.run(_runner())).result(
-            timeout=REQUEST_TIMEOUT_S * MAX_ATTEMPTS + 30
-        )
+    return run_coro_on_main(
+        lambda: _runner(),
+        timeout=REQUEST_TIMEOUT_S * MAX_ATTEMPTS + 30,
+        label="akshare",
+    )
 
 
 def _friendly_err(exc: BaseException) -> str:
@@ -1160,10 +1155,9 @@ def query_news(symbol: str | None = None, limit: int = 20, **_extra: Any) -> Too
     skip_ingest = bool(_extra.get("skip_ingest"))
     if not skip_ingest:
         try:
-            # ingest_document uses shared asyncpg via get_session_factory —
-            # never asyncio.run on a bare worker; use isolated engine instead.
+            # ingest_document uses shared asyncpg — bridge to main loop (never nested asyncio.run).
+            from server.core.loopref import run_coro_on_main
             from server.knowledge.ingest import ingest_document
-            from server.storage.db import run_coro_isolated
 
             async def _ingest_all() -> int:
                 n = 0
@@ -1180,7 +1174,7 @@ def query_news(symbol: str | None = None, limit: int = 20, **_extra: Any) -> Too
                     n += 1
                 return n
 
-            ingested = run_coro_isolated(lambda: _ingest_all(), timeout=45)
+            ingested = run_coro_on_main(lambda: _ingest_all(), timeout=45, label="news_ingest")
         except Exception as ing_exc:  # noqa: BLE001
             logger.warning("news ingest skipped: %s", ing_exc)
 

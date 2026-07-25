@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
 from datetime import datetime, timezone
 from typing import Any
 
@@ -18,11 +16,14 @@ def _now() -> datetime:
 
 
 def _run_async(async_fn, *args: Any, **kwargs: Any) -> Any:
-    def _runner() -> Any:
-        return asyncio.run(async_fn(*args, **kwargs))
+    """Bridge board/tag DB coroutines to the FastAPI main loop (shared asyncpg)."""
+    from server.core.loopref import run_coro_on_main
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(_runner).result(timeout=180)
+    return run_coro_on_main(
+        lambda: async_fn(*args, **kwargs),
+        timeout=180,
+        label="classification",
+    )
 
 
 def query_boards(type: str | None = None, keyword: str | None = None, **_extra: Any) -> ToolResult:
