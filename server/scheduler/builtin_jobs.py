@@ -115,21 +115,66 @@ async def job_card_review(job_id: str, **_kw: Any) -> dict[str, Any]:
     return {**pub, **result}
 
 
+def _rss_item_ok(row: Any) -> bool:
+    return isinstance(row, dict) and row.get("ok") is not False and not row.get("error")
+
+
 async def job_news_ingest(job_id: str, **_kw: Any) -> dict[str, Any]:
-    rss_err = None
-    try:
-        rss = await rss_conn.ingest_rss("https://example.invalid/finance.rss", limit=2)
-    except Exception as exc:  # noqa: BLE001
-        rss = []
-        rss_err = str(exc)
+    """Hourly news ingest: hot-read RSS feeds from app_settings + announcements."""
+    from server.knowledge import rss_settings as rss_cfg
+
+    cfg = await rss_cfg.get_rss_config()
+    feeds = [f for f in (cfg.get("feeds") or []) if isinstance(f, dict) and f.get("enabled", True)]
+    per_limit = int(cfg.get("per_feed_limit") or 10)
+    feed_lines: list[str] = []
+
+    if not feeds:
+        anns = await ann_conn.ingest_announcements(days=1, auto_pdf=False)
+        body = (
+            "【新闻抓取入库】未配置订阅源，请到 设置 → 新闻订阅 添加。"
+            f"公告 {len(anns)} 条已进入自动入库流水线。"
+        )
+        return await publish_proactive(
+            job_id=job_id,
+            title="新闻抓取：未配置订阅源",
+            body=body,
+            role_id="data_analyst",
+        )
+
+    for feed in feeds:
+        name = str(feed.get("name") or "").strip() or "未命名"
+        url = str(feed.get("url") or "").strip()
+        if not url:
+            feed_lines.append(f"- {name} 成功0/失败1（缺少 url）建议检查")
+            await rss_cfg.record_feed_failure(name, url=url or "(empty)", error="缺少 url")
+            continue
+        try:
+            results = await rss_conn.ingest_rss(url, limit=per_limit)
+        except Exception as exc:  # noqa: BLE001
+            streak = await rss_cfg.record_feed_failure(name, url=url, error=str(exc))
+            hint = " 建议检查" if streak >= 3 else ""
+            feed_lines.append(f"- {name} 成功0/失败1（{exc}）{hint}".rstrip())
+            continue
+
+        ok_n = sum(1 for r in results if _rss_item_ok(r))
+        fail_n = sum(1 for r in results if isinstance(r, dict) and not _rss_item_ok(r))
+        if ok_n == 0 and (fail_n > 0 or not results):
+            err = ""
+            for r in results:
+                if isinstance(r, dict) and (r.get("error") or r.get("ok") is False):
+                    err = str(r.get("error") or "抓取失败")
+                    break
+            if not err:
+                err = "无条目或全部失败"
+            streak = await rss_cfg.record_feed_failure(name, url=url, error=err)
+            hint = " 建议检查" if streak >= 3 else ""
+            feed_lines.append(f"- {name} 成功{ok_n}/失败{max(fail_n, 1)}{hint}".rstrip())
+        else:
+            await rss_cfg.record_feed_success(name, url=url, ok_count=ok_n)
+            feed_lines.append(f"- {name} 成功{ok_n}/失败{fail_n}")
+
     anns = await ann_conn.ingest_announcements(days=1, auto_pdf=False)
-    ok_rss = sum(1 for r in rss if isinstance(r, dict) and r.get("ok") is not False and not r.get("error"))
-    fail_rss = sum(1 for r in rss if isinstance(r, dict) and (r.get("ok") is False or r.get("error")))
-    body = (
-        f"【新闻抓取入库】RSS 成功 {ok_rss} / 失败 {fail_rss} 条"
-        + (f"（{rss_err}）" if rss_err else "")
-        + f"，公告 {len(anns)} 条已进入自动入库流水线。"
-    )
+    body = "【新闻抓取入库】\n" + "\n".join(feed_lines) + f"\n公告 {len(anns)} 条已进入自动入库流水线。"
     return await publish_proactive(
         job_id=job_id,
         title="新闻抓取入库",

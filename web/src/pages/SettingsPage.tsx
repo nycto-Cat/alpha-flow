@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Badge, Button, Card, CardHeader } from "../components/ui";
+import { useEffect, useMemo, useState } from "react";
+import { Badge, Button, Card, CardHeader, Table, TBody, TD, TH, THead, TR } from "../components/ui";
 import {
   applyTheme,
   DARK_THEME_IDS,
@@ -8,6 +8,22 @@ import {
   THEME_PRESETS,
   type ThemeId,
 } from "../styles/theme";
+
+type RssFeed = {
+  name: string;
+  url: string;
+  category: string;
+  enabled: boolean;
+};
+
+type FeedStatus = {
+  status?: string;
+  last_success_at?: string | null;
+  consecutive_failures?: number;
+  last_error?: string | null;
+};
+
+type RecommendedFeed = RssFeed & { kind?: string };
 
 function ThemeCard({
   id,
@@ -154,6 +170,377 @@ function ResearchSettingsCard() {
   );
 }
 
+function fmtTs(iso?: string | null): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 16);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
+function NewsRssSettingsCard() {
+  const [rsshubBase, setRsshubBase] = useState("http://127.0.0.1:1200");
+  const [perFeedLimit, setPerFeedLimit] = useState(10);
+  const [feeds, setFeeds] = useState<RssFeed[]>([]);
+  const [recommended, setRecommended] = useState<RecommendedFeed[]>([]);
+  const [statuses, setStatuses] = useState<Record<string, FeedStatus>>({});
+  const [draftName, setDraftName] = useState("");
+  const [draftUrl, setDraftUrl] = useState("");
+  const [draftCategory, setDraftCategory] = useState("快讯");
+  const [pickRec, setPickRec] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [testingUrl, setTestingUrl] = useState<string | null>(null);
+  const [testMsg, setTestMsg] = useState<Record<string, string>>({});
+  const [msg, setMsg] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  const load = async () => {
+    const res = await fetch("/api/settings/news/rss-feeds");
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    const v = data.value || {};
+    setRsshubBase(String(v.rsshub_base || "http://127.0.0.1:1200"));
+    setPerFeedLimit(Number(v.per_feed_limit) || 10);
+    setFeeds(
+      Array.isArray(v.feeds)
+        ? v.feeds.map((f: RssFeed) => ({
+            name: String(f.name || ""),
+            url: String(f.url || ""),
+            category: String(f.category || "快讯"),
+            enabled: f.enabled !== false,
+          }))
+        : [],
+    );
+    setRecommended(Array.isArray(data.recommended) ? data.recommended : []);
+    setStatuses(data.feed_statuses || {});
+  };
+
+  useEffect(() => {
+    void load().catch((e: Error) => setErr(e.message));
+  }, []);
+
+  const existingNames = useMemo(
+    () => new Set(feeds.map((f) => f.name.trim().toLowerCase())),
+    [feeds],
+  );
+
+  const addFeed = (feed: RssFeed) => {
+    const name = feed.name.trim();
+    if (!name || !feed.url.trim()) {
+      setErr("名称与 URL 均必填");
+      return;
+    }
+    if (existingNames.has(name.toLowerCase())) {
+      setErr(`已存在同名订阅源：${name}`);
+      return;
+    }
+    setFeeds((prev) => [
+      ...prev,
+      {
+        name,
+        url: feed.url.trim(),
+        category: (feed.category || "快讯").trim() || "快讯",
+        enabled: feed.enabled !== false,
+      },
+    ]);
+    setErr(null);
+  };
+
+  const addFromRecommended = () => {
+    const rec = recommended.find((r) => r.name === pickRec);
+    if (!rec) return;
+    addFeed({
+      name: rec.name,
+      url: rec.url,
+      category: rec.category || "快讯",
+      enabled: true,
+    });
+    setPickRec("");
+  };
+
+  const save = async () => {
+    setSaving(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      const res = await fetch("/api/settings/news/rss-feeds", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          rsshub_base: rsshubBase,
+          per_feed_limit: perFeedLimit,
+          feeds,
+        }),
+      });
+      const raw = await res.text();
+      let data: { detail?: string; value?: { feeds?: RssFeed[] }; feed_statuses?: Record<string, FeedStatus> } =
+        {};
+      try {
+        data = raw ? JSON.parse(raw) : {};
+      } catch {
+        data = {};
+      }
+      if (!res.ok) {
+        throw new Error(
+          typeof data.detail === "string" ? data.detail : raw.slice(0, 240) || "保存失败",
+        );
+      }
+      if (data.value?.feeds) {
+        setFeeds(
+          data.value.feeds.map((f) => ({
+            name: String(f.name || ""),
+            url: String(f.url || ""),
+            category: String(f.category || "快讯"),
+            enabled: f.enabled !== false,
+          })),
+        );
+      }
+      if (data.feed_statuses) setStatuses(data.feed_statuses);
+      setMsg("已保存。保存后下一轮抓取自动生效，无需重启服务。");
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const testUrl = async (url: string, key: string) => {
+    setTestingUrl(key);
+    setTestMsg((m) => ({ ...m, [key]: "测试中…" }));
+    try {
+      const res = await fetch("/api/settings/news/rss-feeds/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        setTestMsg((m) => ({
+          ...m,
+          [key]: `OK · ${data.item_count} 条 · ${data.latency_ms}ms`,
+        }));
+      } else {
+        setTestMsg((m) => ({
+          ...m,
+          [key]: `失败：${data.error || "未知错误"}`,
+        }));
+      }
+    } catch (e) {
+      setTestMsg((m) => ({
+        ...m,
+        [key]: e instanceof Error ? e.message : String(e),
+      }));
+    } finally {
+      setTestingUrl(null);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader title="新闻订阅" subtitle="RSS 订阅源 · 存 PG · 热更新" />
+      <div className="space-y-3 px-4 py-4 text-[13px]">
+        <p className="rounded-[8px] border border-accent/30 bg-elevated/60 px-3 py-2 text-[12px] text-ink">
+          保存后下一轮抓取自动生效，无需重启服务。未配置任何源时任务会提示到此添加，不会抓取占位 URL。
+        </p>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="space-y-1">
+            <span className="text-[11px] text-muted">RSSHub 基址（rsshub_base）</span>
+            <input
+              className="w-full rounded border border-line bg-elevated px-2 py-1.5 font-mono text-[12px] text-ink"
+              value={rsshubBase}
+              onChange={(e) => setRsshubBase(e.target.value)}
+              placeholder="http://127.0.0.1:1200"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-[11px] text-muted">每源条数上限（1–50）</span>
+            <input
+              type="number"
+              min={1}
+              max={50}
+              className="w-full rounded border border-line bg-elevated px-2 py-1.5 text-ink"
+              value={perFeedLimit}
+              onChange={(e) => setPerFeedLimit(Number(e.target.value) || 10)}
+            />
+          </label>
+        </div>
+
+        <div className="overflow-x-auto rounded-[8px] border border-line">
+          <Table>
+            <THead>
+              <TR>
+                <TH>名称</TH>
+                <TH>URL</TH>
+                <TH>分类</TH>
+                <TH>启用</TH>
+                <TH>状态</TH>
+                <TH>操作</TH>
+              </TR>
+            </THead>
+            <TBody>
+              {feeds.length === 0 ? (
+                <TR>
+                  <TD colSpan={6} className="text-muted">
+                    暂无订阅源。可从下方推荐源添加，或手动填写。
+                  </TD>
+                </TR>
+              ) : (
+                feeds.map((f, idx) => {
+                  const st = statuses[f.name] || {};
+                  const streak = Number(st.consecutive_failures || 0);
+                  return (
+                    <TR key={`${f.name}-${idx}`}>
+                      <TD className="whitespace-nowrap font-medium text-ink">{f.name}</TD>
+                      <TD>
+                        <span className="block max-w-[220px] truncate font-mono text-[11px] text-muted" title={f.url}>
+                          {f.url}
+                        </span>
+                        {testMsg[f.url] ? (
+                          <span
+                            className={[
+                              "mt-0.5 block text-[11px]",
+                              testMsg[f.url].startsWith("OK") ? "text-fresh" : "text-up",
+                            ].join(" ")}
+                          >
+                            {testMsg[f.url]}
+                          </span>
+                        ) : null}
+                      </TD>
+                      <TD className="whitespace-nowrap">{f.category}</TD>
+                      <TD>
+                        <input
+                          type="checkbox"
+                          checked={f.enabled}
+                          onChange={(e) =>
+                            setFeeds((prev) =>
+                              prev.map((x, i) =>
+                                i === idx ? { ...x, enabled: e.target.checked } : x,
+                              ),
+                            )
+                          }
+                        />
+                      </TD>
+                      <TD className="text-[11px] text-muted">
+                        <div>成功 {fmtTs(st.last_success_at)}</div>
+                        <div>
+                          连续失败 {streak}
+                          {streak >= 3 ? (
+                            <span className="text-up"> · 建议检查</span>
+                          ) : null}
+                        </div>
+                        {st.last_error ? (
+                          <div className="max-w-[160px] truncate text-up" title={String(st.last_error)}>
+                            {String(st.last_error)}
+                          </div>
+                        ) : null}
+                      </TD>
+                      <TD>
+                        <div className="flex flex-wrap gap-1">
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={testingUrl === f.url}
+                            onClick={() => void testUrl(f.url, f.url)}
+                          >
+                            测试
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => setFeeds((prev) => prev.filter((_, i) => i !== idx))}
+                          >
+                            删除
+                          </Button>
+                        </div>
+                      </TD>
+                    </TR>
+                  );
+                })
+              )}
+            </TBody>
+          </Table>
+        </div>
+
+        <div className="grid gap-2 rounded-[8px] border border-line bg-panel p-3 sm:grid-cols-4">
+          <label className="space-y-1 sm:col-span-1">
+            <span className="text-[11px] text-muted">名称</span>
+            <input
+              className="w-full rounded border border-line bg-elevated px-2 py-1.5 text-ink"
+              value={draftName}
+              onChange={(e) => setDraftName(e.target.value)}
+              placeholder="中新网财经"
+            />
+          </label>
+          <label className="space-y-1 sm:col-span-2">
+            <span className="text-[11px] text-muted">URL</span>
+            <input
+              className="w-full rounded border border-line bg-elevated px-2 py-1.5 font-mono text-[12px] text-ink"
+              value={draftUrl}
+              onChange={(e) => setDraftUrl(e.target.value)}
+              placeholder="https://..."
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-[11px] text-muted">分类</span>
+            <input
+              className="w-full rounded border border-line bg-elevated px-2 py-1.5 text-ink"
+              value={draftCategory}
+              onChange={(e) => setDraftCategory(e.target.value)}
+            />
+          </label>
+          <div className="flex items-end gap-2 sm:col-span-4">
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                addFeed({
+                  name: draftName,
+                  url: draftUrl,
+                  category: draftCategory,
+                  enabled: true,
+                });
+                setDraftName("");
+                setDraftUrl("");
+                setDraftCategory("快讯");
+              }}
+            >
+              添加订阅源
+            </Button>
+            <select
+              className="min-w-[180px] flex-1 rounded border border-line bg-elevated px-2 py-1.5 text-[12px] text-ink"
+              value={pickRec}
+              onChange={(e) => setPickRec(e.target.value)}
+            >
+              <option value="">从推荐源添加…</option>
+              {recommended.map((r) => (
+                <option key={r.name} value={r.name} disabled={existingNames.has(r.name.toLowerCase())}>
+                  {r.name}
+                  {r.kind === "rsshub" ? " (RSSHub)" : ""}
+                  {existingNames.has(r.name.toLowerCase()) ? " · 已添加" : ""}
+                </option>
+              ))}
+            </select>
+            <Button size="sm" variant="secondary" disabled={!pickRec} onClick={addFromRecommended}>
+              加入列表
+            </Button>
+          </div>
+        </div>
+
+        {msg ? <p className="text-[12px] text-fresh">{msg}</p> : null}
+        {err ? <p className="text-[12px] text-up">{err}</p> : null}
+        <div className="flex justify-end">
+          <Button size="sm" disabled={saving} onClick={() => void save()}>
+            {saving ? "保存中…" : "保存"}
+          </Button>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
 export function SettingsPage() {
   const [theme, setTheme] = useState<ThemeId>(() => getStoredTheme());
   const [demoTools, setDemoTools] = useState<boolean | null>(null);
@@ -185,7 +572,9 @@ export function SettingsPage() {
     <div className="w-full space-y-6">
       <div>
         <h1 className="text-page font-semibold text-ink">设置</h1>
-        <p className="mt-1 text-[13px] text-muted">外观、研究窗口与本地偏好；主题即时生效并写入本机。</p>
+        <p className="mt-1 text-[13px] text-muted">
+          外观、研究窗口、新闻订阅与本地偏好；运行期参数改完即生效，无需重启。
+        </p>
       </div>
 
       <section className="space-y-3">
@@ -221,6 +610,8 @@ export function SettingsPage() {
       </section>
 
       <ResearchSettingsCard />
+
+      <NewsRssSettingsCard />
 
       <Card className="hover:border-line">
         <CardHeader title="数据源" subtitle="只读 · 来自 /api/health" />

@@ -1,12 +1,15 @@
-"""App settings REST API (research group hot-updates)."""
+"""App settings REST API (research / news group hot-updates)."""
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from server.knowledge import rss_settings as rss_svc
+from server.knowledge.connectors import rss as rss_conn
 from server.research import app_settings as settings_svc
 from server.research.date_window import (
     DEFAULT_LOOKBACK_YEARS,
@@ -22,6 +25,16 @@ class FactorEvalWindowBody(BaseModel):
     start: str | None = None
     end: str | None = None
     lookback_years: int = Field(default=DEFAULT_LOOKBACK_YEARS, ge=1, le=10)
+
+
+class RssFeedsBody(BaseModel):
+    rsshub_base: str = Field(default=rss_svc.DEFAULT_RSSHUB_BASE)
+    per_feed_limit: int = Field(default=rss_svc.DEFAULT_PER_FEED_LIMIT, ge=1, le=50)
+    feeds: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class RssTestBody(BaseModel):
+    url: str = Field(..., min_length=1)
 
 
 class SettingUpsertBody(BaseModel):
@@ -55,6 +68,66 @@ async def api_put_factor_eval_window(body: FactorEvalWindowBody) -> dict[str, An
         end=body.end,
         lookback_years=body.lookback_years,
     )
+
+
+@router.get("/settings/news/rss-feeds")
+async def api_get_rss_feeds() -> dict[str, Any]:
+    cfg = await rss_svc.get_rss_config()
+    statuses = await rss_svc.list_rss_feed_statuses()
+    return {
+        "key": rss_svc.KEY_RSS_FEEDS,
+        "group": rss_svc.GROUP_NEWS,
+        "label": rss_svc.LABEL_RSS_FEEDS,
+        "value": cfg,
+        "recommended": rss_svc.recommended_feeds(cfg.get("rsshub_base")),
+        "feed_statuses": statuses,
+    }
+
+
+@router.put("/settings/news/rss-feeds")
+async def api_put_rss_feeds(body: RssFeedsBody) -> dict[str, Any]:
+    try:
+        saved = await rss_svc.save_rss_config(body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    statuses = await rss_svc.list_rss_feed_statuses()
+    return {
+        **saved,
+        "recommended": rss_svc.recommended_feeds(
+            (saved.get("value") or {}).get("rsshub_base")
+        ),
+        "feed_statuses": statuses,
+    }
+
+
+@router.post("/settings/news/rss-feeds/test")
+async def api_test_rss_feed(body: RssTestBody) -> dict[str, Any]:
+    url = (body.url or "").strip()
+    if not url.startswith(("http://", "https://")):
+        return {
+            "ok": False,
+            "latency_ms": 0,
+            "item_count": 0,
+            "error": "url 必须以 http:// 或 https:// 开头",
+        }
+    t0 = time.perf_counter()
+    try:
+        items = await rss_conn.fetch_rss(url, limit=3)
+        latency = int((time.perf_counter() - t0) * 1000)
+        return {
+            "ok": True,
+            "latency_ms": latency,
+            "item_count": len(items),
+            "error": None,
+        }
+    except Exception as exc:  # noqa: BLE001
+        latency = int((time.perf_counter() - t0) * 1000)
+        return {
+            "ok": False,
+            "latency_ms": latency,
+            "item_count": 0,
+            "error": str(exc)[:500],
+        }
 
 
 @router.put("/settings/{key}")
