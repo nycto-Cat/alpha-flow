@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from server.core.tools import ToolResult
+from server.core.tools import ToolResult, require_symbol
 from server.plugins.base import AlphaFlowPlugin, FreshnessReport, PluginSpec, Tool, ToolHandler
 
 logger = logging.getLogger(__name__)
@@ -217,7 +217,13 @@ async def _ak_call_async(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> A
 
 
 def _ak_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    """Sync ToolHandler entry: run _ak_call_async via to_thread-backed loop."""
+    """Sync ToolHandler entry: run _ak_call_async via to_thread-backed loop.
+
+    Safe under a running uvicorn loop: ``_ak_call_async`` only does
+    ``asyncio.to_thread(akshare_fn)`` (HTTP / local DF) and never touches
+    ``get_session_factory()`` / shared asyncpg. Do not extend this path to
+    DB coroutines — use ``run_coro_isolated`` or sync psycopg instead.
+    """
 
     async def _runner() -> Any:
         return await _ak_call_async(fn, *args, **kwargs)
@@ -725,18 +731,21 @@ def _row_float(row: Any, *keys: str, default: float | None = None) -> float | No
 # ========== Market tools ==========
 
 
-def query_quote(symbol: str = "600519", **_extra: Any) -> ToolResult:
+def query_quote(symbol: str | None = None, **_extra: Any) -> ToolResult:
     """Realtime quote: EM push2 → Tencent gtimg → Sina hq (same chain as spot board)."""
     from server.market.failover import SourceSpec, run_chain
     from server.market import instrument_registry as ireg
     from server.market import symbol_sources as ss
     from server.market.quote_fields import annotate_quote_fields
 
+    code_in, err = require_symbol(symbol, source="akshare.quote")
+    if err is not None:
+        return err
     try:
-        resolved = ireg.resolve_stock(symbol)
+        resolved = ireg.resolve_stock(code_in)
     except ValueError as exc:
         return ToolResult(
-            data={"ok": False, "error": str(exc), "symbol": symbol},
+            data={"ok": False, "error": str(exc), "symbol": code_in},
             summary=str(exc),
             source="akshare.quote.resolve",
             data_asof=_now(),
@@ -852,7 +861,7 @@ def query_quote(symbol: str = "600519", **_extra: Any) -> ToolResult:
 
 
 def query_kline(
-    symbol: str = "600519",
+    symbol: str | None = None,
     start: str | None = None,
     end: str | None = None,
     adjust: str = "qfq",
@@ -864,12 +873,15 @@ def query_kline(
     from server.market import instrument_registry as ireg
     from server.market import symbol_sources as ss
 
+    code_in, err = require_symbol(symbol, source="akshare.kline")
+    if err is not None:
+        return err
     try:
-        resolved = ireg.resolve_stock(symbol)
+        resolved = ireg.resolve_stock(code_in)
         code = resolved["code"]
     except ValueError as exc:
         return ToolResult(
-            data={"ok": False, "error": str(exc), "symbol": symbol},
+            data={"ok": False, "error": str(exc), "symbol": code_in},
             summary=str(exc),
             source="akshare.kline.resolve",
             data_asof=_now(),
@@ -1002,20 +1014,23 @@ def query_kline(
         return _err_result("kline", f"akshare.kline.{code}", exc, symbol=code)
 
 
-def query_news(symbol: str = "600519", limit: int = 20, **_extra: Any) -> ToolResult:
+def query_news(symbol: str | None = None, limit: int = 20, **_extra: Any) -> ToolResult:
     """Per-symbol news: EM → Sina → CNINFO announcements-as-news; mark degraded source."""
     import akshare as ak
 
     from server.market import instrument_registry as ireg
 
+    code_in, err = require_symbol(symbol, source="akshare.news")
+    if err is not None:
+        return err
     try:
-        resolved = ireg.resolve_stock(symbol)
+        resolved = ireg.resolve_stock(code_in)
         code = resolved["code"]
         expect_name = resolved.get("name")
         idx_name = resolved.get("index_name")
     except ValueError as exc:
         return ToolResult(
-            data={"ok": False, "error": str(exc), "symbol": symbol},
+            data={"ok": False, "error": str(exc), "symbol": code_in},
             summary=str(exc),
             source="akshare.news.resolve",
             data_asof=_now(),
@@ -1145,7 +1160,10 @@ def query_news(symbol: str = "600519", limit: int = 20, **_extra: Any) -> ToolRe
     skip_ingest = bool(_extra.get("skip_ingest"))
     if not skip_ingest:
         try:
+            # ingest_document uses shared asyncpg via get_session_factory —
+            # never asyncio.run on a bare worker; use isolated engine instead.
             from server.knowledge.ingest import ingest_document
+            from server.storage.db import run_coro_isolated
 
             async def _ingest_all() -> int:
                 n = 0
@@ -1162,8 +1180,7 @@ def query_news(symbol: str = "600519", limit: int = 20, **_extra: Any) -> ToolRe
                     n += 1
                 return n
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                ingested = pool.submit(lambda: asyncio.run(_ingest_all())).result(timeout=45)
+            ingested = run_coro_isolated(lambda: _ingest_all(), timeout=45)
         except Exception as ing_exc:  # noqa: BLE001
             logger.warning("news ingest skipped: %s", ing_exc)
 
@@ -1190,7 +1207,7 @@ def query_news(symbol: str = "600519", limit: int = 20, **_extra: Any) -> ToolRe
     )
 
 
-def query_financials(symbol: str = "600519", **_extra: Any) -> ToolResult:
+def query_financials(symbol: str | None = None, **_extra: Any) -> ToolResult:
     """Fundamentals: EM abstract → THS abstract → Sina (stale-sina last).
 
     Rejects sources whose report_date is older than the A-share disclosure calendar
@@ -1211,9 +1228,13 @@ def query_financials(symbol: str = "600519", **_extra: Any) -> ToolResult:
         report_staleness,
     )
 
-    reject = ir.financials_reject_reason(symbol)
+    code_in, err = require_symbol(symbol, source="akshare.financials")
+    if err is not None:
+        return err
+
+    reject = ir.financials_reject_reason(code_in)
     if reject:
-        code = normalize_symbol(symbol) or str(symbol).strip()
+        code = normalize_symbol(code_in) or str(code_in).strip()
         logger.info("financials reject index/non-stock %s: %s", code, reject)
         return ToolResult(
             data={
@@ -1228,7 +1249,7 @@ def query_financials(symbol: str = "600519", **_extra: Any) -> ToolResult:
             granularity="report",
         )
 
-    code = normalize_symbol(symbol)
+    code = normalize_symbol(code_in)
 
     def _timed(fn: Callable[[], dict[str, Any]], timeout_s: float, label: str) -> dict[str, Any]:
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -1652,7 +1673,64 @@ def fetch_all(indicators: list[str]) -> dict[str, Any]:
     return out
 
 
-def build_summary(data: dict[str, Any]) -> str:
+MACRO_STALE_DAYS = 45  # monthly/quarterly series older than this → lag warning
+
+
+def _series_latest_date(point: dict[str, Any]) -> date | None:
+    raw = point.get("date")
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    s = str(raw).strip()[:10]
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        return None
+
+
+def collect_stale_indicators(
+    data: dict[str, Any],
+    *,
+    today: date | None = None,
+    stale_days: int = MACRO_STALE_DAYS,
+) -> list[dict[str, Any]]:
+    """Flag monthly/quarterly macro series whose latest point is older than stale_days."""
+    ref = today or date.today()
+    stale: list[dict[str, Any]] = []
+    for ind, payload in data.items():
+        if ind.startswith("_") or not isinstance(payload, dict):
+            continue
+        series = payload.get("series") or []
+        if not series:
+            continue
+        latest_d = _series_latest_date(series[-1])
+        if latest_d is None:
+            continue
+        age = (ref - latest_d).days
+        if age <= stale_days:
+            continue
+        lag_months = max(1, round(age / 30))
+        ym = latest_d.strftime("%Y-%m")
+        stale.append(
+            {
+                "indicator": ind,
+                "label": payload.get("label") or LABELS.get(ind, ind),
+                "latest_date": ym,
+                "age_days": age,
+                "lag_months": lag_months,
+            }
+        )
+    return stale
+
+
+def build_summary(
+    data: dict[str, Any],
+    *,
+    stale_indicators: list[dict[str, Any]] | None = None,
+) -> str:
     lines: list[str] = []
     for ind, payload in data.items():
         if ind.startswith("_") or not isinstance(payload, dict):
@@ -1667,7 +1745,15 @@ def build_summary(data: dict[str, Any]) -> str:
         )
     for ind, err in (data.get("_errors") or {}).items():
         lines.append(f"{LABELS.get(ind, ind)} 暂不可用：{err[:80]}")
-    return "；".join(lines) if lines else "宏观指标抓取失败，无可用数据"
+    body = "；".join(lines) if lines else "宏观指标抓取失败，无可用数据"
+    stale = stale_indicators or []
+    if not stale:
+        return body
+    worst = max(stale, key=lambda x: int(x.get("age_days") or 0))
+    lag = int(worst.get("lag_months") or 1)
+    ym = str(worst.get("latest_date") or "")
+    warn = f"⚠️ 宏观数据滞后 {lag} 个月（最新 {ym}），请谨慎用于当前周期判断"
+    return f"{warn}；{body}"
 
 
 def query_macro(name: str = "all", **_extra: Any) -> ToolResult:
@@ -1676,7 +1762,8 @@ def query_macro(name: str = "all", **_extra: Any) -> ToolResult:
         data = fetch_all(indicators)
     except Exception as exc:  # noqa: BLE001
         return _err_result("macro", "akshare.macro", exc)
-    summary = build_summary(data)
+    stale_indicators = collect_stale_indicators(data)
+    summary = build_summary(data, stale_indicators=stale_indicators)
     asofs: list[datetime] = []
     sources: list[str] = []
     for ind, payload in data.items():
@@ -1695,6 +1782,7 @@ def query_macro(name: str = "all", **_extra: Any) -> ToolResult:
             "requested": indicators,
             "errors": data.get("_errors") or {},
             "window_months": MONTHS,
+            "stale_indicators": stale_indicators,
         },
         summary=summary,
         source=source,

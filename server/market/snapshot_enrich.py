@@ -255,6 +255,8 @@ def kick_limited_source_enrich(symbols: list[str], *, source: str | None = None)
     codes = [_norm(s) for s in symbols if _norm(s)]
     if not codes:
         return
+    # Same-loop create_task only (safe with shared asyncpg). Never asyncio.run
+    # in a worker thread against get_session_factory().
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:

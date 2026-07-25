@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from io import BytesIO
 from typing import Any
 
-from server.core.tools import ToolResult
+from server.core.tools import ToolResult, require_symbol
 from server.market import cninfo as cn
 from server.market.org_map import get_org_map_sync
 from server.market.symbol_sources import normalize_symbol
@@ -83,13 +83,16 @@ def _query_cninfo(symbol: str, days: int, category: str | None) -> dict[str, Any
 
 
 def query_announcements(
-    symbol: str = "600519",
+    symbol: str | None = None,
     days: int = 30,
     category: str | None = None,
     **_extra: Any,
 ) -> ToolResult:
     """List announcements: cninfo primary → sina HTML fallback."""
-    code = normalize_symbol(symbol)
+    code_in, err = require_symbol(symbol, source="cninfo.hisAnnouncement")
+    if err is not None:
+        return err
+    code = normalize_symbol(code_in)
     days = max(1, min(int(days or 30), 365))
     cat = (category or None) and str(category).strip() or None
     errors: list[str] = []
@@ -160,9 +163,12 @@ def query_announcements(
     )
 
 
-def query_disclosure_schedule(symbol: str = "600519", **_extra: Any) -> ToolResult:
+def query_disclosure_schedule(symbol: str | None = None, **_extra: Any) -> ToolResult:
     """Future disclosure appointments: cninfo 业绩预告 + 同花顺/东财预约披露。"""
-    code = normalize_symbol(symbol)
+    code_in, err = require_symbol(symbol, source="announcement.disclosure_schedule")
+    if err is not None:
+        return err
+    code = normalize_symbol(code_in)
     errors: list[str] = []
     items: list[dict[str, Any]] = []
     sources_ok: list[str] = []

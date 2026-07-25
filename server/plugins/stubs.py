@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from server.core.tools import ToolResult, query_financials
+from server.core.tools import ToolResult, query_financials, require_symbol
 from server.plugins.base import AlphaFlowPlugin, FreshnessReport, PluginSpec, Tool, ToolHandler
 
 
@@ -46,10 +46,13 @@ class MarketSentimentPlugin(AlphaFlowPlugin):
         ]
 
     def handlers(self) -> dict[str, ToolHandler]:
-        def query_sentiment(symbol: str = "600519", **_kw: Any) -> ToolResult:
+        def query_sentiment(symbol: str | None = None, **_kw: Any) -> ToolResult:
+            code, err = require_symbol(symbol, source="plugin.market_sentiment")
+            if err is not None:
+                return err
             return _stub_result(
                 "query_sentiment",
-                f"market_sentiment planned：{symbol}",
+                f"market_sentiment planned：{code}",
                 "plugin.market_sentiment",
             )
 
@@ -91,10 +94,13 @@ class ValuationPlugin(AlphaFlowPlugin):
         ]
 
     def handlers(self) -> dict[str, ToolHandler]:
-        def calc_pe_pb(symbol: str = "600519", **_kw: Any) -> ToolResult:
-            fin = query_financials(symbol)
+        def calc_pe_pb(symbol: str | None = None, **_kw: Any) -> ToolResult:
+            code, err = require_symbol(symbol, source="plugin.valuation.calc_pe_pb")
+            if err is not None:
+                return err
+            fin = query_financials(code)
             return ToolResult(
-                data={**fin.data, "planned": True},
+                data={**(fin.data if isinstance(fin.data, dict) else {"raw": fin.data}), "planned": True},
                 summary=f"valuation planned 回落演示财务：{fin.summary}",
                 source="plugin.valuation.calc_pe_pb",
                 data_asof=fin.data_asof,

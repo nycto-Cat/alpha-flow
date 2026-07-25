@@ -35,9 +35,30 @@ def _asof() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def query_quote(symbol: str = "600519", **_extra: Any) -> ToolResult:
+def missing_symbol_result(source: str) -> ToolResult:
+    """Hard-fail when a single-stock tool is called without symbol (no Moutai fallback)."""
+    return ToolResult(
+        data={"error": "missing symbol"},
+        summary="缺少 symbol 参数，请明确股票代码后重试",
+        source=source,
+        data_asof=_asof(),
+    )
+
+
+def require_symbol(symbol: Any, *, source: str) -> tuple[str | None, ToolResult | None]:
+    code = str(symbol or "").strip()
+    if not code:
+        return None, missing_symbol_result(source)
+    return code, None
+
+
+def query_quote(symbol: str | None = None, **_extra: Any) -> ToolResult:
     """Deterministic demo quote (no external market dependency in M1)."""
-    symbol = (symbol or "").strip().upper() or "UNKNOWN"
+    code, err = require_symbol(symbol, source="alphaflow.demo.query_quote")
+    if err is not None:
+        return err
+    assert code is not None
+    symbol = code.upper()
     # Stable pseudo price from symbol hash
     digest = int(hashlib.md5(symbol.encode()).hexdigest()[:8], 16)
     price = 10 + (digest % 10000) / 100
@@ -69,10 +90,15 @@ def query_quote(symbol: str = "600519", **_extra: Any) -> ToolResult:
     )
 
 
-def calc_simple_ma(symbol: str, window: int = 5, **extra: Any) -> ToolResult:
+def calc_simple_ma(symbol: str | None = None, window: int = 5, **extra: Any) -> ToolResult:
+    code, err = require_symbol(symbol, source="alphaflow.demo.calc_simple_ma")
+    if err is not None:
+        return err
     if "period" in extra and extra["period"] is not None:
         window = int(extra["period"])
-    quote = query_quote(symbol)
+    quote = query_quote(code)
+    if isinstance(quote.data, dict) and quote.data.get("error") == "missing symbol":
+        return quote
     bars = quote.data["bars"]
     window = max(2, min(int(window), 60))
     closes = [b["close"] for b in bars[-window:]]
@@ -108,12 +134,16 @@ def probe_echo(payload: str = "ping", **extra: Any) -> ToolResult:
     )
 
 
-def query_financials(symbol: str = "600519", **_extra: Any) -> ToolResult:
+def query_financials(symbol: str | None = None, **_extra: Any) -> ToolResult:
     """Legacy demo financials — kept for direct imports; not registered in TOOL_HANDLERS.
 
     Prefer run_tool('query_financials') so akshare_bridge (active) wins.
     """
-    symbol = (symbol or "").strip().upper() or "UNKNOWN"
+    code, err = require_symbol(symbol, source="alphaflow.demo.query_financials")
+    if err is not None:
+        return err
+    assert code is not None
+    symbol = code.upper()
     digest = int(hashlib.md5(f"fin:{symbol}".encode()).hexdigest()[:8], 16)
     pe = 8 + (digest % 400) / 10
     pb = 1 + (digest % 50) / 10

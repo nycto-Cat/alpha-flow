@@ -179,8 +179,10 @@ class ModelProvider:
                     "role": "user",
                     "content": (
                         "上一次没有得到可用 JSON。请只输出一个 JSON 对象："
-                        '{"steps":[{"id":1,"title":"...","tool":"query_quote","arguments":{"symbol":"600519"}}]}'
+                        '{"steps":[{"id":1,"title":"...","tool":"query_quote","arguments":{"symbol":"<用户问题中的股票代码>"}}]}'
                         " — 不要 markdown，不要解释。"
+                        "示例中的代码仅为格式演示，arguments.symbol 必须取用户问题中的实际标的；"
+                        "无明确标的时禁止虚构代码填充。"
                     ),
                 }
             ]

@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, timezone
 from typing import Any
 
 from server.core.tools import ToolResult
-from server.market import snapshots as snap
+from server.market.screen_sync import screen_sync
 
 
 def screen_stocks(
@@ -31,7 +30,10 @@ def screen_stocks(
     as_of: str | None = None,
     **_extra: Any,
 ) -> ToolResult:
-    """Filter latest full-market snapshot (or stock_daily when as_of set)."""
+    """Filter latest full-market snapshot (or stock_daily when as_of set).
+
+    Uses sync psycopg (screen_sync) — never a nested event loop against shared asyncpg.
+    """
     filters = {
         k: v
         for k, v in {
@@ -56,18 +58,7 @@ def screen_stocks(
         if v is not None and v != ""
     }
 
-    async def _run() -> dict[str, Any]:
-        return await snap.screen_async(filters, top_n=top_n)
-
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        data = asyncio.run(_run())
-    else:
-        import concurrent.futures
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            data = pool.submit(lambda: asyncio.run(_run())).result(timeout=120)
+    data = screen_sync(filters, top_n=top_n)
 
     asof_raw = data.get("snapshot_time")
     if asof_raw:

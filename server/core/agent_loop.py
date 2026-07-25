@@ -29,12 +29,13 @@ DEFAULT_ROLE_NAME = "研究助手"
 
 PLAN_SYSTEM = """你是 AlphaFlow 规划器。根据用户任务输出【仅 JSON】执行计划，不要输出其它文字。
 格式：
-{"steps":[{"id":1,"title":"简短标题","tool":"query_quote","arguments":{"symbol":"600519"}}]}
+{"steps":[{"id":1,"title":"简短标题","tool":"query_quote","arguments":{"symbol":"<用户问题中的股票代码>"}}]}
 约束：
 - 最多 6 步
 - tool 只能是：query_quote | calc_simple_ma | probe_echo | null
 - 金融研究辅助，禁止荐股/承诺收益措辞
 - 若任务涉及股票，优先 query_quote，必要时再 calc_simple_ma
+- 示例中的代码仅为格式演示，arguments.symbol 必须取用户问题中的实际标的；无明确标的时禁止虚构代码填充。
 """
 
 SUMMARIZE_SYSTEM = """你是 AlphaFlow 研究助手。根据已执行工具的摘要汇总结论。
@@ -88,7 +89,7 @@ class LoopDetector:
         return self._streak >= self.threshold
 
 
-def _parse_plan(data: dict[str, Any]) -> AgentPlan:
+def _parse_plan(data: dict[str, Any], task: str = "") -> AgentPlan:
     raw_steps = data.get("steps") or []
     if not isinstance(raw_steps, list):
         raw_steps = []
@@ -106,14 +107,30 @@ def _parse_plan(data: dict[str, Any]) -> AgentPlan:
             args = {}
         steps.append(PlanStep(id=i, title=title, tool=tool_name, arguments=args))
     if not steps:
-        steps = [
-            PlanStep(
-                id=1,
-                title="查询相关行情并汇总",
-                tool="query_quote",
-                arguments={"symbol": "600519"},
-            )
-        ]
+        try:
+            from server.core.orchestrator import _extract_symbols
+
+            syms = _extract_symbols(task)
+        except Exception:  # noqa: BLE001
+            syms = []
+        if syms:
+            steps = [
+                PlanStep(
+                    id=1,
+                    title="查询相关行情并汇总",
+                    tool="query_quote",
+                    arguments={"symbol": syms[0]},
+                )
+            ]
+        else:
+            steps = [
+                PlanStep(
+                    id=1,
+                    title="澄清分析标的",
+                    tool=None,
+                    arguments={},
+                )
+            ]
     return AgentPlan(steps=steps)
 
 
@@ -126,7 +143,7 @@ async def build_plan(provider: ModelProvider, task: str) -> AgentPlan:
         temperature=0.0,
         max_tokens=4096,
     )
-    return _parse_plan(data)
+    return _parse_plan(data, task)
 
 
 async def run_agent_loop(

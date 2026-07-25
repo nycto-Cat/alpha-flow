@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from server.core.tools import ToolResult, run_tool
+from server.core.tools import ToolResult, require_symbol, run_tool
 from server.plugins.base import AlphaFlowPlugin, FreshnessReport, PluginSpec, Tool, ToolHandler
 
 _LAST_SUCCESS: datetime | None = None
@@ -42,7 +42,11 @@ def _ema(series: list[float], span: int) -> list[float]:
     return out
 
 
-def calc_ma(symbol: str = "600519", window: int = 20, **_extra: Any) -> ToolResult:
+def calc_ma(symbol: str | None = None, window: int = 20, **_extra: Any) -> ToolResult:
+    code, err = require_symbol(symbol, source="plugin.tech_indicators.calc_ma")
+    if err is not None:
+        return err
+    symbol = code
     window = max(2, min(int(window), 120))
     closes, quote = _closes(symbol)
     if len(closes) < window:
@@ -69,12 +73,16 @@ def calc_ma(symbol: str = "600519", window: int = 20, **_extra: Any) -> ToolResu
 
 
 def calc_macd(
-    symbol: str = "600519",
+    symbol: str | None = None,
     fast: int = 12,
     slow: int = 26,
     signal: int = 9,
     **_extra: Any,
 ) -> ToolResult:
+    code, err = require_symbol(symbol, source="plugin.tech_indicators.calc_macd")
+    if err is not None:
+        return err
+    symbol = code
     closes, quote = _closes(symbol)
     if len(closes) < slow + signal:
         return ToolResult(
@@ -108,12 +116,16 @@ def calc_macd(
 
 
 def calc_kdj(
-    symbol: str = "600519",
+    symbol: str | None = None,
     n: int = 9,
     k_period: int = 3,
     d_period: int = 3,
     **_extra: Any,
 ) -> ToolResult:
+    code, err = require_symbol(symbol, source="plugin.tech_indicators.calc_kdj")
+    if err is not None:
+        return err
+    symbol = code
     closes, quote = _closes(symbol)
     bars = quote.data.get("bars") or []
     n = max(2, int(n))
@@ -152,7 +164,11 @@ def calc_kdj(
     )
 
 
-def calc_bollinger(symbol: str = "600519", window: int = 20, num_std: float = 2.0, **_extra: Any) -> ToolResult:
+def calc_bollinger(symbol: str | None = None, window: int = 20, num_std: float = 2.0, **_extra: Any) -> ToolResult:
+    code, err = require_symbol(symbol, source="plugin.tech_indicators.calc_bollinger")
+    if err is not None:
+        return err
+    symbol = code
     window = max(2, min(int(window), 120))
     closes, quote = _closes(symbol)
     if len(closes) < window:
@@ -189,7 +205,11 @@ def calc_bollinger(symbol: str = "600519", window: int = 20, num_std: float = 2.
     )
 
 
-def calc_rsi(symbol: str = "600519", period: int = 12, **_extra: Any) -> ToolResult:
+def calc_rsi(symbol: str | None = None, period: int = 12, **_extra: Any) -> ToolResult:
+    code, err = require_symbol(symbol, source="plugin.tech_indicators.calc_rsi")
+    if err is not None:
+        return err
+    symbol = code
     period = max(2, min(int(period), 60))
     closes, quote = _closes(symbol)
     if len(closes) < period + 2:
@@ -221,7 +241,11 @@ def calc_rsi(symbol: str = "600519", period: int = 12, **_extra: Any) -> ToolRes
     )
 
 
-def calc_cci(symbol: str = "600519", period: int = 14, **_extra: Any) -> ToolResult:
+def calc_cci(symbol: str | None = None, period: int = 14, **_extra: Any) -> ToolResult:
+    code, err = require_symbol(symbol, source="plugin.tech_indicators.calc_cci")
+    if err is not None:
+        return err
+    symbol = code
     period = max(2, min(int(period), 60))
     closes, quote = _closes(symbol)
     bars = (quote.data or {}).get("bars") or []
@@ -252,7 +276,11 @@ def calc_cci(symbol: str = "600519", period: int = 14, **_extra: Any) -> ToolRes
     )
 
 
-def calc_mom(symbol: str = "600519", period: int = 10, **_extra: Any) -> ToolResult:
+def calc_mom(symbol: str | None = None, period: int = 10, **_extra: Any) -> ToolResult:
+    code, err = require_symbol(symbol, source="plugin.tech_indicators.calc_mom")
+    if err is not None:
+        return err
+    symbol = code
     period = max(1, min(int(period), 120))
     closes, quote = _closes(symbol)
     if len(closes) <= period:
@@ -273,7 +301,11 @@ def calc_mom(symbol: str = "600519", period: int = 10, **_extra: Any) -> ToolRes
     )
 
 
-def calc_wmsr(symbol: str = "600519", period: int = 10, **_extra: Any) -> ToolResult:
+def calc_wmsr(symbol: str | None = None, period: int = 10, **_extra: Any) -> ToolResult:
+    code, err = require_symbol(symbol, source="plugin.tech_indicators.calc_wmsr")
+    if err is not None:
+        return err
+    symbol = code
     period = max(2, min(int(period), 60))
     closes, quote = _closes(symbol)
     bars = (quote.data or {}).get("bars") or []
@@ -301,7 +333,11 @@ def calc_wmsr(symbol: str = "600519", period: int = 10, **_extra: Any) -> ToolRe
     )
 
 
-def calc_kst(symbol: str = "600519", **_extra: Any) -> ToolResult:
+def calc_kst(symbol: str | None = None, **_extra: Any) -> ToolResult:
+    code, err = require_symbol(symbol, source="plugin.tech_indicators.calc_kst")
+    if err is not None:
+        return err
+    symbol = code
     closes, quote = _closes(symbol)
     if len(closes) < 50:
         return ToolResult(

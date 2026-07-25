@@ -47,3 +47,21 @@ def list_snapshot_symbols() -> list[str]:
     with sync_session() as db:
         rows = db.execute(text("SELECT symbol FROM stock_snapshots")).fetchall()
     return [str(r[0]) for r in rows if r and r[0]]
+
+
+def list_watchlist_symbols(limit: int = 20) -> list[str]:
+    """Sync watchlist codes for orchestrator planning (no asyncpg)."""
+    lim = max(1, min(int(limit), 50))
+    with sync_session() as db:
+        rows = db.execute(
+            text("SELECT symbol FROM working_watchlist ORDER BY symbol LIMIT :lim"),
+            {"lim": lim},
+        ).fetchall()
+    out: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        code = str(row[0] or "").strip()
+        if code and code not in seen:
+            seen.add(code)
+            out.append(code)
+    return out

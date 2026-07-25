@@ -253,6 +253,8 @@ def kick_industry_backfill(*, force_map: bool = False) -> dict[str, Any]:
     task_running = _industry_backfill_task is not None and not _industry_backfill_task.done()
     if task_running:
         return {"ok": True, "started": False, "in_progress": True}
+    # Same-loop create_task only (safe with shared asyncpg). Never asyncio.run
+    # in a worker thread — that would bind a different loop to the global pool.
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -434,6 +436,8 @@ def kick_refresh_background(
             "refresh_status": "idle",
         }
 
+    # Same-loop create_task only (safe with shared asyncpg). Never asyncio.run
+    # in a worker thread against get_session_factory().
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -1329,144 +1333,16 @@ async def list_industries(*, as_of: str | date | None = None) -> dict[str, Any]:
 
 
 async def screen_async(filters: dict[str, Any], *, top_n: int = 20) -> dict[str, Any]:
-    """Filter latest snapshot or stock_daily (as_of); used by screen_stocks tool + API."""
-    top_n = max(1, min(int(top_n or 20), 50))
-    # Peek source so we can strip unsupported filters before querying
-    meta_peek = await get_snapshot_meta() if not filters.get("as_of") else None
-    source_hint = str((meta_peek or {}).get("source") or "")
-    valuation_note: str | None = None
-    if filters.get("as_of"):
-        # Historical board: valuation fields are typically NULL after hist backfill
-        effective = dict(filters)
-        ignored: list[dict[str, str]] = []
-        val_keys = (
-            "pe_min",
-            "pe_max",
-            "pb_min",
-            "pb_max",
-            "market_cap_min",
-            "market_cap_max",
-            "volume_ratio_min",
-            "volume_ratio_max",
-        )
-        td = _parse_as_of(filters.get("as_of"))
-        pe_cov = 1.0
-        if td is not None:
-            factory = get_session_factory()
-            async with factory() as db:
-                total_n = int(
-                    (
-                        await db.execute(
-                            select(func.count()).select_from(StockDaily).where(StockDaily.trade_date == td)
-                        )
-                    ).scalar_one()
-                    or 0
-                )
-                pe_n = int(
-                    (
-                        await db.execute(
-                            select(func.count())
-                            .select_from(StockDaily)
-                            .where(StockDaily.trade_date == td, StockDaily.pe.is_not(None))
-                        )
-                    ).scalar_one()
-                    or 0
-                )
-            pe_cov = (pe_n / total_n) if total_n else 0.0
-        if pe_cov < 0.05:
-            valuation_note = "该日无估值数据"
-            for key in val_keys:
-                if effective.get(key) is None or effective.get(key) == "":
-                    continue
-                field = {
-                    "pe_min": "pe",
-                    "pe_max": "pe",
-                    "pb_min": "pb",
-                    "pb_max": "pb",
-                    "market_cap_min": "total_market_cap",
-                    "market_cap_max": "total_market_cap",
-                    "volume_ratio_min": "volume_ratio",
-                    "volume_ratio_max": "volume_ratio",
-                }.get(key, key)
-                ignored.append(
-                    {
-                        "key": key,
-                        "field": field,
-                        "label": {
-                            "pe": "市盈率(PE)",
-                            "pb": "市净率(PB)",
-                            "total_market_cap": "总市值",
-                            "volume_ratio": "量比",
-                        }.get(field, key),
-                        "reason": "该日无估值数据",
-                    }
-                )
-                effective.pop(key, None)
-    else:
-        effective, ignored = strip_unsupported_filters(
-            dict(filters),
-            source=source_hint,
-            capabilities=meta_peek.get("capabilities")
-            if isinstance((meta_peek or {}).get("capabilities"), dict)
-            else None,
-        )
+    """Async wrapper for API routes — delegates to sync psycopg screen_sync.
 
-    result = await list_stocks(
-        keyword=effective.get("keyword"),
-        industry=effective.get("industry"),
-        change_pct_min=effective.get("change_pct_min"),
-        change_pct_max=effective.get("change_pct_max"),
-        turnover_rate_min=effective.get("turnover_rate_min"),
-        turnover_rate_max=effective.get("turnover_rate_max"),
-        market_cap_min=effective.get("market_cap_min"),
-        market_cap_max=effective.get("market_cap_max"),
-        pe_min=effective.get("pe_min"),
-        pe_max=effective.get("pe_max"),
-        pb_min=effective.get("pb_min"),
-        pb_max=effective.get("pb_max"),
-        volume_ratio_min=effective.get("volume_ratio_min"),
-        volume_ratio_max=effective.get("volume_ratio_max"),
-        sort=str(effective.get("sort") or "change_pct"),
-        order=str(effective.get("order") or "desc"),
-        page=1,
-        size=top_n,
-        as_of=filters.get("as_of"),
-    )
-    # Prefer ignored from list_stocks (authoritative after ensure_fresh)
-    ignored = result.get("filters_ignored") or ignored
-    source = str(result.get("source") or source_hint)
-    items = result["items"]
-    rules = _describe_rules(effective)
-    ignored_labels = [i.get("label") or i.get("key") for i in ignored]
-    for it in items:
-        it["matched_rules"] = rules
-        if ignored_labels:
-            it["filters_ignored"] = ignored
-    degraded = None
-    if ignored_labels:
-        if valuation_note:
-            degraded = f"{valuation_note}：{('、'.join(str(x) for x in ignored_labels))} 条件已忽略"
-        else:
-            degraded = f"因数据源降级未生效：{('、'.join(str(x) for x in ignored_labels))}"
-    return {
-        "items": items,
-        "hit_count": result["total"],
-        "returned": len(items),
-        "filters": effective,
-        "filters_requested": dict(filters),
-        "filters_ignored": ignored,
-        "matched_rules": rules,
-        "snapshot_time": result.get("snapshot_time"),
-        "source": source,
-        "session_active": result.get("session_active"),
-        "data_label": result.get("data_label"),
-        "view_mode": result.get("view_mode"),
-        "as_of": result.get("as_of"),
-        "capabilities": result.get("capabilities")
-        or (meta_peek or {}).get("capabilities"),
-        "field_notes": result.get("field_notes") or ([valuation_note] if valuation_note else []),
-        "degraded_note": degraded,
-    }
+    Prefer calling ``screen_sync`` directly from sync tool handlers. Do not
+    ``asyncio.run`` this coroutine on a worker thread against shared asyncpg.
+    """
+    import asyncio
+
+    from server.market.screen_sync import screen_sync
+
+    return await asyncio.to_thread(screen_sync, filters, top_n=top_n)
 
 
 def _describe_rules(filters: dict[str, Any]) -> list[str]:

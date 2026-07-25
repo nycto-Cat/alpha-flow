@@ -40,15 +40,18 @@ from server.research import cases as case_svc
 DemoMode = Literal["fabricate_numbers", "missing_evidence"] | None
 
 PLAN_JSON_HINT = """只输出 JSON：
-{"steps":[{"id":1,"title":"...","role":"data_analyst","tool":"query_quote","arguments":{"symbol":"600519"}}]}
+{"steps":[{"id":1,"title":"...","role":"data_analyst","tool":"query_quote","arguments":{"symbol":"<用户问题中的股票代码>"}}]}
 约束：最多 6 步；role 必须是可调度专家；tool 可空。
 选股/筛选条件任务必须安排 data_analyst + tool=screen_stocks，arguments 填结构化区间。
 多标的对比/并排行情必须安排 data_analyst + tool=batch_query_quote，arguments.symbols 为代码列表。
 大盘/指数（上证、深证、创业板、科创、沪深300 等）必须安排 data_analyst + tool=query_index，arguments.code 为指数代码（如上证 000001、创业板 399006）。
-科技/AI/半导体/软件等主题若未给出具体代码：先 screen_stocks（可带 industry）再 batch_query_quote；禁止仅用默认茅台 600519 敷衍。
-无明确个股代码时，禁止默认只查 600519。
+科技/AI/半导体/软件等主题若未给出具体代码：先 screen_stocks（可带 industry）再 batch_query_quote；禁止虚构单一代码敷衍。
+示例中的代码仅为格式演示，arguments.symbol 必须取用户问题中的实际标的；无明确标的时禁止虚构代码填充。
+无明确个股代码时，禁止默认只查任一固定股票。
 """ + TOOL_NAME_HARD_RULE
 
+
+NO_SYMBOL_HINT = "未识别到分析标的，请提供股票代码或名称。"
 
 # Curated liquid-ish theme pools when user says 科技/AI without a ticker list.
 _THEME_POOLS: dict[str, dict[str, Any]] = {
@@ -131,7 +134,31 @@ class OrchStep:
         return d
 
 
-def _guess_symbols(task: str, *, limit: int = 50) -> list[str]:
+def _guess_symbol_or_none(task: str) -> str | None:
+    """Return an explicit code/name-alias hit, or None (never invent a default)."""
+    m = re.search(r"\b(\d{6})\b", task)
+    if m:
+        return m.group(1)
+    for name, code in (
+        ("贵州茅台", "600519"),
+        ("茅台", "600519"),
+        ("宁德时代", "300750"),
+        ("宁德", "300750"),
+        ("中国平安", "601318"),
+        ("平安", "601318"),
+    ):
+        if name in task:
+            return code
+    return None
+
+
+def _guess_symbol(task: str) -> str | None:
+    """Backward-compatible alias — may return None."""
+    return _guess_symbol_or_none(task)
+
+
+def _extract_symbols(task: str, *, limit: int = 50) -> list[str]:
+    """Resolve symbols: explicit codes → name alias → theme pool → watchlist → []."""
     found = re.findall(r"\b(\d{6})\b", task)
     out: list[str] = []
     seen: set[str] = set()
@@ -140,26 +167,220 @@ def _guess_symbols(task: str, *, limit: int = 50) -> list[str]:
             seen.add(c)
             out.append(c)
         if len(out) >= limit:
-            break
+            return out
     if out:
         return out
-    return [_guess_symbol(task)]
+
+    one = _guess_symbol_or_none(task)
+    if one:
+        return [one]
+
+    theme = _guess_theme(task)
+    if theme:
+        for c in list(theme.get("symbols") or []):
+            code = str(c).strip()
+            if code and code not in seen:
+                seen.add(code)
+                out.append(code)
+            if len(out) >= limit:
+                return out
+        if out:
+            return out
+
+    try:
+        from server.storage.db_sync import list_watchlist_symbols
+
+        # Watchlist is for "分析自选" style tasks — not industry/theme expansion
+        industryish = any(
+            h in task
+            for h in (
+                "行业",
+                "板块",
+                "主题",
+                "概念",
+                "龙头",
+                "赛道",
+                "半导体",
+                "光伏",
+                "新能源",
+                "芯片",
+                "人工智能",
+                "科技",
+            )
+        )
+        if not industryish:
+            for c in list_watchlist_symbols(limit=limit):
+                code = str(c).strip()
+                if code and code not in seen:
+                    seen.add(code)
+                    out.append(code)
+                if len(out) >= limit:
+                    break
+    except Exception:  # noqa: BLE001
+        pass
+    return out
 
 
-def _guess_symbol(task: str) -> str:
-    m = re.search(r"\b(\d{6})\b", task)
-    if m:
-        return m.group(1)
-    for name, code in (("茅台", "600519"), ("宁德", "300750"), ("平安", "601318")):
-        if name in task:
-            return code
-    return "600519"
+def _guess_symbols(task: str, *, limit: int = 50) -> list[str]:
+    """Alias for _extract_symbols (no Moutai silent fallback)."""
+    return _extract_symbols(task, limit=limit)
 
 
 def _has_explicit_symbol(task: str) -> bool:
     if re.search(r"\b(\d{6})\b", task):
         return True
-    return any(n in task for n, _ in (("茅台", "600519"), ("宁德", "300750"), ("平安", "601318")))
+    return any(
+        n in task
+        for n, _ in (
+            ("贵州茅台", "600519"),
+            ("茅台", "600519"),
+            ("宁德时代", "300750"),
+            ("宁德", "300750"),
+            ("中国平安", "601318"),
+            ("平安", "601318"),
+        )
+    )
+
+
+def _has_explicit_moutai(task: str) -> bool:
+    if "茅台" in task or "600519" in task:
+        return True
+    return False
+
+
+_MOUTAI_ONLY_TOOLS = frozenset(
+    {
+        "query_quote",
+        "query_financials",
+        "query_announcements",
+        "query_disclosure_schedule",
+        "query_kline",
+        "query_news",
+        "calc_macd",
+        "calc_ma",
+        "calc_kdj",
+        "calc_bollinger",
+        "calc_rsi",
+        "calc_cci",
+        "calc_mom",
+        "calc_wmsr",
+        "calc_kst",
+        "fetch_announcement_pdf",
+    }
+)
+
+_BREADTH_TOOLS = frozenset(
+    {
+        "query_index",
+        "screen_stocks",
+        "batch_query_quote",
+        "query_macro",
+        "rank_by_composite",
+        "rank_stocks_by_factor",
+        "list_valid_factors",
+        "query_boards",
+        "query_board_members",
+    }
+)
+
+
+def _plan_is_moutai_only(steps: list[OrchStep]) -> bool:
+    """True when every stock-tool step targets only 600519 (no breadth tools)."""
+    saw_stock = False
+    for s in steps:
+        if not s.tool:
+            continue
+        if s.tool in _BREADTH_TOOLS:
+            return False
+        args = s.arguments or {}
+        sym = str(args.get("symbol") or "").strip()
+        codes = args.get("symbols") or []
+        if isinstance(codes, list) and codes:
+            if any(str(c).strip() and str(c).strip() != "600519" for c in codes):
+                return False
+            if any(str(c).strip() == "600519" for c in codes):
+                saw_stock = True
+            continue
+        if sym and sym != "600519":
+            return False
+        if sym == "600519" or s.tool in _MOUTAI_ONLY_TOOLS:
+            if sym == "600519" or (not sym and s.tool in _MOUTAI_ONLY_TOOLS):
+                # bare tool with missing/ moutai symbol still counts if args defaulted
+                if sym == "600519":
+                    saw_stock = True
+                elif not sym and s.tool in _MOUTAI_ONLY_TOOLS:
+                    # missing symbol — treat as bad moutai-ish plan only if other steps are moutai
+                    continue
+    # Require at least one explicit 600519 hit
+    for s in steps:
+        if not s.tool:
+            continue
+        args = s.arguments or {}
+        sym = str(args.get("symbol") or "").strip()
+        codes = args.get("symbols") or []
+        if sym == "600519":
+            return True
+        if isinstance(codes, list) and any(str(c).strip() == "600519" for c in codes):
+            return True
+    return False
+
+
+def _plan_covers_index_theme(steps: list[OrchStep], task: str) -> bool:
+    tools = {s.tool for s in steps if s.tool}
+    indices = _guess_indices(task)
+    theme = _guess_theme(task)
+    if indices and "query_index" not in tools:
+        return False
+    if theme and not (tools & {"screen_stocks", "batch_query_quote"}):
+        return False
+    # Reject moutai-only plans when task did not explicitly ask for 茅台/600519
+    if not _has_explicit_moutai(task) and _plan_is_moutai_only(steps):
+        return False
+    # Legacy index/theme moutai filter (kept for breadth)
+    if (indices or theme) and not _has_explicit_symbol(task):
+        only_moutai = True
+        for s in steps:
+            if not s.tool:
+                continue
+            args = s.arguments or {}
+            sym = str(args.get("symbol") or "")
+            codes = args.get("symbols") or []
+            if s.tool in _BREADTH_TOOLS:
+                only_moutai = False
+                break
+            if sym and sym != "600519":
+                only_moutai = False
+                break
+            if isinstance(codes, list) and any(str(c) != "600519" for c in codes):
+                only_moutai = False
+                break
+        if only_moutai and any(
+            s.tool
+            in {
+                "query_quote",
+                "query_financials",
+                "query_announcements",
+                "query_disclosure_schedule",
+                "calc_macd",
+                "calc_ma",
+                "query_kline",
+            }
+            for s in steps
+        ):
+            return False
+    return True
+
+
+def _clarify_symbol_plan() -> list[OrchStep]:
+    return [
+        OrchStep(
+            1,
+            "澄清分析标的",
+            "data_analyst",
+            None,
+            {},
+        )
+    ]
 
 
 def _guess_indices(task: str) -> list[tuple[str, str]]:
@@ -208,43 +429,6 @@ def _guess_theme(task: str) -> dict[str, Any] | None:
     if "科技" in task and any(h in task for h in ("方向", "板块", "主题", "概念", "分析", "推荐", "关注", "选")):
         return dict(_THEME_POOLS["ai"])
     return None
-
-
-def _plan_covers_index_theme(steps: list[OrchStep], task: str) -> bool:
-    tools = {s.tool for s in steps if s.tool}
-    indices = _guess_indices(task)
-    theme = _guess_theme(task)
-    if indices and "query_index" not in tools:
-        return False
-    if theme and not (tools & {"screen_stocks", "batch_query_quote"}):
-        return False
-    # Reject moutai-only plans when task is clearly index/theme without explicit 茅台
-    if (indices or theme) and not _has_explicit_symbol(task):
-        only_moutai = True
-        for s in steps:
-            if not s.tool:
-                continue
-            args = s.arguments or {}
-            sym = str(args.get("symbol") or "")
-            codes = args.get("symbols") or []
-            if s.tool == "query_index":
-                only_moutai = False
-                break
-            if s.tool in {"screen_stocks", "batch_query_quote", "query_macro"}:
-                only_moutai = False
-                break
-            if sym and sym != "600519":
-                only_moutai = False
-                break
-            if isinstance(codes, list) and any(str(c) != "600519" for c in codes):
-                only_moutai = False
-                break
-        if only_moutai and any(
-            s.tool in {"query_quote", "query_financials", "calc_macd", "calc_ma", "query_kline"}
-            for s in steps
-        ):
-            return False
-    return True
 
 
 def _parse_screen_args(task: str) -> dict[str, Any]:
@@ -296,12 +480,12 @@ def _parse_screen_args(task: str) -> dict[str, Any]:
 
 
 def _default_plan(task: str) -> list[OrchStep]:
-    symbols = _guess_symbols(task)
-    symbol = symbols[0]
+    symbols = _extract_symbols(task)
+    symbol = symbols[0] if symbols else None
     indices = _guess_indices(task)
     theme = _guess_theme(task)
 
-    # Market index + optional theme (科技/AI) — before moutai fallback
+    # Market index + optional theme (科技/AI) — before single-stock path
     if indices or theme:
         steps: list[OrchStep] = []
         step_id = 1
@@ -373,21 +557,7 @@ def _default_plan(task: str) -> list[OrchStep]:
             OrchStep(1, "拉取上证指数", "data_analyst", "query_index", {"code": "000001"}),
         ]
 
-    # Multi-symbol compare → batch_query_quote once
-    compare_hints = ("对比", "比较", "并排", "vs", "VS", "相比", "两者", "两只", "多只")
-    if len(symbols) >= 2 and (
-        any(h in task for h in compare_hints) or "分析" in task and len(symbols) >= 2
-    ):
-        return [
-            OrchStep(
-                1,
-                "批量拉取多标的行情",
-                "data_analyst",
-                "batch_query_quote",
-                {"symbols": symbols},
-            ),
-        ]
-    # Stock screening / selection by criteria → screen_stocks
+    # Stock screening / industry / 龙头 — before watchlist multi-symbol compare
     screen_hints = (
         "选股",
         "筛选",
@@ -407,13 +577,31 @@ def _default_plan(task: str) -> list[OrchStep]:
         "pb",
         "screen",
         "行业",
+        "龙头",
+        "赛道",
     )
     if any(h in task for h in screen_hints) and any(
-        x in task for x in ("选", "找", "筛", "大于", "小于", "超过", "以下", "以上", "%", "亿", "行业")
+        x in task
+        for x in ("选", "找", "筛", "大于", "小于", "超过", "以下", "以上", "%", "亿", "行业", "龙头", "赛道")
     ):
         args = _parse_screen_args(task)
         return [
             OrchStep(1, "全市场条件筛选", "data_analyst", "screen_stocks", args),
+        ]
+
+    # Multi-symbol compare → batch_query_quote once
+    compare_hints = ("对比", "比较", "并排", "vs", "VS", "相比", "两者", "两只", "多只")
+    if len(symbols) >= 2 and (
+        any(h in task for h in compare_hints) or "分析" in task and len(symbols) >= 2
+    ):
+        return [
+            OrchStep(
+                1,
+                "批量拉取多标的行情",
+                "data_analyst",
+                "batch_query_quote",
+                {"symbols": symbols},
+            ),
         ]
     # Macro questions → data_analyst.query_macro
     macro_hints = ("pmi", "cpi", "ppi", "社融", "m2", "失业率", "宏观", "进出口", "出口", "进口")
@@ -431,6 +619,8 @@ def _default_plan(task: str) -> list[OrchStep]:
     # Quote / price questions → realtime akshare quote
     quote_hints = ("最新价", "行情", "现价", "涨跌", "报价", "股价", "quote", "price")
     if any(h in task for h in quote_hints) or any(h in task.lower() for h in ("quote", "price")):
+        if not symbols:
+            return _clarify_symbol_plan()
         if len(symbols) >= 2:
             return [
                 OrchStep(
@@ -446,6 +636,8 @@ def _default_plan(task: str) -> list[OrchStep]:
         ]
     news_hints = ("新闻", "资讯", "消息")
     if any(h in task for h in news_hints):
+        if not symbol:
+            return _clarify_symbol_plan()
         return [
             OrchStep(1, "拉取个股新闻", "data_analyst", "query_news", {"symbol": symbol, "limit": 20}),
         ]
@@ -483,6 +675,9 @@ def _default_plan(task: str) -> list[OrchStep]:
             ),
         ]
     from server.core.tools import demo_tools_enabled
+
+    if not symbol:
+        return _clarify_symbol_plan()
 
     if demo_tools_enabled():
         return [
@@ -630,17 +825,21 @@ async def run_orchestrator(
         except ModelProviderError:
             steps = _default_plan(task)
 
-        # Heuristic override: LLM often falls back to 600519 for 大盘/科技主题
-        if (_guess_indices(task) or _guess_theme(task)) and not _plan_covers_index_theme(
-            steps, task
-        ):
+        # Heuristic override: reject moutai-only / incomplete index-theme plans
+        if not _plan_covers_index_theme(steps, task):
             steps = _default_plan(task)
-            yield se.token_event(
-                sid,
-                sm.id,
-                "已按大盘/主题意图改用指数与关注池计划（避免默认单标的）。\n",
-                phase="plan",
+            tip = (
+                "已按主题/广度意图改用筛选或关注池计划（避免默认单标的）。\n"
+                if (_guess_indices(task) or _guess_theme(task))
+                else "已拦截仅查固定单标的的计划，改用更合理默认步骤。\n"
             )
+            if not _extract_symbols(task) and not (_guess_indices(task) or _guess_theme(task)):
+                tip = f"{NO_SYMBOL_HINT}\n"
+            yield se.token_event(sid, sm.id, tip, phase="plan")
+        elif not _extract_symbols(task) and not (_guess_indices(task) or _guess_theme(task)):
+            # Clarification path already in plan, still surface the hint
+            if all(not s.tool for s in steps):
+                yield se.token_event(sid, sm.id, f"{NO_SYMBOL_HINT}\n", phase="plan")
 
         plan_issues = validate_plan_tools(steps)
         if plan_issues:
@@ -667,9 +866,7 @@ async def run_orchestrator(
                 steps = _parse_plan(plan_data2, task)
             except ModelProviderError:
                 steps = _default_plan(task)
-            if (_guess_indices(task) or _guess_theme(task)) and not _plan_covers_index_theme(
-                steps, task
-            ):
+            if not _plan_covers_index_theme(steps, task):
                 steps = _default_plan(task)
             # Second pass: still-illegal → mark failed (no silent skip)
             for iss in validate_plan_tools(steps):
@@ -1020,7 +1217,7 @@ async def run_orchestrator(
                         yield se.case_new_event(sid, case=case_payload)
                 elif card is not None:
                     case_payload = await case_svc.create_selection_case(
-                        symbol=str(card.get("symbol") or _guess_symbol(task)),
+                        symbol=str(card.get("symbol") or _guess_symbol_or_none(task) or ""),
                         stance=str(card.get("view") or "关注"),
                         thesis=(final_text[:800] if final_text else str(card.get("excerpt") or "")),
                         evidence_card_ids=list(evidence_ids),
@@ -1364,7 +1561,7 @@ def _build_screen_cards(
 
 
 def _build_card(task: str, tool_results: list[ToolResult], draft: str) -> dict[str, Any]:
-    symbol = _guess_symbol(task)
+    symbol = _guess_symbol_or_none(task) or ""
     evidence = [
         {
             "source": tr.source,
