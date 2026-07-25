@@ -558,21 +558,6 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
             variant="secondary"
             size="sm"
             onClick={() =>
-              void fetch("/api/memory/knowledge/announcements", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ symbols: ["600519"] }),
-              })
-                .then(() => refresh())
-                .catch((e: Error) => onError(e.message))
-            }
-          >
-            抓取演示公告
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() =>
               void fetch("/api/memory/knowledge/rss", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },

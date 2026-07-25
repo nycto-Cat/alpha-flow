@@ -29,7 +29,10 @@ async def ingest_announcements(
                 *(w["symbol"] for w in wl if w.get("symbol")),
                 *(p["symbol"] for p in pos if p.get("symbol")),
             }
-        ) or ["600519"]
+        )
+    if not symbols:
+        # No watchlist/positions and no explicit symbols — do not fetch a demo ticker.
+        return []
 
     results: list[dict[str, Any]] = []
     for sym in symbols:

@@ -126,6 +126,44 @@ def _assert_coverage(start: date, end: date) -> tuple[date, date]:
     return first, last
 
 
+def _clamp_end_for_qlib_calendar(start: date, end: date) -> tuple[date, date | None]:
+    """Avoid Qlib TradeCalendarManager.get_step_time IndexError (qlib#2278).
+
+    When end_time is the last bar of Cal.calendar(future=True) (self-built data
+    often has no future extension), the final step peeks calendar[end_index+1]
+    and crashes with ``index N out of bounds for size N``. Clamp end to the
+    previous trading day.
+    """
+    from server.research.date_window import load_trading_calendar
+
+    cal = load_trading_calendar()
+    if len(cal) < 2:
+        # Weekday fallback when calendar unavailable
+        if end.weekday() >= 5:
+            d = end
+            while d.weekday() >= 5:
+                d -= timedelta(days=1)
+            end = d
+        prev = end - timedelta(days=1)
+        while prev.weekday() >= 5:
+            prev -= timedelta(days=1)
+        if prev < start:
+            raise RuntimeError("回测区间过短：Qlib 需结束日至少早于数据末日 1 个交易日")
+        return prev, end
+
+    last = cal[-1]
+    # Also clamp if end equals or is after last calendar bar
+    if end >= last:
+        prev = cal[-2]
+        if prev < start:
+            raise RuntimeError(
+                f"回测区间过短：数据末日为 {last.isoformat()}，"
+                "Qlib 要求结束日至少早 1 个交易日"
+            )
+        return prev, end
+    return end, None
+
+
 def _validate_expression(expression: str, instruments: list[str], start: date, end: date) -> None:
     expr = (expression or "").strip()
     if not expr:
@@ -430,6 +468,13 @@ def run_factor_backtest(
             raise RuntimeError(f"qlib 初始化失败: {init_msg}")
 
         _assert_coverage(start_d, end_d)
+        end_d, end_clamped_from = _clamp_end_for_qlib_calendar(start_d, end_d)
+        if end_clamped_from is not None:
+            logger.info(
+                "backtest end clamped for qlib calendar boundary: %s → %s",
+                end_clamped_from.isoformat(),
+                end_d.isoformat(),
+            )
         instruments = resolve_backtest_instruments(uni)
         if not instruments:
             raise RuntimeError(f"股票池为空（universe={uni}）")
@@ -484,6 +529,7 @@ def run_factor_backtest(
                 "universe_size": result.get("universe_size"),
                 "cost_assumptions": result.get("cost_assumptions"),
                 "benchmark_equity": result.get("benchmark_equity") or [],
+                "end_clamped_from": end_clamped_from.isoformat() if end_clamped_from else None,
             },
             "result": {
                 "annual_return": metrics["annual_return"],
