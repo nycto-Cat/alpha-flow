@@ -1,5 +1,9 @@
 import { useEffect, useState } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
+import {
+  NotifyConnectionProvider,
+  useNotifyConnection,
+} from "../hooks/useNotifyConnection";
 
 const NAV: { to: string; label: string; end?: boolean }[] = [
   { to: "/", label: "工作台", end: true },
@@ -26,8 +30,17 @@ type FreshCat = {
 };
 
 export function AppShell() {
+  return (
+    <NotifyConnectionProvider>
+      <AppShellInner />
+    </NotifyConnectionProvider>
+  );
+}
+
+function AppShellInner() {
   const location = useLocation();
   const isChat = location.pathname.startsWith("/chat");
+  const { connected, status } = useNotifyConnection();
   const [fresh, setFresh] = useState<FreshCat[]>([]);
 
   useEffect(() => {
@@ -43,11 +56,27 @@ export function AppShell() {
     return () => window.clearInterval(t);
   }, []);
 
+  const connTitle =
+    status === "connected"
+      ? "通知通道已连接"
+      : status === "connecting"
+        ? "通知通道连接中…"
+        : "通知通道已断开，正在重连";
+
   return (
     <div className="flex h-full min-h-0 bg-base text-ink">
       <aside className="flex w-[var(--sidebar-width)] shrink-0 flex-col border-r border-line bg-panel">
         <div className="flex h-[var(--topbar-height)] items-center gap-2 border-b border-line px-4">
-          <span className="inline-block h-2 w-2 rounded-sm bg-accent" aria-hidden />
+          <span
+            className={[
+              "inline-block h-2 w-2 shrink-0 rounded-full",
+              connected ? "bg-fresh" : "bg-down-source",
+              status === "connecting" ? "animate-pulse" : "",
+            ].join(" ")}
+            title={connTitle}
+            aria-label={connTitle}
+            role="status"
+          />
           <span className="text-[15px] font-semibold tracking-wide text-ink">AlphaFlow</span>
         </div>
         <nav className="flex flex-1 flex-col gap-0.5 p-3" aria-label="主导航">

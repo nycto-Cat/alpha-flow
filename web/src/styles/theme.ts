@@ -4,9 +4,9 @@
 
 export const DARK_THEME_IDS = [
   "gold",
-  "slate",
+  "velvet",
   "evergreen",
-  "umber",
+  "ember",
   "nord",
   "tokyo",
 ] as const;
@@ -21,6 +21,8 @@ export const THEME_STORAGE_KEY = "alphaflow.theme";
 /** Legacy id → current id (localStorage migration). */
 const LEGACY_MAP: Record<string, ThemeId> = {
   moss: "evergreen",
+  slate: "velvet",
+  umber: "ember",
 };
 
 export type ThemePreset = {
@@ -41,12 +43,12 @@ export const THEME_PRESETS: Record<ThemeId, ThemePreset> = {
     swatch: "#C9A86A",
     palette: ["#121110", "#1A1815", "#232019", "#C9A86A"],
   },
-  slate: {
-    label: "石墨蓝 Slate",
-    description: "冷调石墨 · 蓝灰强调",
+  velvet: {
+    label: "绛紫 Velvet",
+    description: "深紫罗兰 · 薰衣草强调",
     scheme: "dark",
-    swatch: "#6E9FC4",
-    palette: ["#0F141A", "#161D26", "#1E2833", "#6E9FC4"],
+    swatch: "#A98FD4",
+    palette: ["#171521", "#1E1B2A", "#272335", "#A98FD4"],
   },
   evergreen: {
     label: "墨绿 Evergreen",
@@ -55,26 +57,26 @@ export const THEME_PRESETS: Record<ThemeId, ThemePreset> = {
     swatch: "#7FA88B",
     palette: ["#101512", "#171E1A", "#1F2823", "#7FA88B"],
   },
-  umber: {
-    label: "暖棕 Umber",
-    description: "棕褐深色 · 琥珀强调",
+  ember: {
+    label: "暖炉 Ember",
+    description: "暖炉深色 · 珊瑚橙强调",
     scheme: "dark",
-    swatch: "#C98A2D",
-    palette: ["#16110D", "#1F1813", "#292018", "#C98A2D"],
+    swatch: "#D97757",
+    palette: ["#1B1512", "#241C17", "#2E251E", "#D97757"],
   },
   nord: {
     label: "极光 Nord",
     description: "北极夜色 · 冰青强调",
     scheme: "dark",
     swatch: "#88C0D0",
-    palette: ["#1B222C", "#232B37", "#2B3542", "#88C0D0"],
+    palette: ["#242933", "#2E3440", "#3B4252", "#88C0D0"],
   },
   tokyo: {
     label: "东京夜 Tokyo Night",
     description: "中性深灰蓝 · 蓝紫强调（无渐变底）",
     scheme: "dark",
     swatch: "#7AA2F7",
-    palette: ["#14151F", "#1A1B27", "#24263A", "#7AA2F7"],
+    palette: ["#16161E", "#1A1B26", "#24283B", "#7AA2F7"],
   },
   daybreak: {
     label: "暖阳米白 Daybreak",

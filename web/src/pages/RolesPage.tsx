@@ -16,8 +16,35 @@ type RoleItem = {
   system_prompt: string;
 };
 
+type GrowthRow = {
+  role_id: string;
+  cards_total?: number;
+  cards_hit?: number;
+  cards_reviewed?: number;
+  hit_rate?: number;
+  group?: string;
+  dimension?: string;
+};
+
+function isRoleGrowthRow(g: GrowthRow): boolean {
+  if (!g.role_id) return false;
+  if (g.group === "prediction" || g.group === "demo_isolated") return false;
+  if (g.dimension === "prediction") return false;
+  return true;
+}
+
+function formatHitRate(g: GrowthRow | undefined): string {
+  if (!g) return "命中率 —";
+  const reviewed = Number(g.cards_reviewed ?? 0);
+  if (reviewed <= 0) return "命中率 暂无（0 张已判定）";
+  const hit = Number(g.cards_hit ?? 0);
+  const pct = (Number(g.hit_rate ?? 0) * 100).toFixed(1);
+  return `命中率 ${pct}%（${hit}/${reviewed}）`;
+}
+
 export function RolesPage() {
   const [items, setItems] = useState<RoleItem[]>([]);
+  const [growthByRole, setGrowthByRole] = useState<Map<string, GrowthRow>>(new Map());
   const [editing, setEditing] = useState<RoleItem | null>(null);
   const [draftPrompt, setDraftPrompt] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -30,9 +57,27 @@ export function RolesPage() {
     setItems(data.items);
   }, []);
 
+  const loadGrowth = useCallback(async () => {
+    try {
+      const res = await fetch("/api/memory/growth");
+      if (!res.ok) throw new Error(await res.text());
+      const data = (await res.json()) as { items?: GrowthRow[] };
+      const map = new Map<string, GrowthRow>();
+      for (const row of data.items || []) {
+        if (!isRoleGrowthRow(row)) continue;
+        map.set(row.role_id, row);
+      }
+      setGrowthByRole(map);
+    } catch (e) {
+      console.warn("RolesPage: failed to load /api/memory/growth", e);
+      setGrowthByRole(new Map());
+    }
+  }, []);
+
   useEffect(() => {
     void load().catch((e: Error) => setError(e.message));
-  }, [load]);
+    void loadGrowth();
+  }, [load, loadGrowth]);
 
   const openEdit = (role: RoleItem) => {
     setEditing(role);
@@ -88,7 +133,12 @@ export function RolesPage() {
         </h2>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {builtins.map((role) => (
-            <RoleCard key={role.id} role={role} onEdit={() => openEdit(role)} />
+            <RoleCard
+              key={role.id}
+              role={role}
+              growth={growthByRole.get(role.id)}
+              onEdit={() => openEdit(role)}
+            />
           ))}
         </div>
       </section>
@@ -100,7 +150,12 @@ export function RolesPage() {
           </h2>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {customs.map((role) => (
-              <RoleCard key={role.id} role={role} onEdit={() => openEdit(role)} />
+              <RoleCard
+                key={role.id}
+                role={role}
+                growth={growthByRole.get(role.id)}
+                onEdit={() => openEdit(role)}
+              />
             ))}
           </div>
         </section>
@@ -146,7 +201,15 @@ export function RolesPage() {
   );
 }
 
-function RoleCard({ role, onEdit }: { role: RoleItem; onEdit: () => void }) {
+function RoleCard({
+  role,
+  growth,
+  onEdit,
+}: {
+  role: RoleItem;
+  growth?: GrowthRow;
+  onEdit: () => void;
+}) {
   const rm = ROLE_META[role.id] || {
     label: role.name,
     bar: "bg-accent",
@@ -176,7 +239,7 @@ function RoleCard({ role, onEdit }: { role: RoleItem; onEdit: () => void }) {
           {role.allowed_tools.length === 0 ? <Badge tone="warn">无工具</Badge> : null}
         </div>
         <div className="mt-auto flex items-center justify-between">
-          <span className="font-num text-[12px] text-muted">命中率 —</span>
+          <span className="font-num text-[12px] text-muted">{formatHitRate(growth)}</span>
           <Button size="sm" variant="secondary" onClick={onEdit}>
             编辑
           </Button>

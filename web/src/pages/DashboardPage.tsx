@@ -13,6 +13,7 @@ import {
   THead,
   TR,
 } from "../components/ui";
+import { useNotifyConnection } from "../hooks/useNotifyConnection";
 
 type Proactive = {
   id: string;
@@ -53,6 +54,7 @@ type Quote = {
 
 export function DashboardPage() {
   const navigate = useNavigate();
+  const { connected, status: notifyStatus, subscribe } = useNotifyConnection();
   const [summary, setSummary] = useState<Summary | null>(null);
   const [timeline, setTimeline] = useState<Proactive[]>([]);
   const [history, setHistory] = useState<Proactive[]>([]);
@@ -174,26 +176,15 @@ export function DashboardPage() {
 
   useEffect(() => {
     void refresh().catch((e: Error) => setError(e.message));
-    const proto = location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${proto}://${location.host}/ws/notify`);
-    ws.onmessage = (ev) => {
-      try {
-        const data = JSON.parse(ev.data);
-        if (data.type === "proactive_message") {
-          void refresh();
-        }
-      } catch {
-        /* ignore */
-      }
-    };
-    const ping = window.setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) ws.send("ping");
-    }, 25000);
-    return () => {
-      window.clearInterval(ping);
-      ws.close();
-    };
   }, [refresh]);
+
+  useEffect(() => {
+    return subscribe((data) => {
+      if (data.type === "proactive_message") {
+        void refresh().catch(() => undefined);
+      }
+    });
+  }, [refresh, subscribe]);
 
   const markRead = async (id: string) => {
     await fetch(`/api/proactive/${id}/read`, { method: "POST" });
@@ -283,7 +274,35 @@ export function DashboardPage() {
 
       <div className="flex items-end justify-between gap-3">
         <div>
-          <h1 className="text-page font-semibold text-ink">工作台</h1>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-page font-semibold text-ink">工作台</h1>
+            <Badge
+              tone={connected ? "fresh" : notifyStatus === "connecting" ? "warn" : "down"}
+              title={
+                connected
+                  ? "通知 WebSocket 已连接，可实时接收主动推送"
+                  : notifyStatus === "connecting"
+                    ? "通知 WebSocket 连接中"
+                    : "通知 WebSocket 已断开，正在自动重连"
+              }
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  className={[
+                    "inline-block h-1.5 w-1.5 rounded-full",
+                    connected ? "bg-fresh" : "bg-down-source",
+                    notifyStatus === "connecting" ? "animate-pulse" : "",
+                  ].join(" ")}
+                  aria-hidden
+                />
+                {connected
+                  ? "WS 已连接"
+                  : notifyStatus === "connecting"
+                    ? "WS 连接中"
+                    : "WS 已断开"}
+              </span>
+            </Badge>
+          </div>
           <p className="mt-1 text-[13px] text-muted">
             主动消息经风控门禁后推送；行情数字旁标注数据截至时间。
           </p>

@@ -55,7 +55,7 @@
   --table-hover: color-mix(in srgb, var(--color-elevated) 70%, transparent);
 }
 
-/* ── 1. gold 暗金 Alpha Gold ── */
+/* ── 1. gold 暗金（默认） ── */
 :root,
 html[data-theme="gold"] {
   color-scheme: dark;
@@ -69,17 +69,17 @@ html[data-theme="gold"] {
   --color-accent-dim: #6b5b3e;
 }
 
-/* ── 2. slate 石墨蓝 ── */
-html[data-theme="slate"] {
+/* ── 2. velvet 绛紫（原 slate 位） ── */
+html[data-theme="velvet"] {
   color-scheme: dark;
-  --color-base: #0f141a;
-  --color-panel: #161d26;
-  --color-elevated: #1e2833;
-  --color-line: #2a3644;
-  --color-ink: #e6edf3;
-  --color-muted: #7d8da1;
-  --color-accent: #6e9fc4;
-  --color-accent-dim: #3d5a78;
+  --color-base: #171521;
+  --color-panel: #1e1b2a;
+  --color-elevated: #272335;
+  --color-line: #35304a;
+  --color-ink: #e4e0ee;
+  --color-muted: #8f89a3;
+  --color-accent: #a98fd4;
+  --color-accent-dim: #5e4b85;
 }
 
 /* ── 3. evergreen 墨绿（兼容旧 moss） ── */
@@ -89,50 +89,50 @@ html[data-theme="moss"] {
   --color-base: #101512;
   --color-panel: #171e1a;
   --color-elevated: #1f2823;
-  --color-line: #2b3831;
-  --color-ink: #e4ede7;
-  --color-muted: #7f938a;
+  --color-line: #2c3831;
+  --color-ink: #e4eae4;
+  --color-muted: #86958b;
   --color-accent: #7fa88b;
-  --color-accent-dim: #456352;
+  --color-accent-dim: #4a6b55;
 }
 
-/* ── 4. umber 暖棕 ── */
-html[data-theme="umber"] {
+/* ── 4. ember 暖炉（原 umber 位） ── */
+html[data-theme="ember"] {
   color-scheme: dark;
-  --color-base: #16110d;
-  --color-panel: #1f1813;
-  --color-elevated: #292018;
-  --color-line: #3a2c1f;
+  --color-base: #1b1512;
+  --color-panel: #241c17;
+  --color-elevated: #2e251e;
+  --color-line: #3d3229;
   --color-ink: #f0e6d8;
-  --color-muted: #9a8670;
-  --color-accent: #c98a2d;
-  --color-accent-dim: #7a5418;
+  --color-muted: #9c8d7c;
+  --color-accent: #d97757;
+  --color-accent-dim: #7c4634;
 }
 
-/* ── 5. nord 极光 ── */
+/* ── 5. nord 极光（对齐官方 Nord 色板） ── */
 html[data-theme="nord"] {
   color-scheme: dark;
-  --color-base: #1b222c;
-  --color-panel: #232b37;
-  --color-elevated: #2b3542;
-  --color-line: #3b4656;
+  --color-base: #242933;
+  --color-panel: #2e3440;
+  --color-elevated: #3b4252;
+  --color-line: #434c5e;
   --color-ink: #eceff4;
-  --color-muted: #8a97a8;
+  --color-muted: #9aa7b8;
   --color-accent: #88c0d0;
-  --color-accent-dim: #4a7080;
+  --color-accent-dim: #5e81ac;
 }
 
-/* ── 6. tokyo 东京夜 ── */
+/* ── 6. tokyo 东京夜（对齐官方 Tokyo Night 色板） ── */
 html[data-theme="tokyo"] {
   color-scheme: dark;
-  --color-base: #14151f;
-  --color-panel: #1a1b27;
-  --color-elevated: #24263a;
-  --color-line: #343852;
+  --color-base: #16161e;
+  --color-panel: #1a1b26;
+  --color-elevated: #24283b;
+  --color-line: #2f334d;
   --color-ink: #c0caf5;
-  --color-muted: #7a82b0;
+  --color-muted: #737aa2;
   --color-accent: #7aa2f7;
-  --color-accent-dim: #3d5a9e;
+  --color-accent-dim: #3d59a1;
 }
 
 /* ── 7. daybreak 暖阳米白 ── */
@@ -141,15 +141,11 @@ html[data-theme="daybreak"] {
   --color-base: #f7f4ee;
   --color-panel: #ffffff;
   --color-elevated: #f0ebe1;
-  --color-line: #e2dacb;
-  --color-ink: #3a352c;
-  --color-muted: #6f675c;
+  --color-line: #ddd5c6;
+  --color-ink: #2b2620;
+  --color-muted: #7a7264;
   --color-accent: #a67c2e;
-  --color-accent-dim: #7a5c22;
-  --grain-opacity: 0.02;
-  --table-odd: #ffffff;
-  --table-even: #f0ebe1;
-  --table-hover: #e8e0d2;
+  --color-accent-dim: #8a6524;
 }
 
 /* ── 8. mist 青瓷 ── */
@@ -158,15 +154,11 @@ html[data-theme="mist"] {
   --color-base: #f3f6f4;
   --color-panel: #ffffff;
   --color-elevated: #e9efeb;
-  --color-line: #d5e0d8;
-  --color-ink: #2e3a33;
-  --color-muted: #5a6b63;
+  --color-line: #d3ddd6;
+  --color-ink: #26332d;
+  --color-muted: #6b7b72;
   --color-accent: #3e7a5e;
-  --color-accent-dim: #2a5540;
-  --grain-opacity: 0.02;
-  --table-odd: #ffffff;
-  --table-even: #e9efeb;
-  --table-hover: #dce6df;
+  --color-accent-dim: #2c5843;
 }
 
 /* ── 9. glacier 冷白 ── */
@@ -175,15 +167,11 @@ html[data-theme="glacier"] {
   --color-base: #f5f7fa;
   --color-panel: #ffffff;
   --color-elevated: #ebeff4;
-  --color-line: #d8dfe8;
-  --color-ink: #2a3340;
-  --color-muted: #556575;
+  --color-line: #d5dce4;
+  --color-ink: #242c38;
+  --color-muted: #68788c;
   --color-accent: #4a6fa5;
-  --color-accent-dim: #2f4a70;
-  --grain-opacity: 0.02;
-  --table-odd: #ffffff;
-  --table-even: #ebeff4;
-  --table-hover: #dde4ee;
+  --color-accent-dim: #35517c;
 }
 
 /* ── 10. peach 蜜桃 ── */
@@ -192,15 +180,11 @@ html[data-theme="peach"] {
   --color-base: #faf3ef;
   --color-panel: #ffffff;
   --color-elevated: #f3e8e0;
-  --color-line: #e8d5c8;
-  --color-ink: #43332b;
-  --color-muted: #7a6156;
+  --color-line: #e6d5c9;
+  --color-ink: #33261f;
+  --color-muted: #8a7568;
   --color-accent: #c26e4a;
-  --color-accent-dim: #8a4a32;
-  --grain-opacity: 0.02;
-  --table-odd: #ffffff;
-  --table-even: #f3e8e0;
-  --table-hover: #ead9cd;
+  --color-accent-dim: #96503a;
 }
 
 /* Light scheme: slightly stronger muted text for badges / banners */
