@@ -120,6 +120,27 @@ async def api_plugin_health(name: str) -> dict[str, Any]:
     }
 
 
+@router.post("/plugins/qlib_bridge/update")
+async def api_qlib_bridge_update() -> dict[str, Any]:
+    """Manual incremental qlib dataset update (same path as 18:35 job)."""
+    get_plugins(force=False)
+    p = get_plugin("qlib_bridge")
+    if p is None:
+        raise HTTPException(404, "plugin not found")
+    from server.plugins.qlib_bridge import update_dataset_incremental
+
+    result = await asyncio.to_thread(update_dataset_incremental)
+    fr = p.freshness()
+    return {
+        "name": "qlib_bridge",
+        "ok": bool(result.get("ok")),
+        "skipped": bool(result.get("skipped")),
+        "message": result.get("message") or ("ok" if result.get("ok") else "failed"),
+        "result": result,
+        "freshness": fr.model_dump(mode="json"),
+    }
+
+
 @router.get("/freshness")
 async def api_freshness() -> dict[str, Any]:
     """Dashboard top bar + plugins page shared freshness view."""

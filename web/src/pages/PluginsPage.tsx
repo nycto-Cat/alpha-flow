@@ -33,10 +33,20 @@ const STATUS_TONE: Record<string, "fresh" | "warn" | "muted" | "info"> = {
   planned: "muted",
 };
 
+function needsQlibUpdate(p: PluginItem): boolean {
+  if (p.name !== "qlib_bridge") return false;
+  const st = (p.freshness?.status || "").toLowerCase();
+  if (st === "stale" || st === "down") return true;
+  const detail = p.freshness?.detail || "";
+  return detail.includes("请跑 qlib") || detail.includes("落后");
+}
+
 export function PluginsPage() {
   const [items, setItems] = useState<PluginItem[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [healthMsg, setHealthMsg] = useState<Record<string, string>>({});
+  const [qlibUpdating, setQlibUpdating] = useState(false);
+  const [qlibUpdateMsg, setQlibUpdateMsg] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     const res = await fetch("/api/plugins");
@@ -58,6 +68,39 @@ export function PluginsPage() {
       [name]: data.ok ? "健康检查通过" : `失败：${data.error || "unhealthy"}`,
     }));
     await load();
+  };
+
+  const runQlibUpdate = async () => {
+    setQlibUpdating(true);
+    setQlibUpdateMsg(null);
+    setError(null);
+    try {
+      const res = await fetch("/api/plugins/qlib_bridge/update", { method: "POST" });
+      const raw = await res.text();
+      let data: {
+        ok?: boolean;
+        skipped?: boolean;
+        message?: string;
+        detail?: string;
+      } = {};
+      try {
+        data = raw ? (JSON.parse(raw) as typeof data) : {};
+      } catch {
+        data = {};
+      }
+      if (!res.ok) {
+        throw new Error(
+          typeof data.detail === "string" ? data.detail : raw.slice(0, 200) || "更新失败",
+        );
+      }
+      const msg = String(data.message || (data.ok ? "更新完成" : "更新失败"));
+      setQlibUpdateMsg(
+        data.ok || data.skipped ? `数据更新：${msg}` : `数据更新失败：${msg}`,
+      );
+      await load();
+    } finally {
+      setQlibUpdating(false);
+    }
   };
 
   const grouped = items.reduce<Record<string, PluginItem[]>>((acc, it) => {
@@ -137,7 +180,7 @@ export function PluginsPage() {
                         {p.freshness?.detail}
                       </p>
                     </div>
-                    <div className="flex items-center gap-2 pt-1">
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
                       <Button
                         size="sm"
                         variant="secondary"
@@ -147,15 +190,34 @@ export function PluginsPage() {
                       >
                         健康检查
                       </Button>
+                      {needsQlibUpdate(p) ? (
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          disabled={qlibUpdating}
+                          onClick={() =>
+                            void runQlibUpdate().catch((e: Error) => setError(e.message))
+                          }
+                        >
+                          {qlibUpdating ? "更新中…" : "跑 qlib 数据更新"}
+                        </Button>
+                      ) : null}
                       <span className="text-[11px] text-muted">
-                        {healthMsg[p.name] ||
-                          (p.health === true
-                            ? "上次：通过"
-                            : p.health === false
-                              ? "上次：未通过"
-                              : "")}
+                        {p.name === "qlib_bridge" && qlibUpdateMsg
+                          ? qlibUpdateMsg
+                          : healthMsg[p.name] ||
+                            (p.health === true
+                              ? "上次：通过"
+                              : p.health === false
+                                ? "上次：未通过"
+                                : "")}
                       </span>
                     </div>
+                    {p.name === "qlib_bridge" && qlibUpdating ? (
+                      <p className="text-[11px] text-muted">
+                        增量更新可能需数分钟，请勿重复点击；完成后卡片新鲜度会自动刷新。
+                      </p>
+                    ) : null}
                   </div>
                 </Card>
               ))}
