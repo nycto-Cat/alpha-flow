@@ -73,9 +73,12 @@ class GateResult:
 
     @property
     def reason(self) -> str:
-        if not self.issues:
+        # Only severity=veto issues enter VETO/risk-officer text.
+        # info/warn (e.g. asof_close gray badge) stay in issues for UI only.
+        hard = [i for i in self.issues if i.severity == "veto"]
+        if not hard:
             return "PASS"
-        return "；".join(f"[{i.code}] {i.message}" for i in self.issues)
+        return "；".join(f"[{i.code}] {i.message}" for i in hard)
 
 
 def _mask_non_claim_noise(text: str) -> str:

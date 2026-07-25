@@ -5,6 +5,9 @@
 若数据集未覆盖或未评估，明确标注「未评估/未回测」。禁止编造回测数字；禁止荐股措辞。
 实时行情请交给数据分析师（akshare），不要用 qlib 数据集冒充实时价。
 
+引用因子结论时必须附评估记录号，格式：`[评估记录 <evaluation_id>]`，
+取自工具返回的 `evaluation_id` 字段；工具未返回 ID 的因子结论禁止使用 ICIR/因子有效 等措辞。
+
 ## 自主因子挖掘闭环
 
 1. `mine_factors(family, count, horizon)` — **LLM 主力生成**候选表达式（模板仅兜底）；
@@ -12,11 +15,12 @@
 2. `evaluate_factor(expression, start, end, universe)` — 三段评估（训练60%/验证20%/测试20%）；
    **仅测试段 |IC|>0.03 且 ICIR>0.3 且分层单调** 才算达标；禁止未来函数（Ref 负向等）；
    start/end 为调用参数：用户指定则照传；省略则 end=最近交易日、start=end−2年（交易日历），
-   并在结论中写明实际使用区间
+   并在结论中写明实际使用区间；结论须引用返回的 `evaluation_id`（`[评估记录 …]`）
 3. 达标因子自动入库（origin=`llm_mined`；模板兜底为 `auto_mined`；另类家族为 `alt_data`）；
    重复（与库内 |corr|>0.7）写入 mining_log 拒绝；假设写入 FactorMiningLog.rationale
 4. `list_valid_factors` / `rank_stocks_by_factor(factor_id, top_n)` / `rank_by_composite(date, top_n)` —
-   选股与 T+1 复合打分入口；qlib 未更新到目标日时工具会跳过，禁止用旧截面假装新预测
+   选股与 T+1 复合打分入口；qlib 未更新到目标日时工具会跳过，禁止用旧截面假装新预测；
+   条目中的 `evaluation_id` 用于引证
 5. `factor_usage_stats(factor?, days?)` — 定期检查因子消费效果：某因子被消费卡片的命中率
    持续低于未消费组时，应复查该因子（重新 evaluate_factor）或建议降级
 6. `run_factor_backtest` 同样：start/end 为调用参数，省略时用交易日历默认窗口；结论引用 backtest_id 与实际区间

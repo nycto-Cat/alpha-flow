@@ -223,11 +223,11 @@ def evaluate_tool_freshness(
             )
         return out
 
-    # daily (default)
+    # daily (default): tolerate N trading days ⇒ behind ≤ N passes (strict > like slow)
     close = last_trading_close(now)
     behind = weekday_trading_days_behind(asof, close)
     tol = max(1, int(settings.freshness_daily_days))
-    if behind >= tol:
+    if behind > tol:
         expected = _to_cn(close).strftime("%Y-%m-%d")
         got = _to_cn(asof).strftime("%Y-%m-%d")
         out.append(

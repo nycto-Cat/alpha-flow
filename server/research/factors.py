@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
@@ -90,6 +91,8 @@ def factor_to_dict(row: Factor, *, latest: FactorEvaluation | None = None) -> di
         "latest_icir": float(latest.icir) if latest else None,
         "latest_abs_ic": abs(float(latest.ic)) if latest else None,
         "latest_evaluation_id": latest.id if latest else None,
+        # Citation id for risk-gate / prompts (first 12 hex of factor_evaluations.id)
+        "evaluation_id": (str(latest.id)[:12] if latest and latest.id else None),
         "status_label": _status_label(row.status),
     }
 
@@ -586,6 +589,83 @@ async def evaluate_and_store_factor(
         "start_date": metrics.get("start_date"),
         "end_date": metrics.get("end_date"),
     }
+
+
+async def persist_expression_evaluation(
+    expression: str,
+    metrics: dict[str, Any],
+) -> str | None:
+    """Upsert toolkit factor by expression fingerprint and write evaluations.
+
+    Returns the primary (test) factor_evaluations.id, or None if metrics.ok is false.
+    """
+    if not metrics.get("ok"):
+        return None
+    expr = str(expression or "").strip()
+    if not expr:
+        return None
+    short = hashlib.sha1(expr.encode()).hexdigest()[:10]
+    f = await upsert_factor(
+        name=f"toolkit_{short}",
+        category=str(metrics.get("family") or "toolkit"),
+        formula=expr,
+        universe=str(metrics.get("universe") or "CSI300"),
+        origin="manual",
+        meta={
+            "origin": "manual",
+            "source": "evaluate_factor",
+            "pass_rule": metrics.get("pass_rule"),
+        },
+    )
+    fid = str(f["id"])
+    window_key = f"{metrics.get('start_date')}_{metrics.get('end_date')}"
+    splits = metrics.get("splits") or {}
+    primary_id: str | None = None
+    if splits:
+        for split_name in ("train", "valid", "test"):
+            sp = splits.get(split_name) or {}
+            result = await import_evaluation(
+                factor_id=fid,
+                start_date=str(metrics.get("start_date") or ""),
+                end_date=str(metrics.get("end_date") or ""),
+                ic=float(sp.get("ic") or 0),
+                icir=float(sp.get("icir") or 0),
+                ic_win_rate=float(sp.get("ic_win_rate") or 0),
+                layer_annual=list(sp.get("layer_annual") or []),
+                long_short_sharpe=float(sp.get("long_short_sharpe") or 0),
+                turnover=float(metrics.get("turnover") or 0.25),
+                ic_series=list(sp.get("ic_series") or []),
+                meta={
+                    "split": split_name,
+                    "primary": split_name == "test",
+                    "source": "evaluate_factor",
+                    "dataset_mode": metrics.get("dataset_mode"),
+                    "window_key": window_key,
+                },
+            )
+            if split_name == "test":
+                primary_id = str(result["evaluation"]["id"])
+    else:
+        result = await import_evaluation(
+            factor_id=fid,
+            start_date=str(metrics.get("start_date") or ""),
+            end_date=str(metrics.get("end_date") or ""),
+            ic=float(metrics.get("ic") or 0),
+            icir=float(metrics.get("icir") or 0),
+            ic_win_rate=float(metrics.get("ic_win_rate") or 0),
+            layer_annual=list(metrics.get("layer_annual") or []),
+            long_short_sharpe=float(metrics.get("long_short_sharpe") or 0),
+            turnover=float(metrics.get("turnover") or 0.25),
+            ic_series=list(metrics.get("ic_series") or []),
+            meta={
+                "primary": True,
+                "source": "evaluate_factor",
+                "dataset_mode": metrics.get("dataset_mode"),
+                "window_key": window_key,
+            },
+        )
+        primary_id = str(result["evaluation"]["id"])
+    return primary_id
 
 
 async def run_factor_eval_job(

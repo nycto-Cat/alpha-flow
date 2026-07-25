@@ -249,12 +249,14 @@ def evaluate_factor(
     from server.research.alt_factors import is_alt_expression
     from server.research.date_window import resolve_research_window_iso
     from server.research.factor_mining import evaluate_expression
+    from server.research.factors import persist_expression_evaluation
+    from server.storage.db import run_coro_isolated
 
     global _LAST_SUCCESS, _LAST_ASOF
     expr = str(expression or _extra.get("formula") or "").strip()
     if not expr:
         return ToolResult(
-            data={"ok": False, "error": "missing expression"},
+            data={"ok": False, "error": "missing expression", "evaluation_id": None},
             summary="evaluate_factor 缺少 expression",
             source="plugin.factor_toolkit.evaluate_factor",
             data_asof=_now(),
@@ -270,6 +272,7 @@ def evaluate_factor(
     data["resolved_start"] = start_iso
     data["resolved_end"] = end_iso
     data["window_source"] = "call_params" if (start or end) else "default_trading_calendar"
+    data["evaluation_id"] = None
     if not is_alt_expression(expr):
         try:
             ic_r = calc_ic(window=60, instruments=(universe or "csi300").lower(), factor_field=expr)
@@ -277,13 +280,24 @@ def evaluate_factor(
             data["toolkit_ic_summary"] = ic_r.summary
         except Exception:  # noqa: BLE001
             pass
+    if data.get("ok"):
+        try:
+            full_id = run_coro_isolated(
+                lambda: persist_expression_evaluation(expr, data),
+                timeout=120,
+            )
+            data["evaluation_id"] = str(full_id)[:12] if full_id else None
+        except Exception:  # noqa: BLE001
+            data["evaluation_id"] = None
     _LAST_SUCCESS = _now()
     _LAST_ASOF = _LAST_SUCCESS
     ok = bool(data.get("ok"))
     passed = bool(data.get("passed"))
+    eid = data.get("evaluation_id")
     summary = (
         f"因子评估 {'通过' if passed else '未通过'}：区间 {start_iso}→{end_iso}；"
         f"测试段 IC={data.get('ic')} ICIR={data.get('icir')}（{data.get('pass_rule')}）"
+        + (f"；evaluation_id={eid}" if eid else "")
         if ok
         else f"表达式非法：{data.get('error')}"
     )
@@ -342,7 +356,7 @@ def rank_stocks_by_factor(
     fid = str(factor_id or _extra.get("id") or "").strip()
     if not fid:
         return ToolResult(
-            data={"error": "missing factor_id", "items": []},
+            data={"error": "missing factor_id", "items": [], "evaluation_id": None},
             summary="rank_stocks_by_factor 缺少 factor_id",
             source="plugin.factor_toolkit.rank_stocks_by_factor",
             data_asof=_now(),
@@ -357,11 +371,12 @@ def rank_stocks_by_factor(
         )
     except Exception as exc:  # noqa: BLE001
         return ToolResult(
-            data={"error": str(exc), "factor_id": fid, "items": []},
+            data={"error": str(exc), "factor_id": fid, "items": [], "evaluation_id": None},
             summary=f"因子打分失败：{exc}",
             source="plugin.factor_toolkit.rank_stocks_by_factor",
             data_asof=_now(),
         )
+    data["evaluation_id"] = _latest_evaluation_id_sync(fid)
     _LAST_SUCCESS = _now()
     _LAST_ASOF = _LAST_SUCCESS
     items = data.get("items") or []
@@ -371,10 +386,50 @@ def rank_stocks_by_factor(
             f"因子 {data.get('factor_name') or fid} @ {data.get('date')} "
             f"Top{len(items)}：{', '.join(str(i.get('symbol')) for i in items[:5])}"
             + ("…" if len(items) > 5 else "")
+            + (f"；evaluation_id={data.get('evaluation_id')}" if data.get("evaluation_id") else "")
         ),
         source="plugin.factor_toolkit.rank_stocks_by_factor",
         data_asof=_LAST_ASOF,
     )
+
+
+def _latest_evaluation_id_sync(factor_id: str) -> str | None:
+    """Latest factor_evaluations.id[:12] for a factor, or None."""
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    from server.config import get_settings
+    from server.storage.models import FactorEvaluation
+
+    settings = get_settings()
+    raw = settings.database_url or ""
+    if not raw:
+        return None
+    if "+asyncpg" in raw:
+        url = raw.replace("+asyncpg", "+psycopg")
+    elif raw.startswith("postgresql://"):
+        url = raw.replace("postgresql://", "postgresql+psycopg://", 1)
+    else:
+        url = raw
+    engine = create_engine(url, pool_pre_ping=True)
+    Session = sessionmaker(engine, expire_on_commit=False)
+    try:
+        with Session() as db:
+            latest = (
+                db.execute(
+                    select(FactorEvaluation)
+                    .where(FactorEvaluation.factor_id == factor_id)
+                    .order_by(FactorEvaluation.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if latest is None or not latest.id:
+                return None
+            return str(latest.id)[:12]
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        engine.dispose()
 
 
 def list_valid_factors(limit: int = 20, **_extra: Any) -> ToolResult:

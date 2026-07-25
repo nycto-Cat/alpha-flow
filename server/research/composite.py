@@ -230,6 +230,7 @@ def _load_valid_factors_sync(*, limit: int = 30) -> list[dict[str, Any]]:
                         "icir": icir,
                         "weight": abs(icir) if abs(icir) > 1e-9 else 0.0,
                         "flip": ic < 0,
+                        "evaluation_id": (str(ev.id)[:12] if ev and ev.id else None),
                     }
                 )
     finally:
@@ -461,6 +462,7 @@ def rank_by_composite(
                 "icir": meta_by_id[fid]["icir"],
                 "weight": weights[fid],
                 "flip": meta_by_id[fid]["flip"],
+                "evaluation_id": meta_by_id[fid].get("evaluation_id"),
             }
             for fid in kept
         ],

@@ -1068,11 +1068,13 @@ async def run_orchestrator(
                 yield ev
             yield se.role_end(sid, sm.id)
         while True:
+            factor_evaluation_ids = _collect_evaluation_ids(tool_results)
             gate = await run_risk_gate(
                 final_text,
                 tool_results=tool_results,
                 evidence_card_ids=evidence_ids,
                 backtest_id=backtest_id,
+                factor_evaluation_ids=factor_evaluation_ids,
                 settings=settings,
                 provider=provider,
                 skip_llm=(demo is not None),  # keep demos deterministic
@@ -1084,6 +1086,7 @@ async def run_orchestrator(
                     tool_results=tool_results,
                     evidence_card_ids=evidence_ids,
                     backtest_id=backtest_id,
+                    factor_evaluation_ids=factor_evaluation_ids,
                     settings=settings,
                     provider=provider,
                     skip_llm=True,
@@ -1459,6 +1462,31 @@ def _extract_factor_ids(tool_results: list[ToolResult]) -> list[str]:
             seen.add(i)
             out.append(i)
     return out
+
+
+def _collect_evaluation_ids(tool_results: list[ToolResult]) -> list[str]:
+    """Collect non-null evaluation_id from this turn's ToolResult.data trees."""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def walk(obj: Any) -> None:
+        if isinstance(obj, dict):
+            eid = obj.get("evaluation_id")
+            if eid is not None and eid != "":
+                s = str(eid).strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    found.append(s)
+            for v in obj.values():
+                walk(v)
+        elif isinstance(obj, list):
+            for x in obj:
+                walk(x)
+
+    for tr in tool_results:
+        if isinstance(tr.data, dict):
+            walk(tr.data)
+    return found
 
 
 def _build_factor_rank_cards(
