@@ -98,9 +98,15 @@ async def api_enable_job(job_id: str, body: JobEnableBody) -> dict[str, Any]:
 
 
 @router.post("/api/jobs/{job_id}/run")
-async def api_run_job(job_id: str) -> dict[str, Any]:
+async def api_run_job(
+    job_id: str,
+    review_again: bool = Query(
+        False,
+        description="透传 handler：卡片回检时强制重写全部非演示卡的 review_result",
+    ),
+) -> dict[str, Any]:
     try:
-        result = await sched_mgr.execute_job(job_id)
+        result = await sched_mgr.execute_job(job_id, review_again=review_again)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"任务执行失败：{exc}") from exc
     if not isinstance(result, dict):

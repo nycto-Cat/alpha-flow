@@ -19,22 +19,68 @@ export const ROLE_META: Record<
 
 const STRATEGY_HINTS = ["策略回测", "回测年化", "组合建议", "仓位建议"];
 
-/** Link #600519 / #SH600519 style tags to stock panorama. */
-function linkifySymbols(text: string): ReactNode {
-  const parts = text.split(/(#[A-Za-z]{0,2}\d{4,6})/g);
+const MSG_TOKEN_RE = /(#[A-Za-z]{0,2}\d{4,6}|\b[0-9a-f]{32}\b)/gi;
+
+/** Resolve 32-hex analysis card IDs to clickable chips when present in memory. */
+function CardIdChip({ id }: { id: string }) {
+  const [found, setFound] = useState<boolean | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    const norm = id.toLowerCase();
+    void fetch(`/api/memory/cards?id=${encodeURIComponent(norm)}&limit=5`)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(r.statusText))))
+      .then((data: { items?: Array<{ id?: string }> }) => {
+        if (cancelled) return;
+        const items = data.items || [];
+        setFound(items.some((c) => String(c.id || "").toLowerCase() === norm));
+      })
+      .catch(() => {
+        if (!cancelled) setFound(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [id]);
+
+  if (found === null) {
+    return <span className="font-mono text-[12px] text-muted">{id.slice(0, 8)}…</span>;
+  }
+  if (!found) {
+    return <span className="font-mono text-[12px]">{id}</span>;
+  }
+  return (
+    <Link
+      to={`/memory?card=${encodeURIComponent(id.toLowerCase())}`}
+      className="mx-0.5 inline-flex items-center rounded-[4px] border border-accent/40 bg-accent/10 px-1.5 py-0.5 font-mono text-[11px] text-accent hover:bg-accent/20"
+      title={`打开分析卡片 ${id}`}
+    >
+      {id.slice(0, 8)}
+    </Link>
+  );
+}
+
+/** Link #600519 tags to stock page; 32-hex card IDs to Memory cards drawer. */
+function linkifyMessageContent(text: string): ReactNode {
+  const parts = text.split(MSG_TOKEN_RE);
   return parts.map((part, i) => {
-    const m = part.match(/^#([A-Za-z]{0,2})(\d{4,6})$/);
-    if (!m) return <span key={i}>{part}</span>;
-    const code = m[2].padStart(6, "0").slice(-6);
-    return (
-      <Link
-        key={i}
-        to={`/stock/${encodeURIComponent(code)}`}
-        className="font-num text-accent hover:underline"
-      >
-        {part}
-      </Link>
-    );
+    if (!part) return null;
+    const sym = part.match(/^#([A-Za-z]{0,2})(\d{4,6})$/);
+    if (sym) {
+      const code = sym[2].padStart(6, "0").slice(-6);
+      return (
+        <Link
+          key={i}
+          to={`/stock/${encodeURIComponent(code)}`}
+          className="font-num text-accent hover:underline"
+        >
+          {part}
+        </Link>
+      );
+    }
+    if (/^[0-9a-f]{32}$/i.test(part)) {
+      return <CardIdChip key={i} id={part.toLowerCase()} />;
+    }
+    return <span key={i}>{part}</span>;
   });
 }
 
@@ -117,7 +163,7 @@ export function MessagePane({
             return (
               <div key={m.id} className="flex justify-end">
                 <div className="max-w-[75%] rounded-[8px] border border-line bg-elevated px-3 py-2 text-[14px] text-ink">
-                  {linkifySymbols(m.content)}
+                  {linkifyMessageContent(m.content)}
                 </div>
               </div>
             );
@@ -197,7 +243,7 @@ export function MessagePane({
                   ) : null}
                 </div>
                 <div className="whitespace-pre-wrap text-[14px] leading-relaxed text-ink">
-                  {linkifySymbols(m.content)}
+                  {linkifyMessageContent(m.content)}
                   {m.streaming ? (
                     <span className="ml-0.5 inline-block h-3 w-1.5 animate-pulse bg-accent/80" />
                   ) : null}

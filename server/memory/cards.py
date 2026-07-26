@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Sequence
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from server.config import get_settings
 from server.core.embedding import EmbeddingProvider
@@ -280,6 +280,8 @@ async def save_card(card: dict[str, Any], *, session_id: str | None = None) -> d
 async def list_cards(
     *,
     symbol: str | None = None,
+    id_prefix: str | None = None,
+    q: str | None = None,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
     factory = get_session_factory()
@@ -287,19 +289,132 @@ async def list_cards(
         stmt = select(AnalysisCard).order_by(AnalysisCard.created_at.desc()).limit(limit)
         if symbol:
             stmt = stmt.where(AnalysisCard.symbol == symbol.strip().upper())
+        if id_prefix:
+            pref = id_prefix.strip().lower()
+            if pref:
+                stmt = stmt.where(AnalysisCard.id.like(f"{pref}%"))
+        if q:
+            term = q.strip()
+            if term:
+                like = f"%{term}%"
+                stmt = stmt.where(
+                    or_(
+                        AnalysisCard.title.ilike(like),
+                        AnalysisCard.symbol.ilike(like),
+                        AnalysisCard.view.ilike(like),
+                        AnalysisCard.id.ilike(f"{term.lower()}%"),
+                    )
+                )
         rows = (await db.execute(stmt)).scalars().all()
-        return [_card_dict(r) for r in rows]
+        return [_enrich_card_dict(_card_dict(r)) for r in rows]
 
 
 async def get_card(card_id: str) -> dict[str, Any] | None:
     factory = get_session_factory()
     async with factory() as db:
         row = await db.get(AnalysisCard, card_id)
-        return _card_dict(row) if row else None
+        return _enrich_card_dict(_card_dict(row)) if row else None
 
 
 async def search_cards_by_symbol(symbol: str, *, limit: int = 10) -> list[dict[str, Any]]:
     return await list_cards(symbol=symbol, limit=limit)
+
+
+def _resolve_stock_name(symbol: str | None, meta: dict[str, Any]) -> str | None:
+    """Prefer meta.name, then instrument registry."""
+    raw = meta.get("name")
+    if raw and str(raw).strip():
+        return str(raw).strip()
+    code = normalize_symbol(symbol or "")
+    if not code:
+        return None
+    try:
+        from server.market import instrument_registry as ireg
+
+        return ireg.stock_name(code)
+    except Exception:  # noqa: BLE001
+        logger.debug("stock name lookup failed for %s", code, exc_info=True)
+        return None
+
+
+def _t1_book_size(meta: dict[str, Any]) -> int:
+    if meta.get("book_size") is not None:
+        try:
+            return max(1, int(meta["book_size"]))
+        except (TypeError, ValueError):
+            pass
+    # Legacy cards: long book default 20, short 10 (composite TOP_LONG/TOP_SHORT)
+    return 10 if str(meta.get("side") or "") == "short" else 20
+
+
+def _confidence_note_for(meta: dict[str, Any], confidence: float) -> str:
+    """Human-readable confidence explanation; regenerate T+1 when meta allows."""
+    stored = meta.get("confidence_note")
+    kind = str(meta.get("kind") or "")
+    if kind == "t1_prediction" and meta.get("score") is not None:
+        try:
+            from server.research.composite import prediction_confidence
+
+            _conf, note = prediction_confidence(
+                score=float(meta["score"]),
+                rank=int(meta.get("rank") or 1),
+                book_size=_t1_book_size(meta),
+                mean_abs_icir=(
+                    float(meta["mean_abs_icir"])
+                    if meta.get("mean_abs_icir") is not None
+                    else None
+                ),
+            )
+            return note
+        except Exception:  # noqa: BLE001
+            logger.debug("prediction confidence note failed", exc_info=True)
+    if stored and str(stored).strip():
+        return str(stored).strip()
+    if kind == "flow_divergence":
+        label = meta.get("caliber_label") or (
+            "真实大单" if meta.get("caliber") == "real_main" else "量能估算"
+        )
+        if meta.get("caliber") == "real_main":
+            return f"背离信号·{label}口径：证据较硬，默认置信度 {confidence:.2f}"
+        return f"背离信号·{label}口径：量能结构估算（非主力事实），默认置信度 {confidence:.2f}"
+    return f"角色产出默认置信度 {confidence:.2f}（未单独标定证据强度）"
+
+
+def _maybe_refresh_t1_confidence(meta: dict[str, Any], confidence: float) -> float:
+    """Recompute saturated legacy T+1 confidences (all ~0.85) from meta when possible."""
+    if str(meta.get("kind") or "") != "t1_prediction" or meta.get("score") is None:
+        return confidence
+    try:
+        from server.research.composite import prediction_confidence
+
+        conf, _note = prediction_confidence(
+            score=float(meta["score"]),
+            rank=int(meta.get("rank") or 1),
+            book_size=_t1_book_size(meta),
+            mean_abs_icir=(
+                float(meta["mean_abs_icir"]) if meta.get("mean_abs_icir") is not None else None
+            ),
+        )
+        return conf
+    except Exception:  # noqa: BLE001
+        return confidence
+
+
+def _enrich_card_dict(card: dict[str, Any]) -> dict[str, Any]:
+    meta = dict(card.get("meta") or {})
+    conf = float(card.get("confidence") or 0.0)
+    conf = _maybe_refresh_t1_confidence(meta, conf)
+    name = _resolve_stock_name(card.get("symbol"), meta)
+    note = _confidence_note_for(meta, conf)
+    if name and not meta.get("name"):
+        meta["name"] = name
+    if note and not meta.get("confidence_note"):
+        meta["confidence_note"] = note
+    card["name"] = name
+    card["confidence"] = conf
+    card["confidence_note"] = note
+    card["meta"] = meta
+    return card
 
 
 def _card_dict(r: AnalysisCard) -> dict[str, Any]:
@@ -509,13 +624,16 @@ async def review_due_cards(
             due = card.expires_at
             if due and due.tzinfo is None:
                 due = due.replace(tzinfo=timezone.utc)
+            prev_rr = card.review_result if isinstance(card.review_result, dict) else None
+            # no_price: always eligible for retry once stock_daily is backfilled
+            is_no_price = bool(prev_rr and str(prev_rr.get("verdict") or "") == "no_price")
             if review_again:
                 # Force re-check all non-demo cards (rewrite stubs / refresh growth)
                 pass
             else:
-                if card.review_result is not None:
+                if prev_rr is not None and not is_no_price:
                     continue
-                if due and due > now:
+                if not is_no_price and due and due > now:
                     skipped_not_due += 1
                     continue
 
@@ -528,8 +646,13 @@ async def review_due_cards(
             if is_t1:
                 pred_d = rev.to_date(meta.get("prediction_date")) or create_d
                 tgt_d = rev.to_date(meta.get("target_date")) or (due.date() if due else now.date())
-                # Not due until target day has passed (have EOD)
-                if not review_again and tgt_d >= now.date() and (due is None or due > now):
+                # Not due until target day has passed (have EOD); no_price retries bypass
+                if (
+                    not review_again
+                    and not is_no_price
+                    and tgt_d >= now.date()
+                    and (due is None or due > now)
+                ):
                     # still allow if expires passed
                     if due and due > now:
                         skipped_not_due += 1

@@ -103,9 +103,11 @@ async def api_position_delete(symbol: str) -> dict[str, Any]:
 @router.get("/memory/cards")
 async def api_cards(
     symbol: str | None = None,
+    id: str | None = Query(None, description="卡片 ID 前缀匹配，如 0c8b7a7d"),
+    q: str | None = Query(None, description="标题 / 股票代码 / 观点关键词"),
     limit: int = Query(50, ge=1, le=200),
 ) -> dict[str, Any]:
-    items = await cards.list_cards(symbol=symbol, limit=limit)
+    items = await cards.list_cards(symbol=symbol, id_prefix=id, q=q, limit=limit)
     return {"items": items, "count": len(items)}
 
 

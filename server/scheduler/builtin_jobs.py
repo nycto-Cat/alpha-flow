@@ -605,6 +605,7 @@ async def job_close_snapshot(job_id: str, **_kw: Any) -> dict[str, Any]:
     n = int(result.get("count") or 0)
     archived = int(result.get("archived") or 0)
     archived_idx = int(result.get("archived_indices") or 0)
+    valuation_n = int(result.get("valuation_copied") or 0)
     td = result.get("trade_date") or "—"
     if not result.get("ok"):
         err = str(result.get("error") or "close snapshot failed")
@@ -622,7 +623,7 @@ async def job_close_snapshot(job_id: str, **_kw: Any) -> dict[str, Any]:
         )
     body = (
         f"今日收盘快照 {n} 只（归档 stock_daily 个股 {archived} 行"
-        f" + 指数 {archived_idx} 行，交易日 {td}）"
+        f" + 指数 {archived_idx} 行，估值转存 {valuation_n} 行，交易日 {td}）"
     )
     return await publish_proactive(
         job_id=job_id,
@@ -630,6 +631,48 @@ async def job_close_snapshot(job_id: str, **_kw: Any) -> dict[str, Any]:
         body=body,
         role_id="data_analyst",
     )
+
+
+async def job_valuation_backfill(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """Weekly incremental: fill pe-null stock_daily rows in the last 30 days."""
+    from server.market.valuation_backfill import run_valuation_backfill
+
+    end = date.today()
+    start = end - timedelta(days=30)
+    try:
+        result = await asyncio.to_thread(
+            run_valuation_backfill,
+            start=start.isoformat(),
+            end=end.isoformat(),
+            workers=2,
+            symbols=None,
+        )
+    except Exception as exc:  # noqa: BLE001
+        err = f"{type(exc).__name__}: {exc}"
+        await append_run_log(job_id, status="error", message=err[:4000], detail={"error": err})
+        return await publish_proactive(
+            job_id=job_id,
+            title="估值回填失败",
+            body=f"【估值回填失败】{err}",
+            role_id="data_analyst",
+            push_mode="timeline_only",
+        )
+    body = (
+        f"【估值回填】{start.isoformat()}~{end.isoformat()}\n"
+        f"目标 {result.get('target_rows') or 0} 行 · "
+        f"乐咕/主源补齐 {result.get('filled_lg') or 0} · "
+        f"百度补齐 {result.get('filled_baidu') or 0} · "
+        f"仍缺 {result.get('still_missing') or 0} · "
+        f"symbols={result.get('symbols_done') or 0}"
+    )
+    pub = await publish_proactive(
+        job_id=job_id,
+        title="估值回填",
+        body=body,
+        role_id="data_analyst",
+        push_mode="timeline_only",
+    )
+    return {**pub, **result}
 
 
 def _fmt_yi(v: float) -> str:
@@ -888,6 +931,7 @@ HANDLERS: dict[str, Any] = {
     "close_snapshot": job_close_snapshot,
     "capital_flow": job_capital_flow,
     "data_reconcile": job_data_reconcile,
+    "valuation_backfill": job_valuation_backfill,
     "custom": job_custom,
 }
 
@@ -1043,6 +1087,15 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "data_analyst",
         "handler": "data_reconcile",
         "prompt": "全区间核对交易日历 vs stock_daily/qlib，按洞补拉（上限 RECONCILE_MAX_DAYS）",
+        "push_mode": "timeline_only",
+    },
+    {
+        "id": "builtin_valuation_backfill",
+        "name": "估值字段回填",
+        "cron": "0 9 * * sat",
+        "role_id": "data_analyst",
+        "handler": "valuation_backfill",
+        "prompt": "近30日 stock_daily pe 空缺增量回填（乐咕/东财→百度兜底）",
         "push_mode": "timeline_only",
     },
     {

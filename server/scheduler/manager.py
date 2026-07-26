@@ -175,7 +175,7 @@ def _upsert_aps_job(sched: AsyncIOScheduler, row: ScheduledJob, timezone: str) -
         logger.exception("failed to schedule job %s", row.id)
 
 
-async def execute_job(job_id: str) -> dict[str, Any]:
+async def execute_job(job_id: str, **kwargs: Any) -> dict[str, Any]:
     from fastapi.encoders import jsonable_encoder
 
     factory = get_session_factory()
@@ -197,7 +197,7 @@ async def execute_job(job_id: str) -> dict[str, Any]:
 
     handler = HANDLERS.get(handler_name) or HANDLERS["custom"]
     try:
-        result = await handler(job_id, prompt=prompt, role_id=role_id)
+        result = await handler(job_id, prompt=prompt, role_id=role_id, **kwargs)
         if not isinstance(result, dict):
             result = {"ok": True, "result": result}
         # Drop bulky nested payloads that often break JSON encoding (numpy, etc.)

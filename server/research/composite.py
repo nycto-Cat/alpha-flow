@@ -33,6 +33,36 @@ TOP_SHORT = 10
 PRED_KIND = "t1_prediction"
 
 
+def prediction_confidence(
+    *,
+    score: float,
+    rank: int,
+    book_size: int,
+    mean_abs_icir: float | None = None,
+) -> tuple[float, str]:
+    """Synthesize T+1 card confidence in [0.35, 0.90] with a human-readable note.
+
+    Prior formula ``min(0.85, 0.5 + |score|*0.05)`` saturated at 0.85 for almost
+    every composite book member (weighted z-sums routinely exceed ~7).
+    """
+    abs_s = abs(float(score))
+    # Soft saturation: |s|≈1 → ~0.12, |s|≈3 → ~0.23, asymptote 0.25
+    score_part = 0.25 * math.tanh(abs_s / 1.5)
+    n = max(int(book_size), 1)
+    r = max(1, min(int(rank), n))
+    rank_part = 0.22 * (1.0 - (r - 1) / n)
+    icir = max(0.0, float(mean_abs_icir or 0.0))
+    icir_part = min(0.12, icir * 0.08)
+    base = 0.38
+    conf = round(min(0.90, max(0.35, base + score_part + rank_part + icir_part)), 2)
+    note = (
+        f"T+1合成：基线 {base:.2f} + 综合分 {score_part:.2f}(|s|={abs_s:.2f}) "
+        f"+ 排名 {rank_part:.2f}(#{r}/{n}) + |ICIR| {icir_part:.2f}({icir:.2f})；"
+        f"封顶 0.90"
+    )
+    return conf, note
+
+
 def _to_a_code(instrument: str) -> str:
     """Normalize qlib/prefixed codes to 6-digit A-share code."""
     s = str(instrument or "").strip().upper()
@@ -568,9 +598,20 @@ async def persist_prediction_cards(result: dict[str, Any]) -> dict[str, Any]:
                 replaced += 1
             await db.commit()
 
+    long_items = list(result.get("long") or [])
+    short_items = list(result.get("short") or [])
+    mean_icir = result.get("mean_abs_icir")
     ids: list[str] = []
-    for it in list(result.get("long") or []) + list(result.get("short") or []):
+    for it in long_items + short_items:
         contribs = it.get("contributions") or []
+        side = str(it.get("side") or "")
+        book_size = len(long_items) if side == "long" else len(short_items)
+        conf, conf_note = prediction_confidence(
+            score=float(it["score"]),
+            rank=int(it.get("rank") or 1),
+            book_size=book_size or 1,
+            mean_abs_icir=float(mean_icir) if mean_icir is not None else None,
+        )
         evidence = [
             (
                 f"[plugin.factor_toolkit.rank_by_composite, {pred_date}] "
@@ -583,18 +624,19 @@ async def persist_prediction_cards(result: dict[str, Any]) -> dict[str, Any]:
             ),
             (
                 f"[plugin.factor_toolkit.rank_by_composite, {pred_date}] "
-                f"历史平均|ICIR|={result.get('mean_abs_icir')}；模型预测仅供参考"
+                f"历史平均|ICIR|={mean_icir}；置信度={conf}（{conf_note}）；模型预测仅供参考"
             ),
         ]
         code = _to_a_code(str(it.get("symbol") or ""))
+        name = it.get("name")
         card = await save_card(
             {
                 "id": uuid4().hex,
                 "symbol": code or it["symbol"],
-                "title": f"T+1预测 {it['view']} {it.get('name') or code or it['symbol']} @{pred_date}",
+                "title": f"T+1预测 {it['view']} {name or code or it['symbol']} @{pred_date}",
                 "view": it["view"],
                 "evidence": evidence,
-                "confidence": min(0.85, 0.5 + abs(float(it["score"])) * 0.05),
+                "confidence": conf,
                 "created_by": "quant_researcher",
                 "expires_at": expires.isoformat(),
                 "meta": {
@@ -603,13 +645,15 @@ async def persist_prediction_cards(result: dict[str, Any]) -> dict[str, Any]:
                     "side": it["side"],
                     "score": it["score"],
                     "rank": it["rank"],
+                    "book_size": book_size,
                     "prediction_date": pred_date,
                     "target_date": target,
                     "contributions": contribs,
-                    "mean_abs_icir": result.get("mean_abs_icir"),
-                    "name": it.get("name"),
+                    "mean_abs_icir": mean_icir,
+                    "name": name,
                     "last": it.get("last"),
                     "support_ma5": it.get("support_ma5"),
+                    "confidence_note": conf_note,
                 },
             }
         )

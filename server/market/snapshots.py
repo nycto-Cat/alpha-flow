@@ -370,9 +370,18 @@ async def refresh_snapshots(
                 logger.warning("index daily archive soft-fail: %s", idx_exc)
                 archived_indices = 0
                 idx_res = {"ok": False, "error": str(idx_exc)}
+            try:
+                val_res = await backfill_daily_valuation_from_snapshot(td)
+                valuation_copied = int(val_res.get("updated") or 0)
+            except Exception as val_exc:  # noqa: BLE001
+                logger.warning("daily valuation copy soft-fail: %s", val_exc)
+                valuation_copied = 0
+                val_res = {"ok": False, "error": str(val_exc)}
         else:
             archived_indices = 0
             idx_res = {}
+            valuation_copied = 0
+            val_res = {}
 
         _last_refresh_mono = time.monotonic()
         _clear_refresh_error()
@@ -384,10 +393,11 @@ async def refresh_snapshots(
         elapsed = time.monotonic() - t0
         _sched_event(
             "INFO",
-            "snapshot refresh success count=%d archive=%d indices=%d trade_date=%s source=%s elapsed=%.1fs",
+            "snapshot refresh success count=%d archive=%d indices=%d valuation=%d trade_date=%s source=%s elapsed=%.1fs",
             len(rows),
             archived,
             archived_indices,
+            valuation_copied,
             td.isoformat() if td else None,
             board_source,
             elapsed,
@@ -397,6 +407,8 @@ async def refresh_snapshots(
             "count": len(rows),
             "archived": archived,
             "archived_indices": archived_indices,
+            "valuation_copied": valuation_copied,
+            "valuation": val_res,
             "indices": idx_res,
             "trade_date": td.isoformat() if td else None,
             "snapshot_time": asof.isoformat(),
@@ -472,6 +484,53 @@ def kick_refresh_background(
         "in_progress": True,
         "started": True,
         "refresh_status": "refreshing",
+    }
+
+
+async def backfill_daily_valuation_from_snapshot(
+    trade_date: date | None = None,
+) -> dict[str, Any]:
+    """Copy PE/PB/caps/volume_ratio from stock_snapshots → stock_daily (fill NULL only).
+
+    Idempotent: only rows with ``d.pe IS NULL`` and ``s.pe IS NOT NULL`` are updated.
+    Safe to re-run after snapshot_enrich fills snapshot valuation late.
+    """
+    from sqlalchemy import text
+
+    td = trade_date
+    if td is None:
+        td = datetime.now(CN_TZ).date()
+
+    sql = text(
+        """
+        UPDATE stock_daily AS d
+        SET
+            pe = s.pe,
+            pb = s.pb,
+            total_market_cap = s.total_market_cap,
+            circ_market_cap = s.circ_market_cap,
+            volume_ratio = s.volume_ratio
+        FROM stock_snapshots AS s
+        WHERE d.symbol = s.symbol
+          AND d.trade_date = :trade_date
+          AND d.pe IS NULL
+          AND s.pe IS NOT NULL
+        """
+    )
+    factory = get_session_factory()
+    async with factory() as db:
+        result = await db.execute(sql, {"trade_date": td})
+        await db.commit()
+        updated = int(result.rowcount or 0)
+    logger.info(
+        "valuation copy snapshot→daily trade_date=%s updated=%d",
+        td.isoformat(),
+        updated,
+    )
+    return {
+        "ok": True,
+        "trade_date": td.isoformat(),
+        "updated": updated,
     }
 
 

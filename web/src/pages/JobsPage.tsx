@@ -10,6 +10,7 @@ type JobItem = {
   cron: string;
   role_id: string;
   prompt: string;
+  handler?: string;
   enabled: boolean;
   builtin: boolean;
   push_mode: PushMode;
@@ -18,6 +19,10 @@ type JobItem = {
   next_run_at: string | null;
   last_error: string | null;
 };
+
+function isCardReviewJob(job: JobItem): boolean {
+  return job.handler === "card_review" || job.id === "builtin_card_review";
+}
 
 const CRON_PRESETS = [
   { label: "每分钟（测试）", value: "*/1 * * * *" },
@@ -97,7 +102,7 @@ export function JobsPage() {
     await load();
   };
 
-  const runNow = async (id: string) => {
+  const runNow = async (id: string, opts?: { reviewAgain?: boolean }) => {
     setError(null);
     // Optimistic: show running immediately (previous status stays until this)
     setItems((prev) =>
@@ -107,7 +112,8 @@ export function JobsPage() {
           : j,
       ),
     );
-    const res = await fetch(`/api/jobs/${id}/run`, { method: "POST" });
+    const qs = opts?.reviewAgain ? "?review_again=true" : "";
+    const res = await fetch(`/api/jobs/${id}/run${qs}`, { method: "POST" });
     const raw = await res.text();
     let data: { ok?: boolean; error?: string; detail?: string; skipped?: boolean } = {};
     try {
@@ -132,6 +138,12 @@ export function JobsPage() {
       );
       if (row && row.last_status && row.last_status !== "running") break;
     }
+  };
+
+  const forceCardReview = async (id: string) => {
+    const ok = window.confirm("将重写全部非演示卡片的回检结果，确认强制全量重检？");
+    if (!ok) return;
+    await runNow(id, { reviewAgain: true });
   };
 
   const openLogs = async (id: string) => {
@@ -274,7 +286,7 @@ export function JobsPage() {
                   </button>
                 </TD>
                 <TD>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <Button
                       size="sm"
                       variant="secondary"
@@ -282,6 +294,15 @@ export function JobsPage() {
                     >
                       立即执行
                     </Button>
+                    {isCardReviewJob(j) ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => void forceCardReview(j.id).catch((e: Error) => setError(e.message))}
+                      >
+                        强制全量重检
+                      </Button>
+                    ) : null}
                     <Button size="sm" variant="ghost" onClick={() => openEdit(j)}>
                       编辑
                     </Button>

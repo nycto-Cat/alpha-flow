@@ -433,9 +433,24 @@ async def persist_divergence_cards(
             )
         ]
         conf = 0.6 if caliber == CALIBER_REAL else 0.45
+        if caliber == CALIBER_REAL:
+            conf_note = f"背离信号·{caliber_label}口径：证据较硬，默认置信度 {conf:.2f}"
+        else:
+            conf_note = (
+                f"背离信号·{caliber_label}口径：量能结构估算（非主力事实），"
+                f"默认置信度 {conf:.2f}"
+            )
+        stock_name = None
+        try:
+            from server.market import instrument_registry as ireg
+
+            stock_name = ireg.stock_name(sym)
+        except Exception:  # noqa: BLE001
+            stock_name = None
+        display = f"{stock_name}({sym})" if stock_name else sym
         card = {
             "symbol": sym,
-            "title": f"{sym} {label}",
+            "title": f"{display} {label}",
             "view": view,
             "evidence": evidence,
             "confidence": conf,
@@ -453,6 +468,8 @@ async def persist_divergence_cards(
                 "caliber_label": caliber_label,
                 "narrative": safe_narrative,
                 "method_label": caliber_label,
+                "name": stock_name,
+                "confidence_note": conf_note,
             },
         }
         try:

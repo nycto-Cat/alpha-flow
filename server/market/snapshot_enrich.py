@@ -273,6 +273,20 @@ def kick_limited_source_enrich(symbols: list[str], *, source: str | None = None)
             n_pb = await enrich_pb_for_symbols(codes)
             if n_tx or n_pb:
                 logger.info("snapshot enrich tx=%d pb/pe=%d", n_tx, n_pb)
+            # Enrich may finish after close archive — copy newly filled PE into stock_daily
+            if n_tx or n_pb:
+                try:
+                    from server.market.snapshots import backfill_daily_valuation_from_snapshot
+
+                    val = await backfill_daily_valuation_from_snapshot()
+                    if int(val.get("updated") or 0) > 0:
+                        logger.info(
+                            "post-enrich valuation copy updated=%s trade_date=%s",
+                            val.get("updated"),
+                            val.get("trade_date"),
+                        )
+                except Exception as val_exc:  # noqa: BLE001
+                    logger.info("post-enrich valuation copy soft-fail: %s", val_exc)
         except Exception as exc:  # noqa: BLE001
             logger.info("snapshot enrich task failed: %s", exc)
 

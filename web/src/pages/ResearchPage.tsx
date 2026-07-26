@@ -1629,6 +1629,13 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
                         <Badge tone="up">命中</Badge>
                       ) : it.hit === false ? (
                         <Badge tone="down">未中</Badge>
+                      ) : it.verdict === "no_price" ? (
+                        <Badge
+                          tone="muted"
+                          title={`stock_daily 缺 ${it.target_date || it.review_date || "目标日"} 收盘价，补齐后下轮回检自动重试`}
+                        >
+                          缺价未判定
+                        </Badge>
                       ) : (
                         <span className="text-[11px] text-muted">待回检</span>
                       )}

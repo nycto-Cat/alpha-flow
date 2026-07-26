@@ -81,6 +81,7 @@ async def latest_predictions(*, limit: int = 40) -> dict[str, Any]:
             continue
         seen.add(dedupe_key)
         target = target or meta.get("target_date")
+        rr = r.review_result if isinstance(r.review_result, dict) else None
         items.append(
             {
                 "id": r.id,
@@ -95,7 +96,9 @@ async def latest_predictions(*, limit: int = 40) -> dict[str, Any]:
                 "contributions": meta.get("contributions") or [],
                 "prediction_date": meta.get("prediction_date"),
                 "target_date": meta.get("target_date"),
-                "hit": (r.review_result or {}).get("hit") if isinstance(r.review_result, dict) else None,
+                "hit": rr.get("hit") if rr else None,
+                "verdict": rr.get("verdict") if rr else None,
+                "review_date": rr.get("review_date") if rr else None,
             }
         )
     items.sort(key=lambda x: (0 if x.get("side") == "long" else 1, x.get("rank") or 99))
