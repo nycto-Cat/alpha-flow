@@ -6,6 +6,7 @@ Usage:
   uv run --no-sync python scripts/backfill_stock_daily.py --months 3 --universe all
   uv run --no-sync python scripts/backfill_stock_daily.py --start 2026-04-23 --end 2026-07-22
   uv run --no-sync python scripts/backfill_stock_daily.py --universe csi300 --workers 8
+  uv run --no-sync python scripts/backfill_stock_daily.py --indices --months 12
   uv run --no-sync python scripts/backfill_stock_daily.py --reset-checkpoint
 """
 
@@ -49,6 +50,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="运行前执行 alembic upgrade head（写入 stock_daily.meta）",
     )
+    parser.add_argument(
+        "--indices",
+        action="store_true",
+        help=(
+            "仅回填指数日线到 stock_daily（沪深300/上证/创业板/中证500/深成指/科创50；"
+            "走指数专用接口，默认近 12 个月）"
+        ),
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
 
@@ -74,6 +83,17 @@ def main(argv: list[str] | None = None) -> int:
         if rc != 0:
             print("alembic failed", file=sys.stderr)
             return rc
+
+    if args.indices:
+        from server.market.index_daily import backfill_indices
+
+        # Default 12 months when user did not pass --months explicitly for index bench
+        months = int(args.months) if (args.start or args.end) else max(12, int(args.months or 12))
+        if args.months == 3 and not args.start and not args.end:
+            months = 12
+        result = backfill_indices(months=months, start=args.start, end=args.end)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 1
 
     from server.market.stock_daily_backfill import run_backfill
 

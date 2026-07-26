@@ -1467,6 +1467,14 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
   };
 
   const items = latest?.items || [];
+  const diag = stats?.diag;
+  const chartsEmpty =
+    !(stats?.hit_curve?.length > 0) &&
+    !(stats?.excess_curve?.length > 0) &&
+    !(stats?.ic_bars || []).some((d: any) => d.prediction_ic != null);
+  const diagMessage =
+    typeof diag?.message === "string" && diag.message.trim() ? diag.message : null;
+  const showScoreboardEmpty = chartsEmpty && (diagMessage || (diag?.judged ?? 0) === 0);
 
   return (
     <div className="space-y-4">
@@ -1481,6 +1489,19 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
           {running ? "生成中…" : "立即生成 T+1"}
         </Button>
       </div>
+
+      {showScoreboardEmpty ? (
+        <div className="rounded-[8px] border border-line bg-panel px-4 py-4 text-[13px] text-muted">
+          <p className="text-ink">{diagMessage || "战绩暂无数据点，请先补齐收盘数据并运行卡片回检。"}</p>
+          {diag ? (
+            <p className="mt-2 font-num text-[11px]">
+              pred_cards={diag.pred_cards ?? 0} · judged={diag.judged ?? 0} · no_price=
+              {diag.no_price ?? 0} · unreviewed={diag.unreviewed ?? 0}
+              {diag.bench_missing ? " · bench_missing" : ""}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="grid gap-3 sm:grid-cols-3">
         <article className="rounded-[8px] border border-line bg-panel px-4 py-3">
@@ -1511,15 +1532,33 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
       <div className="grid gap-4 lg:grid-cols-3">
         <Card>
           <div className="border-b border-line px-4 py-2 text-[12px] text-muted">命中率曲线</div>
-          <ReactECharts option={hitOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
+          {(stats?.hit_curve?.length ?? 0) === 0 && showScoreboardEmpty ? (
+            <p className="px-4 py-10 text-center text-[12px] text-muted">无命中率数据点</p>
+          ) : (
+            <ReactECharts option={hitOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
+          )}
         </Card>
         <Card>
           <div className="border-b border-line px-4 py-2 text-[12px] text-muted">每日预测 IC</div>
-          <ReactECharts option={icOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
+          {!(stats?.ic_bars || []).some((d: any) => d.prediction_ic != null) && showScoreboardEmpty ? (
+            <p className="px-4 py-10 text-center text-[12px] text-muted">无预测 IC 数据点</p>
+          ) : (
+            <ReactECharts option={icOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
+          )}
         </Card>
         <Card>
           <div className="border-b border-line px-4 py-2 text-[12px] text-muted">累计超额（Top20−沪深300）</div>
-          <ReactECharts option={excessOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
+          {(stats?.excess_curve?.length ?? 0) === 0 ? (
+            <p className="px-4 py-10 text-center text-[12px] text-muted">
+              {diag?.bench_missing
+                ? "沪深300 基准日线不足，超额曲线暂不可用"
+                : showScoreboardEmpty
+                  ? "无超额数据点"
+                  : "暂无超额数据点"}
+            </p>
+          ) : (
+            <ReactECharts option={excessOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
+          )}
         </Card>
       </div>
 

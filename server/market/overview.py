@@ -18,6 +18,220 @@ from server.research import cases as case_svc
 logger = logging.getLogger(__name__)
 TOOL_TIMEOUT_S = 15.0
 TOTAL_BUDGET_S = 28.0
+# Prefer DB snapshot for header quote when fresh (skip live HTTP chain)
+QUOTE_SNAP_MAX_AGE_S = 1800.0
+
+
+def _normalize_symbol(symbol: str) -> str:
+    sym = (symbol or "").strip().upper()
+    digits = "".join(c for c in sym if c.isdigit())
+    if len(digits) >= 6:
+        return digits[-6:].zfill(6)
+    return sym
+
+
+def _parse_iso_dt(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _snap_quote_usable(snap_row: dict[str, Any] | None) -> bool:
+    """True when snapshot can serve as header quote (skip live query_quote)."""
+    if not snap_row or snap_row.get("latest") is None:
+        return False
+    try:
+        from server.plugins.akshare_bridge import is_cn_a_session
+
+        if not is_cn_a_session():
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    ts = _parse_iso_dt(snap_row.get("snapshot_time"))
+    if ts is None:
+        return False
+    age = (datetime.now(timezone.utc) - ts.astimezone(timezone.utc)).total_seconds()
+    return age <= QUOTE_SNAP_MAX_AGE_S
+
+
+def _quote_from_snap(snap_row: dict[str, Any], sym: str) -> dict[str, Any]:
+    """Map stock_snapshots row → quote.data (UI keys). OHLC filled later from K-line."""
+    turnover = snap_row.get("turnover")
+    pe = snap_row.get("pe")
+    return {
+        "ok": True,
+        "error": None,
+        "data": {
+            "symbol": snap_row.get("symbol") or sym,
+            "name": snap_row.get("name"),
+            "last": snap_row.get("latest"),
+            "change_pct": snap_row.get("change_pct"),
+            "volume": snap_row.get("volume"),
+            "amount": turnover,  # UI 成交额
+            "turnover": turnover,
+            "turnover_rate": snap_row.get("turnover_rate"),
+            "volume_ratio": snap_row.get("volume_ratio"),
+            "pe": pe,
+            "pe_ttm": pe,
+            "pb": snap_row.get("pb"),
+            "total_market_cap": snap_row.get("total_market_cap"),
+            "circ_market_cap": snap_row.get("circ_market_cap"),
+            "industry": snap_row.get("industry"),
+        },
+        "summary": f"{snap_row.get('name') or sym} 快照行情（盘后/未开盘用上次收盘口径）",
+        "source": f"{snap_row.get('source') or 'akshare.spot_em'}.snapshot",
+        "data_asof": snap_row.get("snapshot_time"),
+    }
+
+
+def _week52_from_bars(bars: list[dict[str, Any]]) -> tuple[float | None, float | None]:
+    if not bars:
+        return None, None
+    window = bars[-250:] if len(bars) >= 60 else bars
+    highs = [float(b["high"]) for b in window if b.get("high") is not None]
+    lows = [float(b["low"]) for b in window if b.get("low") is not None]
+    if not highs or not lows:
+        return None, None
+    return round(max(highs), 4), round(min(lows), 4)
+
+
+def _kline_bars(kline: dict[str, Any]) -> list[dict[str, Any]]:
+    kd = kline.get("data")
+    if isinstance(kd, dict):
+        return list(kd.get("bars") or [])
+    return []
+
+
+def _fill_quote_from_kline(quote: dict[str, Any], kline: dict[str, Any], *, sym: str) -> None:
+    """Fill missing OHLC / 昨收 / 振幅 / 均价 / 涨跌停 from last daily bars (盘后口径)."""
+    from server.market.quote_fields import calc_amplitude, calc_avg_price, calc_limit_prices
+
+    data = quote.get("data")
+    if not isinstance(data, dict):
+        return
+    bars = _kline_bars(kline)
+    period = str(kline.get("period") or (kline.get("data") or {}).get("period") or "day").lower()
+    # Only daily (or resampled) bars have meaningful session OHLC; skip minute charts
+    if period in {"minute", "minute5d"} or not bars:
+        # still try week52 from whatever we have
+        h52, l52 = _week52_from_bars(bars)
+        if data.get("high_52w") is None and h52 is not None:
+            data["high_52w"] = h52
+        if data.get("low_52w") is None and l52 is not None:
+            data["low_52w"] = l52
+        return
+
+    last_bar = bars[-1]
+    prev_bar = bars[-2] if len(bars) >= 2 else None
+
+    def _b(key: str) -> float | None:
+        v = last_bar.get(key)
+        try:
+            return float(v) if v is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    if data.get("open") is None:
+        data["open"] = _b("open")
+    if data.get("high") is None:
+        data["high"] = _b("high")
+    if data.get("low") is None:
+        data["low"] = _b("low")
+    if data.get("last") is None:
+        data["last"] = _b("close")
+    if data.get("prev_close") is None and prev_bar is not None:
+        try:
+            data["prev_close"] = float(prev_bar["close"]) if prev_bar.get("close") is not None else None
+        except (TypeError, ValueError):
+            data["prev_close"] = None
+    # 仅一根K时：昨收用今开近似不如留空；有 change_pct+last 可反推
+    if data.get("prev_close") is None and data.get("last") is not None and data.get("change_pct") is not None:
+        try:
+            chg = float(data["change_pct"])
+            last_px = float(data["last"])
+            if chg != -100:
+                data["prev_close"] = round(last_px / (1 + chg / 100.0), 4)
+        except (TypeError, ValueError, ZeroDivisionError):
+            pass
+
+    if data.get("volume") is None:
+        data["volume"] = _b("volume")
+    if data.get("amount") is None:
+        amt = _b("amount")
+        if amt is None:
+            amt = _b("turnover")
+        if amt is None:
+            amt = data.get("turnover")
+        data["amount"] = amt
+
+    if data.get("amplitude") is None:
+        data["amplitude"] = calc_amplitude(data.get("high"), data.get("low"), data.get("prev_close"))
+    if data.get("avg_price") is None:
+        data["avg_price"] = calc_avg_price(data.get("amount"), data.get("volume"))
+
+    if data.get("limit_up") is None or data.get("limit_down") is None:
+        up, down = calc_limit_prices(data.get("prev_close"), sym)
+        if data.get("limit_up") is None:
+            data["limit_up"] = up
+        if data.get("limit_down") is None:
+            data["limit_down"] = down
+
+    h52, l52 = _week52_from_bars(bars)
+    if data.get("high_52w") is None and h52 is not None:
+        data["high_52w"] = h52
+    if data.get("low_52w") is None and l52 is not None:
+        data["low_52w"] = l52
+
+
+def _fill_week52_from_kline(quote: dict[str, Any], kline: dict[str, Any]) -> None:
+    """Backward-compatible alias — prefer _fill_quote_from_kline."""
+    sym = ""
+    data = quote.get("data")
+    if isinstance(data, dict):
+        sym = str(data.get("symbol") or "")
+    _fill_quote_from_kline(quote, kline, sym=sym)
+
+
+async def _fetch_kline_tr(
+    sym: str,
+    *,
+    kline_mode: str,
+    period: str,
+    _t: Any,
+) -> ToolResult:
+    if kline_mode == "qlib":
+
+        def _qlib_kline() -> ToolResult:
+            from server.market.qlib_pipeline import query_kline_from_qlib
+
+            try:
+                payload = query_kline_from_qlib(sym)
+                bars = payload.get("bars") or []
+                return ToolResult(
+                    data={"bars": bars, "symbol": sym, "mode": "qlib"},
+                    summary=f"{sym} qlib 本地 K 线 {len(bars)} 根（{payload.get('source_label') or '本地'}）",
+                    source=str(payload.get("source") or "plugin.qlib_bridge.local"),
+                    data_asof=payload.get("data_asof"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                return ToolResult(
+                    data={"error": str(exc), "ok": False, "bars": []},
+                    summary=f"qlib 本地 K 线失败: {exc}",
+                    source="plugin.qlib_bridge.local",
+                    data_asof=None,
+                )
+
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(_qlib_kline), timeout=TOOL_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            return _timeout_result("query_kline")
+    return await _t("query_kline", {"symbol": sym, "period": period})
 
 
 def _wrap(tr: ToolResult | None, *, fallback_source: str) -> dict[str, Any]:
@@ -324,23 +538,38 @@ def _point_from_series(
     }
 
 
-async def build_overview(
+def _indicators_block(kline: dict[str, Any]) -> dict[str, Any]:
+    series = kline.get("indicators") if isinstance(kline.get("indicators"), dict) else None
+    return {
+        "ok": bool((series or {}).get("ok")),
+        "series": series,
+        "macd_point": _point_from_series(series, "macd", fallback_source="kline.macd"),
+        "kdj_point": _point_from_series(series, "kdj", fallback_source="kline.kdj"),
+        "bollinger_point": _point_from_series(
+            series, "bollinger", fallback_source="kline.bollinger"
+        ),
+        "rsi_point": _point_from_series(series, "rsi", fallback_source="kline.rsi"),
+        "cci_point": _point_from_series(series, "cci", fallback_source="kline.cci"),
+        "mom_point": _point_from_series(series, "mom", fallback_source="kline.mom"),
+        "wmsr_point": _point_from_series(series, "wmsr", fallback_source="kline.wmsr"),
+        "kst_point": _point_from_series(series, "kst", fallback_source="kline.kst"),
+        "unavailable_hint": None
+        if (series or {}).get("ok")
+        else (kline.get("error") or "指标依赖 K 线；K 线未就绪"),
+    }
+
+
+async def build_kline_section(
     symbol: str,
     *,
     kline_source: str = "live",
     kline_period: str = "day",
 ) -> dict[str, Any]:
-    sym = (symbol or "").strip().upper()
-    digits = "".join(c for c in sym if c.isdigit())
-    if len(digits) >= 6:
-        sym = digits[-6:].zfill(6)
-
+    """Fast path: only kline + indicators (period/source switch on stock page)."""
+    sym = _normalize_symbol(symbol)
     t0 = time.monotonic()
     kline_mode = (kline_source or "live").strip().lower()
-    if kline_mode in {"qlib", "local", "qlib_local"}:
-        kline_mode = "qlib"
-    else:
-        kline_mode = "live"
+    kline_mode = "qlib" if kline_mode in {"qlib", "local", "qlib_local"} else "live"
     period = (kline_period or "day").strip().lower() or "day"
 
     async def _t(name: str, args: dict[str, Any]) -> ToolResult:
@@ -359,47 +588,82 @@ async def build_overview(
                 data_asof=datetime.now(timezone.utc),
             )
 
-    # Quote / kline / financials / news / announcements in parallel
-    quote_f = asyncio.create_task(_t("query_quote", {"symbol": sym}))
+    kline_tr = await _fetch_kline_tr(sym, kline_mode=kline_mode, period=period, _t=_t)
+    kline = _enrich_kline(kline_tr)
+    kline["kline_source"] = kline_mode
+    kline["period"] = period
+    return {
+        "symbol": sym,
+        "kline": kline,
+        "indicators": _indicators_block(kline),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "elapsed_s": round(time.monotonic() - t0, 2),
+        "sections": "kline",
+    }
+
+
+async def build_overview(
+    symbol: str,
+    *,
+    kline_source: str = "live",
+    kline_period: str = "day",
+    sections: str = "full",
+) -> dict[str, Any]:
+    if (sections or "full").strip().lower() == "kline":
+        return await build_kline_section(
+            symbol, kline_source=kline_source, kline_period=kline_period
+        )
+
+    sym = _normalize_symbol(symbol)
+    t0 = time.monotonic()
+    kline_mode = (kline_source or "live").strip().lower()
+    kline_mode = "qlib" if kline_mode in {"qlib", "local", "qlib_local"} else "live"
+    period = (kline_period or "day").strip().lower() or "day"
+
+    async def _t(name: str, args: dict[str, Any]) -> ToolResult:
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(_run, name, args),
+                timeout=TOOL_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            return _timeout_result(name)
+        except Exception as exc:  # noqa: BLE001
+            return ToolResult(
+                data={"error": str(exc), "ok": False},
+                summary=f"{name} failed: {exc}",
+                source=f"error.{name}",
+                data_asof=datetime.now(timezone.utc),
+            )
+
+    # Snapshot first — skip live quote HTTP when usable
+    snap_row = None
+    try:
+        snap_row = await snap.get_snapshot(sym)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("overview snapshot lookup skipped: %s", exc)
+    use_snap_quote = _snap_quote_usable(snap_row)
+
+    tasks: set[asyncio.Task] = set()
+    quote_f: asyncio.Task | None = None
+    if not use_snap_quote:
+        quote_f = asyncio.create_task(
+            _t("query_quote", {"symbol": sym, "skip_week52": True})
+        )
+        tasks.add(quote_f)
     fin_f = asyncio.create_task(_t("query_financials", {"symbol": sym}))
-    news_f = asyncio.create_task(_t("query_news", {"symbol": sym, "limit": 15, "skip_ingest": True}))
+    news_f = asyncio.create_task(
+        _t("query_news", {"symbol": sym, "limit": 15, "skip_ingest": True})
+    )
     ann_f = asyncio.create_task(_t("query_announcements", {"symbol": sym, "days": 30}))
     sched_f = asyncio.create_task(_t("query_disclosure_schedule", {"symbol": sym}))
-
-    kline_tr: ToolResult
-    if kline_mode == "qlib":
-
-        def _qlib_kline() -> ToolResult:
-            from server.market.qlib_pipeline import query_kline_from_qlib
-
-            try:
-                payload = query_kline_from_qlib(sym)
-                bars = payload.get("bars") or []
-                return ToolResult(
-                    data={"bars": bars, "symbol": sym, "mode": "qlib"},
-                    summary=f"{sym} qlib 本地 K 线 {len(bars)} 根（{payload.get('source_label') or '本地'}）",
-                    source=str(payload.get("source") or "plugin.qlib_bridge.local"),
-                    data_asof=payload.get("data_asof"),
-                )
-            except Exception as exc:  # noqa: BLE001
-                return ToolResult(
-                    data={"error": str(exc), "ok": False, "bars": []},
-                    summary=f"qlib 本地 K 线失败: {exc}",
-                    source="plugin.qlib_bridge.local",
-                    data_asof=None,
-                )
-
-        kline_f = asyncio.create_task(
-            asyncio.wait_for(asyncio.to_thread(_qlib_kline), timeout=TOOL_TIMEOUT_S)
-        )
-    else:
-        kline_f = asyncio.create_task(_t("query_kline", {"symbol": sym, "period": period}))
+    kline_f = asyncio.create_task(
+        _fetch_kline_tr(sym, kline_mode=kline_mode, period=period, _t=_t)
+    )
+    tasks.update({fin_f, news_f, ann_f, sched_f, kline_f})
 
     remaining = max(0.5, TOTAL_BUDGET_S - (time.monotonic() - t0))
-    done, pending = await asyncio.wait(
-        {quote_f, kline_f, fin_f, news_f, ann_f, sched_f},
-        timeout=remaining,
-    )
+    done, pending = await asyncio.wait(tasks, timeout=remaining)
     for p in pending:
         p.cancel()
         try:
@@ -407,7 +671,9 @@ async def build_overview(
         except (asyncio.CancelledError, Exception):  # noqa: BLE001
             pass
 
-    def _take(task: asyncio.Task, name: str) -> ToolResult:
+    def _take(task: asyncio.Task | None, name: str) -> ToolResult:
+        if task is None:
+            return _timeout_result(name)
         if task in done and not task.cancelled():
             try:
                 return task.result()
@@ -420,58 +686,39 @@ async def build_overview(
                 )
         return _timeout_result(name)
 
-    quote_tr = _take(quote_f, "query_quote")
-    try:
-        if kline_mode == "qlib" and kline_f in done and not kline_f.cancelled():
-            kline_tr = kline_f.result()
-        else:
-            kline_tr = _take(kline_f, "query_kline")
-    except Exception as exc:  # noqa: BLE001
-        kline_tr = ToolResult(
-            data={"error": str(exc), "bars": []},
-            summary=str(exc),
-            source="plugin.qlib_bridge.local",
-            data_asof=None,
-        )
-    fin_tr = _take(fin_f, "query_financials")
-    news_tr = _take(news_f, "query_news")
-    ann_tr = _take(ann_f, "query_announcements")
-    sched_tr = _take(sched_f, "query_disclosure_schedule")
+    if use_snap_quote and snap_row is not None:
+        quote = _quote_from_snap(snap_row, sym)
+    else:
+        quote = _wrap(_take(quote_f, "query_quote"), fallback_source="akshare.quote")
+        if snap_row and (not quote.get("ok") or not (quote.get("data") or {}).get("last")):
+            quote = _quote_from_snap(snap_row, sym)
 
-    quote = _wrap(quote_tr, fallback_source="akshare.quote")
+    kline_tr = _take(kline_f, "query_kline")
     kline = _enrich_kline(kline_tr)
     kline["kline_source"] = kline_mode
     kline["period"] = period
-    financials = _wrap(fin_tr, fallback_source="akshare.financials")
-    news = _wrap(news_tr, fallback_source="akshare.news.em")
-    announcements = _wrap(ann_tr, fallback_source="cninfo.hisAnnouncement")
-    disclosure = _wrap(sched_tr, fallback_source="disclosure.schedule")
-    series = kline.get("indicators") if isinstance(kline.get("indicators"), dict) else None
 
-    # Snapshot fallback for header quote / PE·PB (best-effort; never block overview)
-    snap_row = None
-    try:
-        snap_row = await snap.get_snapshot(sym)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("overview snapshot lookup skipped: %s", exc)
-    if snap_row and (not quote.get("ok") or not (quote.get("data") or {}).get("last")):
-        quote = {
-            "ok": True,
-            "error": None,
-            "data": {
-                "symbol": snap_row.get("symbol"),
-                "name": snap_row.get("name"),
-                "last": snap_row.get("latest"),
-                "change_pct": snap_row.get("change_pct"),
-                "volume": snap_row.get("volume"),
-                "pe": snap_row.get("pe"),
-                "pb": snap_row.get("pb"),
-                "industry": snap_row.get("industry"),
-            },
-            "summary": f"{snap_row.get('name') or sym} 快照行情",
-            "source": f"{snap_row.get('source') or 'akshare.spot_em'}.snapshot",
-            "data_asof": snap_row.get("snapshot_time"),
-        }
+    # 盘后/快照缺今开昨收等：用日K补齐（当前周期非日线时另拉一根日K仅作补字段）
+    fill_kline = kline
+    if period not in {"day", "daily", "d"}:
+        try:
+            day_tr = await _fetch_kline_tr(sym, kline_mode=kline_mode, period="day", _t=_t)
+            day_k = _enrich_kline(day_tr)
+            day_k["period"] = "day"
+            fill_kline = day_k
+        except Exception as exc:  # noqa: BLE001
+            logger.info("day kline for quote fill soft-fail: %s", exc)
+    _fill_quote_from_kline(quote, fill_kline, sym=sym)
+
+    financials = _wrap(_take(fin_f, "query_financials"), fallback_source="akshare.financials")
+    news = _wrap(_take(news_f, "query_news"), fallback_source="akshare.news.em")
+    announcements = _wrap(
+        _take(ann_f, "query_announcements"), fallback_source="cninfo.hisAnnouncement"
+    )
+    disclosure = _wrap(
+        _take(sched_f, "query_disclosure_schedule"), fallback_source="disclosure.schedule"
+    )
+
     if snap_row and isinstance(financials.get("data"), dict):
         fd = dict(financials["data"])
         changed = False
@@ -481,21 +728,6 @@ async def build_overview(
                 changed = True
         if changed:
             financials = {**financials, "data": fd, "ok": True}
-
-    try:
-        card_items = await cards_mem.list_cards(symbol=sym, limit=20)
-        cards_err = None
-    except Exception as exc:  # noqa: BLE001
-        card_items = []
-        cards_err = str(exc)
-
-    try:
-        cases_payload = await case_svc.list_cases(symbol=sym, limit=20)
-        case_items = cases_payload.get("items") or cases_payload.get("cases") or []
-        cases_err = None
-    except Exception as exc:  # noqa: BLE001
-        case_items = []
-        cases_err = str(exc)
 
     name = None
     if isinstance(quote.get("data"), dict):
@@ -508,25 +740,66 @@ async def build_overview(
     if not industry and isinstance(quote.get("data"), dict):
         industry = quote["data"].get("industry")
 
-    graph_nodes: list[dict[str, Any]] = []
-    graph_edges: list[dict[str, Any]] = []
-    graph_err = None
-    # Structural industry edge from snapshot; do not dump global overview on miss
-    try:
-        kg.ensure_stock_graph(sym, name=str(name) if name else None, industry=str(industry) if industry else None)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("ensure_stock_graph soft-fail: %s", exc)
-    # Stock-page graph = 行业/供应链 only (not MENTIONED_IN co-occurrence noise)
-    structural_rels = ["BELONGS_TO", "SUPPLIES", "HOLDS"]
-    try:
-        nb = kg.neighborhood(f"公司_{sym}", rel_filter=structural_rels, limit=40)
-        graph_nodes = list(nb.get("nodes") or [])
-        graph_edges = list(nb.get("edges") or [])
-        # Drop the seed company itself from badge list if alone
-        if len(graph_nodes) == 1 and not graph_edges:
-            graph_nodes = []
-    except Exception as exc:  # noqa: BLE001
-        graph_err = str(exc)
+    # Phase B: cards / cases / boards / tags / graph in parallel
+    async def _cards() -> tuple[list[Any], str | None]:
+        try:
+            return await cards_mem.list_cards(symbol=sym, limit=20), None
+        except Exception as exc:  # noqa: BLE001
+            return [], str(exc)
+
+    async def _cases() -> tuple[list[Any], str | None]:
+        try:
+            cases_payload = await case_svc.list_cases(symbol=sym, limit=20)
+            items = cases_payload.get("items") or cases_payload.get("cases") or []
+            return list(items), None
+        except Exception as exc:  # noqa: BLE001
+            return [], str(exc)
+
+    async def _classification() -> dict[str, Any]:
+        out: dict[str, Any] = {"boards": [], "tags": [], "industry": industry}
+        try:
+            from server.market import boards as board_svc
+            from server.market import tags as tag_svc
+
+            boards, tags = await asyncio.gather(
+                board_svc.boards_for_symbol(sym),
+                tag_svc.tags_for_symbol(sym),
+            )
+            out["boards"] = boards
+            out["tags"] = tags
+        except Exception as cexc:  # noqa: BLE001
+            logger.info("classification soft-fail: %s", cexc)
+        return out
+
+    def _graph_sync() -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
+        try:
+            kg.ensure_stock_graph(
+                sym,
+                name=str(name) if name else None,
+                industry=str(industry) if industry else None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ensure_stock_graph soft-fail: %s", exc)
+        structural_rels = ["BELONGS_TO", "SUPPLIES", "HOLDS"]
+        try:
+            nb = kg.neighborhood(f"公司_{sym}", rel_filter=structural_rels, limit=40)
+            nodes = list(nb.get("nodes") or [])
+            edges = list(nb.get("edges") or [])
+            if len(nodes) == 1 and not edges:
+                nodes = []
+            return nodes, edges, None
+        except Exception as exc:  # noqa: BLE001
+            return [], [], str(exc)
+
+    (card_items, cards_err), (case_items, cases_err), classification, graph_pack = (
+        await asyncio.gather(
+            _cards(),
+            _cases(),
+            _classification(),
+            asyncio.to_thread(_graph_sync),
+        )
+    )
+    graph_nodes, graph_edges, graph_err = graph_pack
 
     news_items = []
     if isinstance(news.get("data"), dict):
@@ -535,7 +808,6 @@ async def build_overview(
     ann_items = []
     if isinstance(announcements.get("data"), dict):
         ann_items = list(announcements["data"].get("items") or [])
-    # Soft-fail: never block overview
     if announcements.get("source") == "announcement.unavailable" or announcements.get("ok") is False:
         announcements = {
             **announcements,
@@ -564,39 +836,13 @@ async def build_overview(
     else:
         disclosure = {**disclosure, "items": disclosure_items, "ok": True}
 
-    classification: dict[str, Any] = {"boards": [], "tags": [], "industry": industry}
-    try:
-        from server.market import boards as board_svc
-        from server.market import tags as tag_svc
-
-        classification["boards"] = await board_svc.boards_for_symbol(sym)
-        classification["tags"] = await tag_svc.tags_for_symbol(sym)
-    except Exception as cexc:  # noqa: BLE001
-        logger.info("classification soft-fail: %s", cexc)
-
     return {
         "symbol": sym,
         "name": name,
         "quote": quote,
         "classification": classification,
         "kline": kline,
-        "indicators": {
-            "ok": bool((series or {}).get("ok")),
-            "series": series,
-            "macd_point": _point_from_series(series, "macd", fallback_source="kline.macd"),
-            "kdj_point": _point_from_series(series, "kdj", fallback_source="kline.kdj"),
-            "bollinger_point": _point_from_series(
-                series, "bollinger", fallback_source="kline.bollinger"
-            ),
-            "rsi_point": _point_from_series(series, "rsi", fallback_source="kline.rsi"),
-            "cci_point": _point_from_series(series, "cci", fallback_source="kline.cci"),
-            "mom_point": _point_from_series(series, "mom", fallback_source="kline.mom"),
-            "wmsr_point": _point_from_series(series, "wmsr", fallback_source="kline.wmsr"),
-            "kst_point": _point_from_series(series, "kst", fallback_source="kline.kst"),
-            "unavailable_hint": None
-            if (series or {}).get("ok")
-            else (kline.get("error") or "指标依赖 K 线；K 线未就绪"),
-        },
+        "indicators": _indicators_block(kline),
         "financials": financials,
         "cards": {
             "ok": cards_err is None,
@@ -639,4 +885,5 @@ async def build_overview(
         "disclosure_schedule": disclosure,
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "elapsed_s": round(time.monotonic() - t0, 2),
+        "quote_mode": "snapshot" if use_snap_quote else "live",
     }

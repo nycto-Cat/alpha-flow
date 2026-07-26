@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from server.research.composite import PRED_KIND, spearman_ic
 from server.storage.db import get_session_factory
@@ -134,6 +134,70 @@ async def latest_predictions(*, limit: int = 40) -> dict[str, Any]:
     }
 
 
+def _build_diag_message(diag: dict[str, Any]) -> str | None:
+    n = int(diag.get("pred_cards") or 0)
+    judged = int(diag.get("judged") or 0)
+    no_price = int(diag.get("no_price") or 0)
+    unreviewed = int(diag.get("unreviewed") or 0)
+    bench_missing = bool(diag.get("bench_missing"))
+    if n == 0:
+        return "窗口内无预测卡片。等待 T+1 预测任务，或点「立即生成」。"
+    if judged == 0 and no_price > 0:
+        return (
+            f"{n} 张预测卡中 {no_price} 张因缺 target_date 收盘价未判定，"
+            "请先补齐收盘数据（stock_daily）后重新回检。"
+        )
+    if judged == 0 and unreviewed > 0:
+        return (
+            f"{n} 张预测卡中 {unreviewed} 张尚未回检（hit 未判定）。"
+            "请运行卡片回检任务或 POST /api/memory/cards/review。"
+        )
+    if judged == 0:
+        return f"{n} 张预测卡均无有效命中判定，请检查回检与收盘数据。"
+    if bench_missing:
+        return (
+            f"已判定 {judged}/{n} 张；沪深300（000300）日线不足，"
+            "累计超额曲线暂不可用。请执行：python scripts/backfill_stock_daily.py --indices"
+        )
+    return None
+
+
+def compute_prediction_diag(
+    pred_cards: list[AnalysisCard],
+    *,
+    hs300_rows: int,
+    bench_probe_ok: bool,
+) -> dict[str, Any]:
+    """Count judged / no_price / unreviewed for empty-state diagnostics."""
+    judged = 0
+    no_price = 0
+    unreviewed = 0
+    for c in pred_cards:
+        rr = c.review_result if isinstance(c.review_result, dict) else None
+        if not rr:
+            unreviewed += 1
+            continue
+        verdict = str(rr.get("verdict") or "")
+        hit = rr.get("hit")
+        if verdict == "no_price":
+            no_price += 1
+        elif hit in (True, False):
+            judged += 1
+        else:
+            unreviewed += 1
+    bench_missing = (hs300_rows < 60) or (not bench_probe_ok)
+    diag: dict[str, Any] = {
+        "pred_cards": len(pred_cards),
+        "judged": judged,
+        "no_price": no_price,
+        "unreviewed": unreviewed,
+        "bench_missing": bench_missing,
+        "hs300_rows": hs300_rows,
+    }
+    diag["message"] = _build_diag_message(diag)
+    return diag
+
+
 async def prediction_stats(*, days: int = 30) -> dict[str, Any]:
     """Near-term scoreboard for Research「预测战绩」panel."""
     days = max(5, min(int(days), 120))
@@ -149,6 +213,22 @@ async def prediction_stats(*, days: int = 30) -> dict[str, Any]:
             if (r.meta or {}).get("kind") == PRED_KIND
             and (_to_date((r.meta or {}).get("prediction_date")) or date.min) >= cutoff
         ]
+
+        hs300_rows = int(
+            (
+                await db.execute(
+                    select(func.count())
+                    .select_from(StockDaily)
+                    .where(StockDaily.symbol == "000300", StockDaily.close.is_not(None))
+                )
+            ).scalar_one()
+            or 0
+        )
+        # Probe: any recent 5-trading-day window should resolve if history is present
+        probe_end = date.today()
+        probe_start = probe_end - timedelta(days=14)
+        bench_probe = await _hs300_ret(db, probe_start, probe_end)
+        bench_probe_ok = bench_probe is not None
 
         # Daily aggregates
         by_day: dict[str, list[AnalysisCard]] = {}
@@ -243,6 +323,10 @@ async def prediction_stats(*, days: int = 30) -> dict[str, Any]:
                 mean_icir = float(m)
                 break
 
+        diag = compute_prediction_diag(
+            pred_cards, hs300_rows=hs300_rows, bench_probe_ok=bench_probe_ok
+        )
+
     return {
         "days": days,
         "overall_hit_rate": round(overall_rate, 4) if overall_rate is not None else None,
@@ -253,6 +337,7 @@ async def prediction_stats(*, days: int = 30) -> dict[str, Any]:
         "hit_curve": hit_curve,
         "ic_bars": [{"date": d["prediction_date"], "prediction_ic": d["prediction_ic"]} for d in daily],
         "excess_curve": excess_curve,
+        "diag": diag,
         "disclaimer": "多因子模型输出；模型预测仅供参考，不构成投资建议。",
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }

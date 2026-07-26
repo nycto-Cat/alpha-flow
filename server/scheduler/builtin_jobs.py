@@ -604,6 +604,7 @@ async def job_close_snapshot(job_id: str, **_kw: Any) -> dict[str, Any]:
         logger.info("instrument registry refresh soft-fail: %s", reg_exc)
     n = int(result.get("count") or 0)
     archived = int(result.get("archived") or 0)
+    archived_idx = int(result.get("archived_indices") or 0)
     td = result.get("trade_date") or "—"
     if not result.get("ok"):
         err = str(result.get("error") or "close snapshot failed")
@@ -619,7 +620,10 @@ async def job_close_snapshot(job_id: str, **_kw: Any) -> dict[str, Any]:
             body=f"【收盘快照失败】{err}",
             role_id="data_analyst",
         )
-    body = f"今日收盘快照 {n} 只（归档 stock_daily {archived} 行，交易日 {td}）"
+    body = (
+        f"今日收盘快照 {n} 只（归档 stock_daily 个股 {archived} 行"
+        f" + 指数 {archived_idx} 行，交易日 {td}）"
+    )
     return await publish_proactive(
         job_id=job_id,
         title="收盘快照",

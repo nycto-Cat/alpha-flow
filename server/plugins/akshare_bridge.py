@@ -726,8 +726,16 @@ def _row_float(row: Any, *keys: str, default: float | None = None) -> float | No
 # ========== Market tools ==========
 
 
-def query_quote(symbol: str | None = None, **_extra: Any) -> ToolResult:
-    """Realtime quote: EM push2 → Tencent gtimg → Sina hq (same chain as spot board)."""
+def query_quote(
+    symbol: str | None = None,
+    skip_week52: bool = False,
+    **_extra: Any,
+) -> ToolResult:
+    """Realtime quote: EM push2 → Tencent gtimg → Sina hq (same chain as spot board).
+
+    skip_week52: when True, omit nested 400d kline fetch for 52w high/low
+    (overview fills them from the parallel kline bars instead).
+    """
     from server.market.failover import SourceSpec, run_chain
     from server.market import instrument_registry as ireg
     from server.market import symbol_sources as ss
@@ -736,6 +744,8 @@ def query_quote(symbol: str | None = None, **_extra: Any) -> ToolResult:
     code_in, err = require_symbol(symbol, source="akshare.quote")
     if err is not None:
         return err
+    if _extra.get("skip_week52") is not None:
+        skip_week52 = bool(_extra.get("skip_week52"))
     try:
         resolved = ireg.resolve_stock(code_in)
     except ValueError as exc:
@@ -796,8 +806,12 @@ def query_quote(symbol: str | None = None, **_extra: Any) -> ToolResult:
             except Exception:  # noqa: BLE001
                 pass
 
-        # Fill 52w from local daily kline (~250 bars) when source omitted
-        if data.get("high_52w") is None or data.get("low_52w") is None:
+        # Fill 52w from local daily kline (~250 bars) when source omitted.
+        # Overview passes skip_week52=True to avoid a second full kline HTTP chain.
+        if (
+            not skip_week52
+            and (data.get("high_52w") is None or data.get("low_52w") is None)
+        ):
             try:
                 from server.market.kline_periods import week52_from_daily
 
@@ -817,6 +831,11 @@ def query_quote(symbol: str | None = None, **_extra: Any) -> ToolResult:
             except Exception:  # noqa: BLE001
                 missing["high_52w"] = "本地日K不足或拉取失败，无法计算52周最高"
                 missing["low_52w"] = "本地日K不足或拉取失败，无法计算52周最低"
+        elif skip_week52:
+            if data.get("high_52w") is None:
+                missing["high_52w"] = "由概览K线补齐52周最高"
+            if data.get("low_52w") is None:
+                missing["low_52w"] = "由概览K线补齐52周最低"
         if data.get("ps_ttm") is None:
             missing["ps_ttm"] = "市销率需营收TTM，当前未接入业绩口径"
         if tag.startswith("sina"):

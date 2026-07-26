@@ -114,7 +114,8 @@ def weekday_trading_days_behind(asof: datetime, last_close: datetime) -> int:
 
 def format_close_badge(close: datetime | None = None) -> str:
     close = close or last_trading_close()
-    return f"最近收盘 {_to_cn(close).strftime('%m-%d %H:%M')}"
+    # Include calendar date — clock-only is ambiguous after multi-day outages
+    return f"最近收盘 {_to_cn(close).strftime('%Y-%m-%d %H:%M')}"
 
 
 def format_cn_datetime(

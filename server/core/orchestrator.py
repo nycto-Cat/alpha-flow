@@ -46,6 +46,12 @@ PLAN_JSON_HINT = """只输出 JSON：
 多标的对比/并排行情必须安排 data_analyst + tool=batch_query_quote，arguments.symbols 为代码列表。
 大盘/指数（上证、深证、创业板、科创、沪深300 等）必须安排 data_analyst + tool=query_index，arguments.code 为指数代码（如上证 000001、创业板 399006）。
 科技/AI/半导体/软件等主题若未给出具体代码：先 screen_stocks（可带 industry）再 batch_query_quote；禁止虚构单一代码敷衍。
+资金流向类意图路由（优先级高于 query_quote 泛查）：
+- 「资金在流向哪里/哪个板块资金流入/流出最多」→ capital_flow_rank(scope=industry 或 board, days=1|3|5|10)
+- 「是板块轮动还是资金离场/场外资金」→ market_capital_trend + capital_rotation(mode=snapshot)
+- 「某只股票资金流入流出/主力动向」→ query_capital_flow(scope=stock)
+- 「价涨资出/量价背离/吸筹/派发迹象」→ query_flow_divergence
+引用资金流数据必须保留工具返回的口径标注（真实|量价估算）。禁止仅用 query_quote 回答资金流向类问题。
 示例中的代码仅为格式演示，arguments.symbol 必须取用户问题中的实际标的；无明确标的时禁止虚构代码填充。
 无明确个股代码时，禁止默认只查任一固定股票。
 """ + TOOL_NAME_HARD_RULE
@@ -371,6 +377,238 @@ def _plan_covers_index_theme(steps: list[OrchStep], task: str) -> bool:
     return True
 
 
+_CF_TOOLS = frozenset(
+    {
+        "capital_flow_rank",
+        "market_capital_trend",
+        "capital_rotation",
+        "query_capital_flow",
+        "query_flow_divergence",
+    }
+)
+
+
+def _parse_capital_flow_days(task: str) -> int:
+    t = task or ""
+    if any(h in t for h in ("今日", "当天", "今天", "日内")):
+        return 1
+    if any(h in t for h in ("近3日", "最近3日", "三天", "3天", "3日")):
+        return 3
+    if any(h in t for h in ("近10日", "最近10日", "十天", "10天", "10日")):
+        return 10
+    if any(h in t for h in ("一周", "近一周", "最近一周", "7天", "七天", "周内")):
+        return 5
+    if any(h in t for h in ("近5日", "最近5日", "五天", "5天", "5日")):
+        return 5
+    return 5
+
+
+def _detect_capital_flow_intent(task: str) -> dict[str, Any] | None:
+    """Classify capital-flow routing intent; None if not a capital-flow question."""
+    t = task or ""
+    tl = t.lower()
+    divergence_hints = (
+        "价涨资出",
+        "价跌资进",
+        "量价背离",
+        "量能背离",
+        "吸筹",
+        "派发",
+        "出货迹象",
+        "背离信号",
+    )
+    stock_flow_hints = (
+        "资金流入",
+        "资金流出",
+        "主力资金",
+        "主力动向",
+        "净流入",
+        "净流出",
+        "资金动向",
+    )
+    rank_hints = (
+        "资金在流向",
+        "资金流向哪里",
+        "流向哪里",
+        "流入哪些",
+        "流出哪些",
+        "流入最多",
+        "流出最多",
+        "哪个板块资金",
+        "哪些行业",
+        "行业资金",
+        "板块资金",
+        "资金排行",
+        "资金排名",
+    )
+    rotation_hints = (
+        "板块轮动",
+        "轮动还是",
+        "是轮动",
+        "资金离场",
+        "场外资金",
+        "离场还是",
+        "还是离场",
+        "资金搬家",
+    )
+    generic_flow = any(
+        h in t
+        for h in (
+            "资金流向",
+            "资金流",
+            "主力净",
+            "北向",
+            "南向",
+            "capital_flow",
+            "money flow",
+        )
+    ) or "capital_flow" in tl
+
+    need_divergence = any(h in t for h in divergence_hints)
+    need_rotation = any(h in t for h in rotation_hints)
+    need_rank = any(h in t for h in rank_hints) or (
+        generic_flow
+        and any(h in t for h in ("行业", "板块", "流入", "流出", "哪里", "哪些"))
+        and not need_divergence
+    )
+    symbols = _extract_symbols(t)
+    need_stock = bool(symbols) and (
+        any(h in t for h in stock_flow_hints) or (generic_flow and bool(symbols))
+    )
+
+    if not (need_divergence or need_rotation or need_rank or need_stock or generic_flow):
+        return None
+    # Bare 「资金流向」with a symbol → stock; without → rank+rotation snapshot
+    if generic_flow and not (need_divergence or need_rotation or need_rank or need_stock):
+        if symbols:
+            need_stock = True
+        else:
+            need_rank = True
+
+    scope = "board" if ("板块" in t and "行业" not in t) else "industry"
+    return {
+        "need_rank": need_rank,
+        "need_rotation": need_rotation,
+        "need_stock": need_stock,
+        "need_divergence": need_divergence,
+        "days": _parse_capital_flow_days(t),
+        "scope": scope,
+        "symbol": symbols[0] if symbols else None,
+    }
+
+
+def _plan_covers_capital_flow(steps: list[OrchStep], task: str) -> bool:
+    intent = _detect_capital_flow_intent(task)
+    if not intent:
+        return True
+    tools = {s.tool for s in steps if s.tool}
+    if not (tools & _CF_TOOLS):
+        return False
+    # Forbid answering capital-flow with quote-only plans
+    non_cf = tools - _CF_TOOLS
+    if tools & {"query_quote", "batch_query_quote"} and not (tools & _CF_TOOLS):
+        return False
+    if non_cf and not (tools & _CF_TOOLS):
+        return False
+    if intent.get("need_rank") and "capital_flow_rank" not in tools:
+        return False
+    if intent.get("need_rotation") and not (
+        tools & {"market_capital_trend", "capital_rotation"}
+    ):
+        return False
+    if intent.get("need_stock") and "query_capital_flow" not in tools:
+        return False
+    if intent.get("need_divergence") and "query_flow_divergence" not in tools:
+        return False
+    return True
+
+
+def _capital_flow_default_plan(task: str) -> list[OrchStep] | None:
+    intent = _detect_capital_flow_intent(task)
+    if not intent:
+        return None
+    days = int(intent["days"])
+    steps: list[OrchStep] = []
+    sid = 1
+    if intent.get("need_rank"):
+        steps.append(
+            OrchStep(
+                sid,
+                "行业/板块资金流入流出排行",
+                "data_analyst",
+                "capital_flow_rank",
+                {"scope": intent.get("scope") or "industry", "days": days, "top_n": 10},
+            )
+        )
+        sid += 1
+    if intent.get("need_rotation"):
+        steps.append(
+            OrchStep(
+                sid,
+                "场内外资金趋势",
+                "data_analyst",
+                "market_capital_trend",
+                {"days": days},
+            )
+        )
+        sid += 1
+        if sid <= 6:
+            steps.append(
+                OrchStep(
+                    sid,
+                    "板块轮动快照",
+                    "data_analyst",
+                    "capital_rotation",
+                    {"mode": "snapshot", "days": days},
+                )
+            )
+            sid += 1
+    if intent.get("need_stock") and sid <= 6:
+        sym = intent.get("symbol")
+        if not sym:
+            return _clarify_symbol_plan()
+        steps.append(
+            OrchStep(
+                sid,
+                f"个股资金流（{sym}）",
+                "data_analyst",
+                "query_capital_flow",
+                {"scope": "stock", "key": sym, "days": days},
+            )
+        )
+        sid += 1
+    if intent.get("need_divergence") and sid <= 6:
+        steps.append(
+            OrchStep(
+                sid,
+                "量价/量能背离扫描",
+                "data_analyst",
+                "query_flow_divergence",
+                {"days": min(days, 5), "top_n": 20},
+            )
+        )
+        sid += 1
+    # Generic flow with neither flag resolved above
+    if not steps:
+        steps = [
+            OrchStep(
+                1,
+                "行业资金流入流出排行",
+                "data_analyst",
+                "capital_flow_rank",
+                {"scope": "industry", "days": days, "top_n": 10},
+            ),
+            OrchStep(
+                2,
+                "场内外资金趋势",
+                "data_analyst",
+                "market_capital_trend",
+                {"days": days},
+            ),
+        ]
+    return steps[:6]
+
+
 def _clarify_symbol_plan() -> list[OrchStep]:
     return [
         OrchStep(
@@ -484,6 +722,11 @@ def _default_plan(task: str) -> list[OrchStep]:
     symbol = symbols[0] if symbols else None
     indices = _guess_indices(task)
     theme = _guess_theme(task)
+
+    # Capital-flow intents beat quote/screen generics (「行业资金」≠ screen_stocks)
+    cf_plan = _capital_flow_default_plan(task)
+    if cf_plan is not None:
+        return cf_plan
 
     # Market index + optional theme (科技/AI) — before single-stock path
     if indices or theme:
@@ -825,18 +1068,32 @@ async def run_orchestrator(
         except ModelProviderError:
             steps = _default_plan(task)
 
-        # Heuristic override: reject moutai-only / incomplete index-theme plans
-        if not _plan_covers_index_theme(steps, task):
+        # Heuristic override: reject moutai-only / incomplete index-theme / bad capital-flow plans
+        cf_intent = _detect_capital_flow_intent(task)
+        if not _plan_covers_index_theme(steps, task) or not _plan_covers_capital_flow(steps, task):
             steps = _default_plan(task)
-            tip = (
-                "已按主题/广度意图改用筛选或关注池计划（避免默认单标的）。\n"
-                if (_guess_indices(task) or _guess_theme(task))
-                else "已拦截仅查固定单标的的计划，改用更合理默认步骤。\n"
-            )
-            if not _extract_symbols(task) and not (_guess_indices(task) or _guess_theme(task)):
+            if cf_intent and not _plan_covers_capital_flow(
+                # recompute cover on replaced plan (should pass)
+                steps,
+                task,
+            ):
+                tip = "已按资金流向意图改用 capital_flow 工具计划（禁止仅用行情泛查）。\n"
+            elif cf_intent:
+                tip = "已按资金流向意图改用 capital_flow_rank / market_capital_trend 等工具计划。\n"
+            elif _guess_indices(task) or _guess_theme(task):
+                tip = "已按主题/广度意图改用筛选或关注池计划（避免默认单标的）。\n"
+            else:
+                tip = "已拦截仅查固定单标的的计划，改用更合理默认步骤。\n"
+            if (
+                not cf_intent
+                and not _extract_symbols(task)
+                and not (_guess_indices(task) or _guess_theme(task))
+            ):
                 tip = f"{NO_SYMBOL_HINT}\n"
             yield se.token_event(sid, sm.id, tip, phase="plan")
-        elif not _extract_symbols(task) and not (_guess_indices(task) or _guess_theme(task)):
+        elif not _extract_symbols(task) and not (
+            _guess_indices(task) or _guess_theme(task) or cf_intent
+        ):
             # Clarification path already in plan, still surface the hint
             if all(not s.tool for s in steps):
                 yield se.token_event(sid, sm.id, f"{NO_SYMBOL_HINT}\n", phase="plan")
@@ -866,7 +1123,9 @@ async def run_orchestrator(
                 steps = _parse_plan(plan_data2, task)
             except ModelProviderError:
                 steps = _default_plan(task)
-            if not _plan_covers_index_theme(steps, task):
+            if not _plan_covers_index_theme(steps, task) or not _plan_covers_capital_flow(
+                steps, task
+            ):
                 steps = _default_plan(task)
             # Second pass: still-illegal → mark failed (no silent skip)
             for iss in validate_plan_tools(steps):

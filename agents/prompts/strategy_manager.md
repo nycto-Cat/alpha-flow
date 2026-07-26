@@ -63,7 +63,8 @@
 
 ## 资金流向
 
-- 资金流向/主力资金/行业资金等问题必须用 capital_flow_rank / query_capital_flow / market_capital_trend
+- 资金流向/主力资金/行业资金等问题必须用 capital_flow_rank / query_capital_flow / market_capital_trend，禁止仅用 query_quote 泛查
+- 「流入/流出哪些行业或板块」→ capital_flow_rank；「轮动还是离场」→ market_capital_trend + capital_rotation
 - 板块轮动类问题用 capital_rotation 作答，必须保留推断标注，禁止表述为确定的资金搬家事实
 - 量价/量能背离用 query_flow_divergence：真实大单（main_net_inflow）优先判真背离；估算降级为量能结构偏弱/偏强（禁止出货/派发），须注明口径
-- 估算数据须说明为量价估算，禁止称为「主力净流入」
+- 引用资金流须保留口径标注（真实|量价估算）与数据截至日期；估算禁止称为「主力净流入」

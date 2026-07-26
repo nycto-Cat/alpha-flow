@@ -582,6 +582,31 @@ async def review_due_cards(
                 }
                 skipped_price += 1
                 continue
+            # T+1: on_or_before(target) must not collapse to the prediction-day bar,
+            # otherwise pct_change=0 masquerades as neutral_unverified instead of no_price.
+            if is_t1 and rd <= baseline_date:
+                card.review_result = {
+                    "hit": None,
+                    "verdict": "no_price",
+                    "reason": (
+                        f"缺 target_date 收盘价（需要晚于 {baseline_date} 的 EOD，"
+                        f"stock_daily 在 {due_d} 及之前仅有 {rd}）"
+                    ),
+                    "baseline_price": baseline_price,
+                    "baseline_date": baseline_date.isoformat(),
+                    "baseline_source": baseline_source,
+                    "review_date": due_d.isoformat(),
+                    "reviewed_at": now.isoformat(),
+                    "note": "无 target_date 收盘价，跳过命中判定",
+                    "horizon": 1,
+                    "prediction_date": meta.get("prediction_date"),
+                    "target_date": meta.get("target_date"),
+                    "side": meta.get("side"),
+                }
+                if meta.get("score") is not None:
+                    card.review_result["prediction_score"] = float(meta["score"])
+                skipped_price += 1
+                continue
 
             rr = rev.build_review_result(
                 view=str(card.view or "关注"),

@@ -128,13 +128,20 @@ async def api_stock_overview(
         "day",
         description="day|week|month|quarter|year|minute|minute5d",
     ),
+    sections: str = Query(
+        "full",
+        description="full=全景；kline=仅K线+指标（周期切换用，避免重拉行情/新闻）",
+    ),
 ) -> dict[str, Any]:
     """Aggregate quote / kline / indicators / financials / cards / cases / graph / news."""
     if not symbol or symbol in ("industries", "refresh", "trade-dates", "refresh-status"):
         raise HTTPException(404, "not found")
     try:
         return await overview_svc.build_overview(
-            symbol, kline_source=kline_source, kline_period=kline_period
+            symbol,
+            kline_source=kline_source,
+            kline_period=kline_period,
+            sections=sections,
         )
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(500, f"overview failed: {exc}") from exc

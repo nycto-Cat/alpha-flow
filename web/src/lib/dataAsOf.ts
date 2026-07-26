@@ -68,6 +68,27 @@ export function formatCnClock(
   return `${hh}:${mi}:${ss}`;
 }
 
+/**
+ * China-local date+time for EOD / off-session badges.
+ * Must include the calendar date — clock-only (15:00:00) is ambiguous when
+ * the board snapshot may lag multiple trading days after maintenance.
+ */
+export function formatCnDateTime(
+  value: string | Date | null | undefined,
+  empty = "—",
+): string {
+  if (value == null || value === "") return empty;
+  const d = typeof value === "string" ? new Date(value) : value;
+  if (Number.isNaN(d.getTime())) {
+    const s = String(value);
+    const m = s.match(/(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2})(?::(\d{2}))?/);
+    if (m) return `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}:${m[6] || "00"}`;
+    return empty;
+  }
+  const { yyyy, mm, dd, hh, mi, ss } = partsInChina(d);
+  return `${yyyy}-${mm}-${dd} ${hh}:${mi}:${ss}`;
+}
+
 export function isDemoSource(source: string | null | undefined): boolean {
   return Boolean(source && String(source).startsWith("alphaflow.demo."));
 }

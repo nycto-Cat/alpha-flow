@@ -13,7 +13,7 @@ import {
   TR,
 } from "../components/ui";
 import { CapitalFlowPanel } from "../components/CapitalFlowPanel";
-import { formatCnClock, formatDataAsOf } from "../lib/dataAsOf";
+import { formatCnDateTime, formatDataAsOf } from "../lib/dataAsOf";
 
 type StockRow = {
   symbol: string;
@@ -615,9 +615,10 @@ export function StocksPage() {
   const pages = Math.max(1, Math.ceil(total / size));
   const asofBadge = (() => {
     if (!meta.snapshot_time) return "数据截至 —";
-    const clock = formatCnClock(meta.snapshot_time);
-    if (clock === "—") return formatDataAsOf(meta.snapshot_time).replace(/^截至/, "数据截至");
-    return `数据截至 ${clock}`;
+    // 必须带日期：维护停更多日后仅显示 15:00:00 无法判断是哪一交易日
+    const stamp = formatCnDateTime(meta.snapshot_time);
+    if (stamp === "—") return formatDataAsOf(meta.snapshot_time).replace(/^截至/, "数据截至");
+    return `数据截至 ${stamp}`;
   })();
   const sourceBadge = (() => {
     const s = meta.source || "";

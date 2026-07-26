@@ -360,6 +360,19 @@ async def refresh_snapshots(
                     asof_cn = asof.astimezone(CN_TZ)
                 td = asof_cn.date()
             archived = await archive_rows_to_daily(rows, trade_date=td)
+            # Index EOD into stock_daily (HS300 bench etc.) — dedicated index APIs only
+            try:
+                from server.market.index_daily import archive_indices_for_date
+
+                idx_res = await archive_indices_for_date(td)
+                archived_indices = int(idx_res.get("archived") or 0)
+            except Exception as idx_exc:  # noqa: BLE001
+                logger.warning("index daily archive soft-fail: %s", idx_exc)
+                archived_indices = 0
+                idx_res = {"ok": False, "error": str(idx_exc)}
+        else:
+            archived_indices = 0
+            idx_res = {}
 
         _last_refresh_mono = time.monotonic()
         _clear_refresh_error()
@@ -371,9 +384,10 @@ async def refresh_snapshots(
         elapsed = time.monotonic() - t0
         _sched_event(
             "INFO",
-            "snapshot refresh success count=%d archive=%d trade_date=%s source=%s elapsed=%.1fs",
+            "snapshot refresh success count=%d archive=%d indices=%d trade_date=%s source=%s elapsed=%.1fs",
             len(rows),
             archived,
+            archived_indices,
             td.isoformat() if td else None,
             board_source,
             elapsed,
@@ -382,6 +396,8 @@ async def refresh_snapshots(
             "ok": True,
             "count": len(rows),
             "archived": archived,
+            "archived_indices": archived_indices,
+            "indices": idx_res,
             "trade_date": td.isoformat() if td else None,
             "snapshot_time": asof.isoformat(),
             "source": SOURCE_CLOSE if archive_daily else board_source,

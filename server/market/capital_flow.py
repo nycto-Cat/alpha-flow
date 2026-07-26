@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -943,8 +944,16 @@ def _validate_range(start: date, end: date) -> None:
         raise ValueError(f"date range exceeds {MAX_RANGE_DAYS} days")
 
 
+_real_since_cache: tuple[float, str | None] | None = None
+_REAL_SINCE_TTL_S = 3600.0
+
+
 async def resolve_real_since() -> str | None:
-    """Earliest trade_date with a real fund-flow method (THS/EM)."""
+    """Earliest trade_date with a real fund-flow method (THS/EM). Cached 1h."""
+    global _real_since_cache
+    now = time.monotonic()
+    if _real_since_cache is not None and now - _real_since_cache[0] < _REAL_SINCE_TTL_S:
+        return _real_since_cache[1]
     factory = get_session_factory()
     async with factory() as db:
         d = (
@@ -954,7 +963,9 @@ async def resolve_real_since() -> str | None:
                 )
             )
         ).scalar_one_or_none()
-    return d.isoformat() if d else None
+    val = d.isoformat() if d else None
+    _real_since_cache = (now, val)
+    return val
 
 
 def stock_flow_summary(rows: list[CapitalFlow]) -> dict[str, Any]:

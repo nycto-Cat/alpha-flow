@@ -2,7 +2,7 @@
  * Stock panorama — /stock/:symbol
  * Aggregates quote, kline+MA, MACD/KDJ/BOLL, financials, cards, cases, graph, news.
  */
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import ReactECharts from "echarts-for-react";
 import { MinuteChart } from "../components/charts/MinuteChart";
@@ -340,6 +340,7 @@ export function StockPage() {
       const qs = new URLSearchParams({
         kline_source: klineSource,
         kline_period: klinePeriod,
+        sections: "full",
       });
       const res = await fetch(
         `/api/stocks/${encodeURIComponent(symbol)}/overview?${qs.toString()}`,
@@ -353,9 +354,50 @@ export function StockPage() {
     }
   }, [symbol, klineSource, klinePeriod]);
 
+  // Full panorama only when symbol changes (period/source handled by loadKline)
   useEffect(() => {
     void load();
-  }, [load]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentional: symbol-only full reload
+  }, [symbol]);
+
+  const loadKline = useCallback(async () => {
+    if (!symbol) return;
+    try {
+      const qs = new URLSearchParams({
+        kline_source: klineSource,
+        kline_period: klinePeriod,
+        sections: "kline",
+      });
+      const res = await fetch(
+        `/api/stocks/${encodeURIComponent(symbol)}/overview?${qs.toString()}`,
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as Partial<Overview>;
+      setOv((prev) =>
+        prev
+          ? {
+              ...prev,
+              kline: data.kline ?? prev.kline,
+              indicators: data.indicators ?? prev.indicators,
+            }
+          : prev,
+      );
+    } catch {
+      /* soft-fail: keep previous chart */
+    }
+  }, [symbol, klineSource, klinePeriod]);
+
+  const klineSkipFirst = useRef(true);
+  useEffect(() => {
+    klineSkipFirst.current = true;
+  }, [symbol]);
+  useEffect(() => {
+    if (klineSkipFirst.current) {
+      klineSkipFirst.current = false;
+      return;
+    }
+    void loadKline();
+  }, [loadKline]);
 
   useEffect(() => {
     void loadWatchStatus();
