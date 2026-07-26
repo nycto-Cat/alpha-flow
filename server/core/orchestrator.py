@@ -34,7 +34,7 @@ from server.core.model_provider import ModelProvider, ModelProviderError
 from server.core.roles import RoleDef, get_role, load_roles
 from server.core.stream import StreamEvent
 from server.core.tools import ToolResult, run_tool, summarize_for_llm
-from server.memory.retriever import format_context_for_llm
+from server.memory.retriever import extract_injected_card_ids, format_context_for_llm
 from server.research import cases as case_svc
 
 DemoMode = Literal["fabricate_numbers", "missing_evidence"] | None
@@ -1032,10 +1032,13 @@ async def run_orchestrator(
 
     try:
         memory_ctx = ""
+        context_card_ids: list[str] = []
         try:
             memory_ctx = await format_context_for_llm(task, top_k=6)
+            context_card_ids = extract_injected_card_ids(memory_ctx)
         except Exception:  # noqa: BLE001
             memory_ctx = ""
+            context_card_ids = []
 
         # ---- Plan (with catalog + validate + one replan) ----
         yield se.token_event(sid, sm.id, "正在拆解执行计划…\n", phase="plan")
@@ -1334,6 +1337,7 @@ async def run_orchestrator(
                 evidence_card_ids=evidence_ids,
                 backtest_id=backtest_id,
                 factor_evaluation_ids=factor_evaluation_ids,
+                allowed_context_card_ids=context_card_ids,
                 settings=settings,
                 provider=provider,
                 skip_llm=(demo is not None),  # keep demos deterministic
@@ -1346,6 +1350,7 @@ async def run_orchestrator(
                     evidence_card_ids=evidence_ids,
                     backtest_id=backtest_id,
                     factor_evaluation_ids=factor_evaluation_ids,
+                    allowed_context_card_ids=context_card_ids,
                     settings=settings,
                     provider=provider,
                     skip_llm=True,
@@ -1391,6 +1396,7 @@ async def run_orchestrator(
                 tool_results,
                 evidence_ids,
                 demo=demo,
+                context_card_ids=context_card_ids,
             )
             if demo is None and check_numbers(final_text, tool_results):
                 final_text = _deterministic_draft(task, tool_results)
@@ -1614,11 +1620,27 @@ async def _rewrite_draft(
     evidence_ids: list[str],
     *,
     demo: DemoMode,
+    context_card_ids: list[str] | None = None,
 ) -> str:
     tool_blob = "\n".join(summarize_for_llm(t) for t in tool_results)
     hint = ""
-    if evidence_ids:
+    legal_ids = list(dict.fromkeys([*(context_card_ids or []), *(evidence_ids or [])]))
+    if legal_ids:
+        hint = f"可引用证据卡片 ID：{', '.join(legal_ids)}。"
+    elif evidence_ids:
         hint = f"可引用证据卡片 ID：{', '.join(evidence_ids)}。"
+    if any(i.code == "citation_check" for i in (gate.issues or [])):
+        if legal_ids:
+            hint += (
+                " citation_check 拦截：删除编造的 32 位卡片 ID，"
+                f"仅保留本轮合法 ID（{', '.join(legal_ids)}），"
+                "或改用 [来源, 时间] 格式且不写卡片ID。"
+            )
+        else:
+            hint += (
+                " citation_check 拦截：本轮上下文无合法卡片 ID，"
+                "禁止输出任何 32 位 hex 卡片 ID，改用 [来源, 时间] 格式。"
+            )
     if demo == "fabricate_numbers":
         hint += " 删除任何未在工具中出现的数字（含 99999）。"
     if demo == "missing_evidence":
@@ -1648,6 +1670,9 @@ async def _rewrite_draft(
         for issue in gate.issues:
             if issue.code == "number_check" and "99999" in out:
                 out = out.replace("99999.0", "").replace("99999", "")
+            if issue.code == "citation_check":
+                # Strip bare 32-hex tokens so rewrite can recover without LLM
+                out = re.sub(r"\b[0-9a-fA-F]{32}\b", "", out)
     return out
 
 

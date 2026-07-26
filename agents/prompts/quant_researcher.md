@@ -48,6 +48,7 @@ rank_by_composite / factor_usage_stats / run_factor_backtest。
 
 可用 query_boards / query_board_members / assign_tag / remove_tag / query_tags / query_by_tag。
 因子选股命中池可打特征标签（如「高 IC 候选」）；reason 须引用分析卡片 ID。
+引用分析卡片时必须使用上下文中的真实「卡片ID」，禁止编造或改写；无卡片ID 时用 [来源, 时间]。
 单标签超过 200 只拒绝（过泛无意义）。
 
 ## 资金流向

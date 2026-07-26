@@ -70,6 +70,7 @@ class GateResult:
     issues: list[GateIssue] = field(default_factory=list)
     sanitized_text: str = ""
     risk_officer: dict[str, Any] = field(default_factory=dict)
+    verified_card_ids: list[str] = field(default_factory=list)
 
     @property
     def reason(self) -> str:
@@ -79,6 +80,74 @@ class GateResult:
         if not hard:
             return "PASS"
         return "；".join(f"[{i.code}] {i.message}" for i in hard)
+
+
+_CARD_HEX_RE = re.compile(r"\b([0-9a-fA-F]{32})\b")
+_CARD_ID_LABEL_RE = re.compile(r"卡片ID[:：]\s*([0-9a-fA-F]{8,64})", re.IGNORECASE)
+
+
+def extract_cited_card_ids(text: str) -> list[str]:
+    """Collect 32-hex IDs and 「卡片ID:…」 references from model output."""
+    found: list[str] = []
+    for m in _CARD_ID_LABEL_RE.finditer(text or ""):
+        hex_only = re.sub(r"[^0-9a-f]", "", m.group(1).lower())
+        if len(hex_only) < 32:
+            continue
+        cid = hex_only[:32]
+        if cid not in found:
+            found.append(cid)
+    for m in _CARD_HEX_RE.finditer(text or ""):
+        cid = m.group(1).lower()
+        if cid not in found:
+            found.append(cid)
+    return found
+
+
+async def check_citations(
+    text: str,
+    *,
+    allowed_context_ids: list[str] | None = None,
+) -> tuple[list[GateIssue], list[str]]:
+    """Validate cited analysis-card IDs exist in DB (anti-fabrication).
+
+    Returns (issues, verified_ids). Fabricated IDs → veto (rewrite-recoverable).
+    """
+    cited = extract_cited_card_ids(text)
+    if not cited:
+        return [], []
+
+    from sqlalchemy import select
+
+    from server.storage.db import get_session_factory
+    from server.storage.models import AnalysisCard
+
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(select(AnalysisCard.id).where(AnalysisCard.id.in_(cited)))
+        ).scalars().all()
+    existing = {str(r).lower() for r in rows}
+    verified = [c for c in cited if c in existing]
+    missing = [c for c in cited if c not in existing]
+
+    issues: list[GateIssue] = []
+    allow = {str(x).lower() for x in (allowed_context_ids or []) if x}
+    for cid in missing:
+        hint = ""
+        if allow:
+            short = ", ".join(x[:8] for x in sorted(allow)[:12])
+            hint = f"；本轮上下文合法 ID 前缀：{short}"
+        issues.append(
+            GateIssue(
+                code="citation_check",
+                message=(
+                    f"引用不存在的证据卡片 `{cid[:8]}`，疑似编造；"
+                    f"请仅引用上下文中给出的真实卡片ID{hint}"
+                ),
+                severity="veto",
+            )
+        )
+    return issues, verified
 
 
 def _mask_non_claim_noise(text: str) -> str:
@@ -405,6 +474,7 @@ async def run_risk_gate(
     evidence_card_ids: list[str] | None = None,
     backtest_id: str | None = None,
     factor_evaluation_ids: list[str] | None = None,
+    allowed_context_card_ids: list[str] | None = None,
     settings: Settings | None = None,
     provider: ModelProvider | None = None,
     skip_llm: bool = False,
@@ -423,6 +493,12 @@ async def run_risk_gate(
     issues.extend(check_zero_tool_evidence(text, tool_results))
     issues.extend(check_evidence_chain(text, evidence_card_ids=evidence_card_ids, backtest_id=backtest_id))
     issues.extend(check_factor_citation(text, factor_evaluation_ids=factor_evaluation_ids))
+    cite_issues, verified_card_ids = await check_citations(
+        text,
+        allowed_context_ids=list(allowed_context_card_ids or [])
+        + list(evidence_card_ids or []),
+    )
+    issues.extend(cite_issues)
     wording_issues, sanitized = check_banned_phrases(text)
     issues.extend(wording_issues)
 
@@ -432,7 +508,12 @@ async def run_risk_gate(
             "risk_gate veto: %s",
             "; ".join(f"{x.code}:{x.message}" for x in hard[:5]),
         )
-        return GateResult(decision="veto", issues=issues, sanitized_text=sanitized)
+        return GateResult(
+            decision="veto",
+            issues=issues,
+            sanitized_text=sanitized,
+            verified_card_ids=verified_card_ids,
+        )
 
     officer: dict[str, Any] = {"decision": "PASS", "reason": "skipped"}
     if not skip_llm:
@@ -454,6 +535,7 @@ async def run_risk_gate(
                 issues=issues,
                 sanitized_text=sanitized,
                 risk_officer=officer,
+                verified_card_ids=verified_card_ids,
             )
 
     # Annotate true stale only (session-close asof_close is info → gray badge, not yellow)
@@ -470,4 +552,5 @@ async def run_risk_gate(
         issues=issues,
         sanitized_text=sanitized,
         risk_officer=officer,
+        verified_card_ids=verified_card_ids,
     )

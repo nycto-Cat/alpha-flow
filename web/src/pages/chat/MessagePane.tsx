@@ -21,40 +21,55 @@ const STRATEGY_HINTS = ["策略回测", "回测年化", "组合建议", "仓位�
 
 const MSG_TOKEN_RE = /(#[A-Za-z]{0,2}\d{4,6}|\b[0-9a-f]{32}\b)/gi;
 
-/** Resolve 32-hex analysis card IDs to clickable chips when present in memory. */
+/** Resolve 32-hex analysis card IDs: verified → clickable title chip; missing → warn chip. */
 function CardIdChip({ id }: { id: string }) {
-  const [found, setFound] = useState<boolean | null>(null);
+  const [state, setState] = useState<"loading" | "found" | "missing">("loading");
+  const [title, setTitle] = useState<string>("");
   useEffect(() => {
     let cancelled = false;
     const norm = id.toLowerCase();
     void fetch(`/api/memory/cards?id=${encodeURIComponent(norm)}&limit=5`)
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(r.statusText))))
-      .then((data: { items?: Array<{ id?: string }> }) => {
+      .then((data: { items?: Array<{ id?: string; title?: string }> }) => {
         if (cancelled) return;
-        const items = data.items || [];
-        setFound(items.some((c) => String(c.id || "").toLowerCase() === norm));
+        const hit = (data.items || []).find(
+          (c) => String(c.id || "").toLowerCase() === norm,
+        );
+        if (hit) {
+          setTitle(String(hit.title || "").trim() || norm.slice(0, 8));
+          setState("found");
+        } else {
+          setState("missing");
+        }
       })
       .catch(() => {
-        if (!cancelled) setFound(false);
+        if (!cancelled) setState("missing");
       });
     return () => {
       cancelled = true;
     };
   }, [id]);
 
-  if (found === null) {
+  if (state === "loading") {
     return <span className="font-mono text-[12px] text-muted">{id.slice(0, 8)}…</span>;
   }
-  if (!found) {
-    return <span className="font-mono text-[12px]">{id}</span>;
+  if (state === "missing") {
+    return (
+      <Badge
+        tone="warn"
+        title="该引用可能为模型编造，已由风控门禁记录"
+      >
+        未验证卡片 {id.slice(0, 8)}（不存在）
+      </Badge>
+    );
   }
   return (
     <Link
       to={`/memory?card=${encodeURIComponent(id.toLowerCase())}`}
-      className="mx-0.5 inline-flex items-center rounded-[4px] border border-accent/40 bg-accent/10 px-1.5 py-0.5 font-mono text-[11px] text-accent hover:bg-accent/20"
+      className="mx-0.5 inline-flex items-center rounded-[4px] border border-accent/40 bg-accent/10 px-1.5 py-0.5 text-[11px] text-accent hover:bg-accent/20"
       title={`打开分析卡片 ${id}`}
     >
-      {id.slice(0, 8)}
+      {title}
     </Link>
   );
 }

@@ -175,25 +175,43 @@ async def retrieve(
         _add(h, float(h.get("score") or 0.4))
 
     ranked = sorted(fused.values(), key=lambda x: float(x.get("score") or 0), reverse=True)
-    # Force citation fields
+    # Force citation fields — analysis cards carry real card_id for anti-fabrication
     out: list[dict[str, Any]] = []
     for item in ranked[:top_k]:
-        out.append(
-            {
-                **item,
-                "citation": f"[{item.get('source')}, {item.get('data_asof')}]",
-            }
-        )
+        card_id = str(item.get("card_id") or "").strip().lower()
+        source = str(item.get("source") or "")
+        asof = item.get("data_asof")
+        channel = str(item.get("channel") or "")
+        if card_id and (channel == "card" or source.startswith("analysis_card:")):
+            citation = f"[{source}, {asof}, 卡片ID:{card_id}]"
+        else:
+            citation = f"[{source}, {asof}]"
+        out.append({**item, "citation": citation, "card_id": card_id or item.get("card_id")})
     return out
+
+
+_INJECTED_CARD_ID_RE = re.compile(r"卡片ID:([0-9a-fA-F]{32})")
+
+
+def extract_injected_card_ids(context: str) -> list[str]:
+    """Card IDs that were injected into LLM context (authoritative allow-list)."""
+    seen: list[str] = []
+    for m in _INJECTED_CARD_ID_RE.finditer(context or ""):
+        cid = m.group(1).lower()
+        if cid not in seen:
+            seen.append(cid)
+    return seen
 
 
 async def format_context_for_llm(query: str, *, top_k: int = 6) -> str:
     hits = await retrieve(query, top_k=top_k)
     if not hits:
         return ""
-    lines = ["【混合检索上下文（必须引用 source + data_asof）】"]
+    lines = [
+        "【混合检索上下文（必须引用 source + data_asof）】",
+        "引用分析卡片时必须使用上下文中给出的卡片ID，禁止编造或改写 ID；"
+        "无卡片ID的引用一律用 [来源, 时间] 格式。",
+    ]
     for i, h in enumerate(hits, 1):
-        lines.append(
-            f"{i}. {h.get('citation')} {str(h.get('text') or '')[:400]}"
-        )
+        lines.append(f"{i}. {h.get('citation')} {str(h.get('text') or '')[:400]}")
     return "\n".join(lines)

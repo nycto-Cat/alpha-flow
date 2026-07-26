@@ -289,6 +289,9 @@ function mergeUnique(a: any[], b: any[]) {
   return [...m.values()];
 }
 
+/** Native feed that still works (cls.cn/node/api/rss is 404 / retired). */
+const FALLBACK_RSS_URL = "https://www.chinanews.com/rss/finance.xml";
+
 function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
   type SourceFilter = "" | "rss" | "announcement" | "report" | "session" | "card";
   const FILTERS: { id: SourceFilter; label: string }[] = [
@@ -306,6 +309,8 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
   const [dragOver, setDragOver] = useState(false);
   const [selected, setSelected] = useState<any | null>(null);
   const [clearing, setClearing] = useState(false);
+  const [rssUrl, setRssUrl] = useState(FALLBACK_RSS_URL);
+  const [rssLabel, setRssLabel] = useState("中新网财经");
 
   const refresh = useCallback(async () => {
     const qs = new URLSearchParams();
@@ -322,6 +327,27 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
   useEffect(() => {
     void refresh().catch((e: Error) => onError(e.message));
   }, [refresh, onError]);
+
+  useEffect(() => {
+    void fetch("/api/settings/news/rss-feeds")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!data) return;
+        const feeds = (data.value?.feeds || data.feeds || []) as Array<{
+          name?: string;
+          url?: string;
+          enabled?: boolean;
+        }>;
+        const first = feeds.find((f) => f?.enabled !== false && String(f?.url || "").trim());
+        if (first?.url) {
+          setRssUrl(String(first.url).trim());
+          setRssLabel(String(first.name || "订阅源").trim() || "订阅源");
+        }
+      })
+      .catch(() => {
+        /* keep FALLBACK_RSS_URL */
+      });
+  }, []);
 
   const upload = async (file: File) => {
     const fd = new FormData();
@@ -410,18 +436,27 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
           <Button
             variant="secondary"
             size="sm"
+            title={`将抓取：${rssLabel} · ${rssUrl}`}
             onClick={() =>
               void fetch("/api/memory/knowledge/rss", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ url: "https://www.cls.cn/node/api/rss", limit: 5 }),
+                body: JSON.stringify({ url: rssUrl, limit: 5 }),
               })
                 .then(async (r) => {
                   const data = await r.json().catch(() => ({}));
                   if (!r.ok) throw new Error(JSON.stringify(data));
-                  const failed = (data.items || []).filter((x: any) => x?.ok === false || x?.error);
-                  if (failed.length && !(data.items || []).some((x: any) => x?.id || x?.deduped != null)) {
-                    onError(`RSS 抓取失败：${failed[0]?.error || "unknown"}（演示工具关闭时不写 demo）`);
+                  const itemsOut = data.items || [];
+                  const failed = itemsOut.filter((x: any) => x?.ok === false || x?.error);
+                  const okAny = itemsOut.some(
+                    (x: any) => x?.ok !== false && !x?.error && (x?.id || x?.deduped != null),
+                  );
+                  if (failed.length && !okAny) {
+                    const err = String(failed[0]?.error || "unknown");
+                    const demoNote = failed[0]?.demo === false ? "；演示工具关闭，未写入 demo" : "";
+                    onError(`RSS 抓取失败（${rssLabel}）：${err}${demoNote}`);
+                  } else {
+                    onError(null);
                   }
                   await refresh();
                 })

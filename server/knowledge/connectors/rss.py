@@ -17,12 +17,28 @@ from server.storage.models import IngestJob
 
 logger = logging.getLogger(__name__)
 
+# Official CLS native RSS / legacy nodeapi paths are retired (404 since ~2025–2026).
+_DEAD_CLS_URL_RE = re.compile(
+    r"cls\.cn/(?:node/?api/rss|nodeapi/)",
+    re.IGNORECASE,
+)
+
 
 def _strip_html(text: str) -> str:
     return re.sub(r"<[^>]+>", " ", text or "").strip()
 
 
+def _reject_dead_cls_url(url: str) -> None:
+    if _DEAD_CLS_URL_RE.search(url or ""):
+        raise RuntimeError(
+            "财联社原生 RSS/旧 nodeapi 已下线（404）。"
+            "请到 设置→新闻订阅 使用 RSSHub 路由（如 {BASE}/cls/telegraph）"
+            "或改用中新网/华尔街见闻等原生源。"
+        )
+
+
 async def fetch_rss(url: str, *, limit: int = 10) -> list[dict[str, Any]]:
+    _reject_dead_cls_url(url)
     async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
         resp = await client.get(url)
         resp.raise_for_status()
