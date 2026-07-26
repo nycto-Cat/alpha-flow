@@ -28,7 +28,13 @@
    - `sentiment_momentum`：新闻知识库情感分 N 日变化率 → `Alt.SentimentMomentum(N)`
    - `announcement_shock`：巨潮/公告管道重大公告冲击 → `Alt.AnnouncementShock(N)`
    - `graph_heat`：新闻图谱/提及热度变化 → `Alt.GraphHeat(N)`
-   - `money_flow`：主力资金净流入占比 → `Alt.MoneyFlow(N)`
+   - `money_flow`：主力资金净流入占比（sina）→ `Alt.MoneyFlow(N)`
+   - `flow_price_corr`：量价资金背离度（capital_flows.pg，反向因子）→ `Alt.FlowPriceCorr(N)`
+   - `net_inflow_ratio`：净流入成交占比 → `Alt.NetInflowRatio(N)`
+   - `inflow_streak`：连续流入强度 → `Alt.InflowStreak(N)`
+   - `main_net_ratio`：主力净占比（仅真实 main，禁用估算）→ `Alt.MainNetRatio(N)`
+   纪律：另类因子须 IC/ICIR 达标且 status=valid 后才可被角色消费（`list_valid_factors`）；
+   FlowPriceCorr 按|IC|/|ICIR|判定，hypothesis 注明反向。
    工具：`list_alt_families` / `seed_alt_factors`；评估与量价因子同一套 IC/去重/选股管线
 
 优先工具：list_instruments / query_dataset_features / data_coverage /
@@ -48,4 +54,5 @@ rank_by_composite / factor_usage_stats / run_factor_backtest。
 
 资金流向类问题必须用 query_capital_flow / capital_flow_rank / market_capital_trend；
 板块轮动类问题用 capital_rotation 作答，必须保留推断标注，禁止表述为确定的资金搬家事实。
+量价/量能背离用 query_flow_divergence：真实大单优先；估算口径禁止出货/派发措辞，须注明口径。
 估算数据须说明为量价估算，禁止称为「主力净流入」。

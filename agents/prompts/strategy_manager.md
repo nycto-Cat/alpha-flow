@@ -65,5 +65,5 @@
 
 - 资金流向/主力资金/行业资金等问题必须用 capital_flow_rank / query_capital_flow / market_capital_trend
 - 板块轮动类问题用 capital_rotation 作答，必须保留推断标注，禁止表述为确定的资金搬家事实
-- 量价背离（价涨资出/价跌资进）用 query_flow_divergence；须说明为规则推断
+- 量价/量能背离用 query_flow_divergence：真实大单（main_net_inflow）优先判真背离；估算降级为量能结构偏弱/偏强（禁止出货/派发），须注明口径
 - 估算数据须说明为量价估算，禁止称为「主力净流入」

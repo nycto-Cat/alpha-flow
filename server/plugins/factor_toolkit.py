@@ -736,6 +736,7 @@ class FactorToolkitPlugin(AlphaFlowPlugin):
                             "description": (
                                 "price|volume_price|volatility|ma|valuation|"
                                 "sentiment_momentum|announcement_shock|graph_heat|money_flow|"
+                                "flow_price_corr|net_inflow_ratio|inflow_streak|main_net_ratio|"
                                 "alt|all"
                             ),
                         },

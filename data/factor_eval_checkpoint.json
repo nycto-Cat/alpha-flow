@@ -1,58 +1,25 @@
 {
   "done_ids": [
-    "03f53376c738476a95934dfb21b13409",
-    "1be7f46da28145099843c864aef17adc",
-    "21b94aa0c62d4977928f83f6baaa419a",
-    "26c7b1b4a7b94413a5ff7baaf12a35ac",
-    "33a7d60f87c948199c3a867ff9b9775d",
-    "357eb1050b364365a797fedf8e1019b4",
-    "4088561622a44137b24ae155c4ee3927",
-    "41ad70fddb1a43949dd8d353a324ce49",
-    "42d36aa9e05645c18b9fe0fc7e83561d",
-    "44df60fde4bf4e66afa69badbab391f3",
-    "4a72e4e735794b82ae3ae183cb016040",
-    "55d175c363d8486388afdfb867b7b2fe",
-    "61a7a3bd986c4cd590a26da0a796bae8",
-    "61e1fc506e4e42ebb4eec47b2b8db3bb",
-    "63b12945e3db4020ab2a89f9b97cf7fe",
-    "65fae012ca5d4fc483ba3595af103f4e",
-    "79c0fb699b6c419f862b0c984a0e957a",
-    "86e0973e8de44af8a8d143b3283f081f",
-    "8a02df0ef7284675abcc315f8d1a7e61",
-    "8d39212a88284b5eb82d56b2666e3865",
-    "8e6739c5adf647ef9b193d8bfa4d6c1d",
-    "8ee78a9e15534ad2bee384cae22e897d",
-    "94e2f1eba28846e2a8ef05a11c686409",
-    "963610a6bdeb45109c4a5c317f48e568",
-    "9c1339f2e7544132b68e62dfbeb70d71",
-    "ab898444312a4a4d9af1d1b8c27093e4",
-    "ad242caeb1694961b1838e6bf4d5073e",
-    "b69f39d66a1348e3aa39b873c6905838",
-    "c602121e101840a389b46417f5286793",
-    "c7ec5d0e84e44bcd972a36a9b643caaa",
-    "c80a5b1727aa4311a88d7a8c0c8fc639",
-    "c8587d92dbe54e08a9c7ee56b37d91cf",
-    "d97bce79bfed4bd0b0783d1906676bef",
-    "da13b41695e6409f8790d33036530cf4",
-    "df07fdefa5544055b906f0ab6d45eab3",
-    "e86c6d5cb4a548868e607ccb80f298da",
-    "ec6a32e43cb044ef9ecd78820deca20d",
-    "edabaeff2f174b95b0d7e0c0306def1b",
-    "fa6b65c462fc4117ac7d145d04c2e773",
-    "fe36818004f44e959a70d0d20d5df9ea"
+    "1026d101ed204c0aa8e7d30345dda7fb",
+    "cbedcd0096b340a9bc52e2f410b66ec1",
+    "ea2567f829d840d398b9541c836c5d82"
   ],
   "last": {
-    "name": "CORR30",
+    "name": "alt_main_net_ratio_5",
     "result": {
-      "factor_id": "86e0973e8de44af8a8d143b3283f081f",
-      "name": "CORR30",
+      "factor_id": "1026d101ed204c0aa8e7d30345dda7fb",
+      "name": "alt_main_net_ratio_5",
       "evaluation_ids": [
-        "6325b4cc08f24b3ca82311a27e8c0ab9"
+        "231a4d54043a42eea69db81673dbab75",
+        "36e3e1a6394f478e9af37998807b3c15",
+        "f8e7cb123e9a4287b28bc5498097d909"
       ],
-      "ic": 0.022,
-      "icir": 0.7,
-      "status": "valid",
-      "passed": false
+      "ic": 0.0,
+      "icir": 0.0,
+      "status": "failed",
+      "passed": false,
+      "start_date": "2024-07-24",
+      "end_date": "2026-07-24"
     }
   }
 }

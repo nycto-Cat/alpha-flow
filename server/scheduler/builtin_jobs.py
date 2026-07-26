@@ -669,7 +669,7 @@ async def job_capital_flow(job_id: str, **_kw: Any) -> dict[str, Any]:
     if not cons.get("ok", True):
         cons_note = "\n⚠ 守恒校验未通过，已记 data_source_status warning。"
 
-    # 量价背离：扫描 + 写卡片 + 日报尾部
+    # 量价/量能背离：扫描 + 写卡片 + 日报尾部（真实大单优先，估算降级）
     div_payload: dict[str, Any] = {}
     div_note = ""
     try:
@@ -688,7 +688,7 @@ async def job_capital_flow(job_id: str, **_kw: Any) -> dict[str, Any]:
             div_note = "\n" + div_note
     except Exception as exc:  # noqa: BLE001
         div_payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        div_note = f"\n⚠ 量价背离扫描失败：{type(exc).__name__}"
+        div_note = f"\n⚠ 量价/量能背离扫描失败：{type(exc).__name__}"
 
     body = (
         f"【资金日报】{td}\n"

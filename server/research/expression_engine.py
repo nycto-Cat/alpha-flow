@@ -74,6 +74,10 @@ ALLOWED_FUNCS = {
     "AnnouncementShock",
     "GraphHeat",
     "MoneyFlow",
+    "FlowPriceCorr",
+    "NetInflowRatio",
+    "InflowStreak",
+    "MainNetRatio",
     "Alt",
 }
 
@@ -184,7 +188,10 @@ def validate_expression(expression: str) -> dict[str, Any]:
         if not parsed:
             return {
                 "ok": False,
-                "error": "非法另类因子表达式（期望 Alt.SentimentMomentum|AnnouncementShock|GraphHeat|MoneyFlow(N)）",
+                "error": (
+                    "非法另类因子表达式（期望 Alt.SentimentMomentum|AnnouncementShock|"
+                    "GraphHeat|MoneyFlow|FlowPriceCorr|NetInflowRatio|InflowStreak|MainNetRatio(N)）"
+                ),
                 "expression": expr,
             }
         return {

@@ -598,6 +598,15 @@ async def review_due_cards(
                 rr["prediction_date"] = meta.get("prediction_date")
                 rr["target_date"] = meta.get("target_date")
                 rr["side"] = meta.get("side")
+            # 量价/量能背离：回检结果带上口径，便于分口径统计命中率
+            if meta.get("kind") == "flow_divergence":
+                rr["kind"] = "flow_divergence"
+                rr["caliber"] = meta.get("caliber") or "volume_est"
+                rr["caliber_label"] = meta.get("caliber_label") or (
+                    "真实大单" if meta.get("caliber") == "real_main" else "量能估算"
+                )
+                rr["direction"] = meta.get("direction")
+                rr["direction_label"] = meta.get("direction_label")
             card.review_result = rr
             reviewed += 1
             results.append({"id": card.id, "symbol": card.symbol, **rr})
@@ -677,6 +686,31 @@ async def list_growth() -> list[dict[str, Any]]:
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
     )
+
+    # 背离信号：按口径分开命中率（真实大单 vs 量能估算）
+    try:
+        from server.research.flow_divergence import divergence_hit_stats_by_caliber
+
+        div_stats = await divergence_hit_stats_by_caliber()
+        for cal_key, slot in (div_stats.get("by_caliber") or {}).items():
+            out.append(
+                {
+                    "role_id": "data_analyst",
+                    "dimension": "flow_divergence",
+                    "caliber": slot.get("caliber") or cal_key,
+                    "caliber_label": slot.get("caliber_label"),
+                    "cards_total": int(slot.get("cards") or 0),
+                    "cards_reviewed": int(slot.get("reviewed") or 0),
+                    "cards_hit": int(slot.get("hits") or 0),
+                    "hit_rate": slot.get("hit_rate"),
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "group": "real",
+                    "note": "背离回检按口径分列，比较真实大单 vs 量能估算",
+                }
+            )
+    except Exception:  # noqa: BLE001
+        logger.warning("list_growth: divergence hit stats failed", exc_info=True)
+
     return out + (
         [
             {

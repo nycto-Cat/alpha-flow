@@ -21,11 +21,13 @@ STATUS_PENDING_DATA = "待数据"
 STATUS_FAILED = "failed"  # 未通过评估门槛
 
 
-def _status_from_eval(ev: FactorEvaluation | None) -> str:
+def _status_from_eval(ev: FactorEvaluation | None, *, reverse: bool = False) -> str:
     if ev is None:
         return STATUS_UNEVALUATED
     # Decay heuristic: |IC| < 0.02 or ICIR < 0.3 → decayed; else valid
-    if abs(float(ev.ic)) < 0.02 or float(ev.icir) < 0.3:
+    # Reverse factors (e.g. flow_price_corr): gate on |ICIR|
+    icir = abs(float(ev.icir)) if reverse else float(ev.icir)
+    if abs(float(ev.ic)) < 0.02 or icir < 0.3:
         return STATUS_DECAYED
     return STATUS_VALID
 
@@ -65,6 +67,10 @@ def factor_to_dict(row: Factor, *, latest: FactorEvaluation | None = None) -> di
             "announcement_shock": "公告冲击",
             "graph_heat": "图谱关联热度",
             "money_flow": "主力资金流",
+            "flow_price_corr": "量价资金背离度",
+            "net_inflow_ratio": "净流入成交占比",
+            "inflow_streak": "连续流入强度",
+            "main_net_ratio": "主力净占比",
         }.get(str(family), str(family)),
         "formula": row.formula,
         "expression": row.formula,
@@ -216,7 +222,9 @@ async def import_evaluation(
             meta=dict(meta or {}),
         )
         db.add(ev)
-        factor.status = _status_from_eval(ev)
+        factor.status = _status_from_eval(
+            ev, reverse=bool((factor.meta or {}).get("reverse"))
+        )
         await db.commit()
         await db.refresh(ev)
         await db.refresh(factor)
@@ -567,7 +575,9 @@ async def evaluate_and_store_factor(
         if row is not None and row.status not in (STATUS_PENDING_DATA, "pending_data"):
             ic = float(metrics.get("ic") or 0)
             icir = float(metrics.get("icir") or 0)
-            if abs(ic) >= 0.02 and icir >= 0.3:
+            reverse = bool((row.meta or {}).get("reverse"))
+            icir_ok = (abs(icir) >= 0.3) if reverse else (icir >= 0.3)
+            if abs(ic) >= 0.02 and icir_ok:
                 row.status = STATUS_VALID
             elif abs(ic) >= 0.005:
                 row.status = STATUS_DECAYED

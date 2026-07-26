@@ -184,10 +184,17 @@ def query_flow_divergence(days: int = 5, top_n: int = 20, **_extra: Any) -> Tool
     head = "、".join(
         f"{it.get('symbol')}({it.get('direction_label')})" for it in items[:5]
     )
+    by_cal = data.get("count_by_caliber") or {}
+    cal_note = ""
+    if by_cal:
+        cal_note = (
+            f"（真实大单 {by_cal.get('real_main', 0)} / "
+            f"量能估算 {by_cal.get('volume_est', 0)}）"
+        )
     summary = (
-        f"量价背离 {len(items)} 条"
+        f"量价/量能背离 {len(items)} 条{cal_note}"
         + (f"：{head}" if head else "")
-        + "。※统计规则推断，非账户级资金追踪。"
+        + "。真实大单=主被动盘口径；量能估算=上涨缩量/下跌放量结构，禁止称出货/派发。"
     )
     return ToolResult(
         data=data,
@@ -203,7 +210,7 @@ class CapitalFlowPlugin(AlphaFlowPlugin):
         name="capital_flow",
         version="0.3.0",
         category="data",
-        description="资金流向池 + 板块轮动推断 + 量价背离",
+        description="资金流向池 + 板块轮动推断 + 量价/量能背离（口径分列）",
         env_keys=[],
         status="active",
     )
@@ -288,8 +295,10 @@ class CapitalFlowPlugin(AlphaFlowPlugin):
             Tool(
                 name="query_flow_divergence",
                 description=(
-                    "量价背离清单：价涨资出(warn/看空)与价跌资进(info/看多)；"
-                    "返回方向/涨跌幅/净流入/连续天数。统计规则推断，非账户级事实。"
+                    "量价/量能背离清单。优先用 main_net_inflow（真实大单）判真背离："
+                    "价涨资出(warn/看空)、价跌资进(info/看多)。"
+                    "main 为空时降级为量能背离(info/关注)，表述为量能结构偏弱/偏强，"
+                    "禁止出货/派发措辞。evidence 与回检命中率按口径（真实大单|量能估算）分列。"
                 ),
                 parameters={
                     "type": "object",
@@ -321,5 +330,5 @@ class CapitalFlowPlugin(AlphaFlowPlugin):
             last_success_at=_LAST_SUCCESS,
             last_data_asof=_LAST_ASOF or _LAST_SUCCESS,
             status="fresh" if _LAST_SUCCESS else "n/a",
-            detail="capital_flows + 轮动推断 + 量价背离",
+            detail="capital_flows + 轮动推断 + 量价/量能背离",
         )

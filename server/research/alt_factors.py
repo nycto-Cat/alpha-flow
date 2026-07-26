@@ -5,9 +5,13 @@ Families:
   - announcement_shock: major CNINFO/announcement intensity
   - graph_heat: news-graph / KB mention heat change
   - money_flow: main-force net inflow ratio (Sina/EM)
+  - flow_price_corr / net_inflow_ratio / inflow_streak / main_net_ratio:
+      PG capital_flows (source=capital_flows.pg; coexists with sina.money_flow)
 
 Expressions: Alt.SentimentMomentum(N) / Alt.AnnouncementShock(N) /
-             Alt.GraphHeat(N) / Alt.MoneyFlow(N)
+             Alt.GraphHeat(N) / Alt.MoneyFlow(N) /
+             Alt.FlowPriceCorr(N) / Alt.NetInflowRatio(N) /
+             Alt.InflowStreak(N) / Alt.MainNetRatio(N)
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from sqlalchemy import select
 
 from server.market.money_flow import fetch_money_flow
 from server.market.symbol_sources import normalize_symbol
+from server.research.capital_flow_factors import factor_series_for_family
 from server.storage.db import get_session_factory
 from server.storage.models import KnowledgeItem
 
@@ -59,11 +64,53 @@ ALT_FAMILIES: dict[str, dict[str, Any]] = {
         "windows": [1, 3, 5, 10],
         "hypothesis": "主力资金净流入占比的短期均值，刻画聪明钱方向",
     },
+    # --- capital_flows.pg family (coexists with sina.money_flow) ---
+    "flow_price_corr": {
+        "op": "FlowPriceCorr",
+        "label": "量价资金背离度",
+        "source": "capital_flows.pg",
+        "windows": [5, 10, 20],
+        "reverse": True,
+        "expected_sign": -1,
+        "hypothesis": (
+            "近N日涨跌幅与净流入的Pearson相关：越负越背离、正值大=价资同向健康。"
+            "反向因子（预期IC为负才有选股意义）：背离放大预示趋势衰竭，用于反向预警而非正向选股；"
+            "评估按|IC|/|ICIR|判定。"
+        ),
+    },
+    "net_inflow_ratio": {
+        "op": "NetInflowRatio",
+        "label": "净流入成交占比",
+        "source": "capital_flows.pg",
+        "windows": [5, 10, 20],
+        "hypothesis": "区间净流入合计÷区间成交额合计，平滑绝对金额规模差异，刻画资金相对强度",
+    },
+    "inflow_streak": {
+        "op": "InflowStreak",
+        "label": "连续流入强度",
+        "source": "capital_flows.pg",
+        "windows": [5, 10],
+        "hypothesis": "连续净流入天数×日均净流入占比，复合刻画方向持续性与强度",
+    },
+    "main_net_ratio": {
+        "op": "MainNetRatio",
+        "label": "主力净占比",
+        "source": "capital_flows.pg",
+        "windows": [3, 5, 10],
+        "hypothesis": (
+            "真实源 main_net_inflow÷成交额 的滚动均值；真实源缺失记空、禁止用估算冒充主力"
+        ),
+    },
 }
 
 _ALT_EXPR = re.compile(
-    r"^Alt\.(SentimentMomentum|AnnouncementShock|GraphHeat|MoneyFlow)\(\s*(\d+)\s*\)$",
+    r"^Alt\.(SentimentMomentum|AnnouncementShock|GraphHeat|MoneyFlow|"
+    r"FlowPriceCorr|NetInflowRatio|InflowStreak|MainNetRatio)\(\s*(\d+)\s*\)$",
     re.I,
+)
+
+_CF_FAMILIES = frozenset(
+    {"flow_price_corr", "net_inflow_ratio", "inflow_streak", "main_net_ratio"}
 )
 
 _POS = (
@@ -109,13 +156,17 @@ def parse_alt_expression(expression: str) -> dict[str, Any] | None:
     fam = next((f for f, meta in ALT_FAMILIES.items() if meta["op"].lower() == op.lower()), None)
     if not fam:
         return None
+    meta = ALT_FAMILIES[fam]
     return {
         "family": fam,
-        "op": ALT_FAMILIES[fam]["op"],
+        "op": meta["op"],
         "window": n,
-        "expression": f"Alt.{ALT_FAMILIES[fam]['op']}({n})",
-        "hypothesis": ALT_FAMILIES[fam]["hypothesis"],
+        "expression": f"Alt.{meta['op']}({n})",
+        "hypothesis": meta["hypothesis"],
         "origin": ORIGIN_ALT,
+        "source": meta.get("source"),
+        "reverse": bool(meta.get("reverse")),
+        "expected_sign": meta.get("expected_sign"),
     }
 
 
@@ -335,6 +386,8 @@ async def _factor_series_for_symbol(
             for d, v in _rolling_mean(base, window).items()
             if start.isoformat() <= d <= end.isoformat()
         }
+    if family in _CF_FAMILIES:
+        return await factor_series_for_family(family, window, symbol, start, end)
     return {}
 
 
@@ -463,6 +516,10 @@ async def ensure_alt_factors_seeded() -> dict[str, Any]:
                     "source": meta["source"],
                     "window": n,
                     "alt_family": fam,
+                    "family": fam,
+                    "family_label": meta["label"],
+                    "reverse": bool(meta.get("reverse")),
+                    "expected_sign": meta.get("expected_sign"),
                 },
             )
             created += 1

@@ -22,7 +22,11 @@
 - `sentiment_momentum` → `Alt.SentimentMomentum(N)`（新闻知识库情感分变化率）
 - `announcement_shock` → `Alt.AnnouncementShock(N)`（巨潮/公告冲击密度）
 - `graph_heat` → `Alt.GraphHeat(N)`（图谱/提及热度变化）
-- `money_flow` → `Alt.MoneyFlow(N)`（主力资金净流入占比）
+- `money_flow` → `Alt.MoneyFlow(N)`（sina 主力资金净流入占比）
+- `flow_price_corr` → `Alt.FlowPriceCorr(N)`（capital_flows.pg 量价资金背离度；反向因子，按|IC|/|ICIR|）
+- `net_inflow_ratio` → `Alt.NetInflowRatio(N)`（净流入÷成交额）
+- `inflow_streak` → `Alt.InflowStreak(N)`（连续流入天数×日均净流入占比）
+- `main_net_ratio` → `Alt.MainNetRatio(N)`（真实 main_net_inflow÷成交额；缺真实源则空）
 
 ## .env
 - `QLIB_DATA_DIR`（真实 Qlib 面板时需要；否则使用 stub 面板）

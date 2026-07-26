@@ -302,14 +302,21 @@ def evaluate_expression(
         }
 
     test = splits["test"]
-    passed = (
-        abs(float(test["ic"])) >= PASS_IC
-        and float(test["icir"]) >= PASS_ICIR
-        and bool(test["monotonic"])
-    )
+    reverse = False
+    if is_alt_expression(expression):
+        parsed = parse_alt_expression(expression) or {}
+        reverse = bool(parsed.get("reverse"))
+    ic_v = abs(float(test["ic"]))
+    icir_v = abs(float(test["icir"])) if reverse else float(test["icir"])
+    passed = ic_v >= PASS_IC and icir_v >= PASS_ICIR and bool(test["monotonic"])
     from server.research.date_window import resolve_research_window_iso
 
     start_iso, end_iso = resolve_research_window_iso(start, end)
+    pass_rule = (
+        f"test |IC|>{PASS_IC} & |ICIR|>{PASS_ICIR} & layer monotonic (reverse)"
+        if reverse
+        else f"test |IC|>{PASS_IC} & ICIR>{PASS_ICIR} & layer monotonic"
+    )
     return {
         "ok": True,
         "passed": passed,
@@ -328,12 +335,14 @@ def evaluate_expression(
         "ic_series": test["ic_series"],
         "start_date": start_iso,
         "end_date": end_iso,
-        "pass_rule": f"test |IC|>{PASS_IC} & ICIR>{PASS_ICIR} & layer monotonic",
+        "reverse": reverse,
+        "pass_rule": pass_rule,
         "fail_reason": None
         if passed
         else (
             f"测试段未达标：IC={test['ic']}, ICIR={test['icir']}, "
             f"分层单调={test['monotonic']}"
+            + ("（反向因子按绝对值判定）" if reverse else "")
         ),
     }
 
@@ -418,8 +427,12 @@ def _operator_catalog_text() -> str:
         "语法示例：Corr($close,$volume,20)、Mean($close,10)/$close、"
         "($close-Ref($close,5))/Ref($close,5)、If(Greater($volume,Mean($volume,20)),1,-1)\n"
         "另类因子（origin=alt_data，平台自有数据）：Alt.SentimentMomentum(N)、"
-        "Alt.AnnouncementShock(N)、Alt.GraphHeat(N)、Alt.MoneyFlow(N)；"
-        "家族=sentiment_momentum|announcement_shock|graph_heat|money_flow"
+        "Alt.AnnouncementShock(N)、Alt.GraphHeat(N)、Alt.MoneyFlow(N)、"
+        "Alt.FlowPriceCorr(N)、Alt.NetInflowRatio(N)、Alt.InflowStreak(N)、"
+        "Alt.MainNetRatio(N)；"
+        "家族=sentiment_momentum|announcement_shock|graph_heat|money_flow|"
+        "flow_price_corr|net_inflow_ratio|inflow_streak|main_net_ratio；"
+        "FlowPriceCorr 为反向因子（预期IC为负，按|IC|/|ICIR|判定）"
     )
 
 
