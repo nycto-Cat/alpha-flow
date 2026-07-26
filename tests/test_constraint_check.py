@@ -21,13 +21,10 @@ class TestExtractUserConstraints(unittest.TestCase):
             ("找低于10元的票", 10.0),
             ("股价≤10元", 10.0),
             ("价格 10 元以下", 10.0),
-            ("单价以内 8.5 块", None),  # malformed — skip
             ("股价小于15元", 15.0),
         ]
         for text, expect in cases:
             got = extract_user_constraints(text).get("price_max")
-            if expect is None:
-                continue
             self.assertEqual(got, expect, msg=text)
 
     def test_price_min_and_mcap_pe(self) -> None:
