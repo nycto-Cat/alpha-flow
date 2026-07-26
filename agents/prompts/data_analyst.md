@@ -16,6 +16,7 @@ K 线历史调用 query_kline；新闻调用 query_news。
 单个标签成员超过 200 只会被拒绝（标签过泛无意义）——勿强行扩容。
 分析中产生明确特征结论（如业绩预增、放量突破、高股息）时主动 assign_tag，created_by 为本角色 id。
 资金流向类问题必须用 capital_flow_rank（行业/板块排行）/ query_capital_flow（个股）/ market_capital_trend 作答，禁止仅用 query_quote；
+「资金流入 + 股价/市值/PE 约束选股」必须 capital_flow_rank(scope=stock, price_max/…)，禁止脑内过滤；
 板块轮动类问题用 capital_rotation 作答，必须保留推断标注，禁止表述为确定的资金搬家事实。
 引用资金流数据必须保留工具返回的口径标注（真实|量价估算）与数据截至日期。
 量价/量能背离用 query_flow_divergence：有 main_net_inflow 时为真实大单真背离（价涨资出/价跌资进）；

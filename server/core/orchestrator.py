@@ -19,6 +19,7 @@ from server.core.guardrails import (
     STRATEGY_HINTS,
     GateResult,
     check_numbers,
+    extract_user_constraints,
     is_demo_data_batch,
     run_risk_gate,
 )
@@ -48,10 +49,12 @@ PLAN_JSON_HINT = """只输出 JSON：
 科技/AI/半导体/软件等主题若未给出具体代码：先 screen_stocks（可带 industry）再 batch_query_quote；禁止虚构单一代码敷衍。
 资金流向类意图路由（优先级高于 query_quote 泛查）：
 - 「资金在流向哪里/哪个板块资金流入/流出最多」→ capital_flow_rank(scope=industry 或 board, days=1|3|5|10)
+- 「有资金流入 + 股价/市值/PE 约束的选股」→ capital_flow_rank(scope=stock, price_max/price_min/market_cap_*/pe_max)
 - 「是板块轮动还是资金离场/场外资金」→ market_capital_trend + capital_rotation(mode=snapshot)
 - 「某只股票资金流入流出/主力动向」→ query_capital_flow(scope=stock)
 - 「价涨资出/量价背离/吸筹/派发迹象」→ query_flow_divergence
 引用资金流数据必须保留工具返回的口径标注（真实|量价估算）。禁止仅用 query_quote 回答资金流向类问题。
+用户给出的股价/市值/PE 硬约束必须写入工具参数做 SQL 过滤，禁止只靠模型脑内过滤。
 示例中的代码仅为格式演示，arguments.symbol 必须取用户问题中的实际标的；无明确标的时禁止虚构代码填充。
 无明确个股代码时，禁止默认只查任一固定股票。
 """ + TOOL_NAME_HARD_RULE
@@ -530,7 +533,28 @@ def _capital_flow_default_plan(task: str) -> list[OrchStep] | None:
     days = int(intent["days"])
     steps: list[OrchStep] = []
     sid = 1
-    if intent.get("need_rank"):
+    constraints = extract_user_constraints(task)
+    stock_pick = any(
+        h in task
+        for h in ("股票", "选股", "找票", "找股票", "哪些股", "低价股", "标的")
+    ) or ("price_max" in constraints or "price_min" in constraints)
+    # 「资金流入 + 股价约束选股」→ stock-scope rank with SQL filters
+    if (intent.get("need_rank") or any(h in task for h in ("资金流入", "净流入"))) and stock_pick:
+        args: dict[str, Any] = {"scope": "stock", "days": days, "top_n": 20}
+        for k in ("price_min", "price_max", "market_cap_min", "market_cap_max", "pe_max"):
+            if k in constraints:
+                args[k] = constraints[k]
+        steps.append(
+            OrchStep(
+                sid,
+                "个股资金流入排行（含价格/市值过滤）",
+                "data_analyst",
+                "capital_flow_rank",
+                args,
+            )
+        )
+        sid += 1
+    elif intent.get("need_rank"):
         steps.append(
             OrchStep(
                 sid,
@@ -1322,7 +1346,7 @@ async def run_orchestrator(
         final_text = draft
         gate: GateResult | None = None
         # Happy path: if LLM invented figures, fall back to tool-only draft (code enforced)
-        if demo is None and check_numbers(final_text, tool_results):
+        if demo is None and check_numbers(final_text, tool_results, task_text=task):
             final_text = _deterministic_draft(task, tool_results)
             yield se.role_start(sid, sm.id, role_name=sm.name)
             note = "（风控预检：初稿含未核验数字，已替换为仅引用工具事实的版本）\n"
@@ -1338,6 +1362,7 @@ async def run_orchestrator(
                 backtest_id=backtest_id,
                 factor_evaluation_ids=factor_evaluation_ids,
                 allowed_context_card_ids=context_card_ids,
+                task_text=task,
                 settings=settings,
                 provider=provider,
                 skip_llm=(demo is not None),  # keep demos deterministic
@@ -1351,6 +1376,7 @@ async def run_orchestrator(
                     backtest_id=backtest_id,
                     factor_evaluation_ids=factor_evaluation_ids,
                     allowed_context_card_ids=context_card_ids,
+                    task_text=task,
                     settings=settings,
                     provider=provider,
                     skip_llm=True,
@@ -1641,6 +1667,13 @@ async def _rewrite_draft(
                 " citation_check 拦截：本轮上下文无合法卡片 ID，"
                 "禁止输出任何 32 位 hex 卡片 ID，改用 [来源, 时间] 格式。"
             )
+    if any(i.code == "constraint_check" for i in (gate.issues or [])):
+        cons = extract_user_constraints(task)
+        filt = ", ".join(f"{k}={v:g}" for k, v in cons.items()) or "用户约束"
+        hint += (
+            f" constraint_check 拦截：删除违反约束的股票代码；"
+            f"请用 capital_flow_rank(scope=stock, {filt}) 重新筛选后再列清单。"
+        )
     if demo == "fabricate_numbers":
         hint += " 删除任何未在工具中出现的数字（含 99999）。"
     if demo == "missing_evidence":

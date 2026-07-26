@@ -1061,6 +1061,37 @@ async def query_flow(
 
 
 
+def _cap_filter_to_yuan(v: float | None) -> float | None:
+    """Accept 亿元 (<1e6) or 元 (>=1e6) for market-cap filters."""
+    if v is None:
+        return None
+    if abs(v) < 1e6:
+        return float(v) * 1e8
+    return float(v)
+
+
+def _rank_filters_applied(
+    *,
+    price_min: float | None,
+    price_max: float | None,
+    market_cap_min: float | None,
+    market_cap_max: float | None,
+    pe_max: float | None,
+) -> dict[str, float]:
+    out: dict[str, float] = {}
+    if price_min is not None:
+        out["price_min"] = float(price_min)
+    if price_max is not None:
+        out["price_max"] = float(price_max)
+    if market_cap_min is not None:
+        out["market_cap_min"] = float(market_cap_min)
+    if market_cap_max is not None:
+        out["market_cap_max"] = float(market_cap_max)
+    if pe_max is not None:
+        out["pe_max"] = float(pe_max)
+    return out
+
+
 async def rank_flow(
     scope: str = SCOPE_INDUSTRY,
     *,
@@ -1068,11 +1099,29 @@ async def rank_flow(
     start: date | str | None = None,
     end: date | str | None = None,
     top_n: int = 20,
+    price_min: float | None = None,
+    price_max: float | None = None,
+    market_cap_min: float | None = None,
+    market_cap_max: float | None = None,
+    pe_max: float | None = None,
 ) -> dict[str, Any]:
     scope = (scope or SCOPE_INDUSTRY).strip().lower()
     if scope not in (SCOPE_INDUSTRY, SCOPE_BOARD, SCOPE_STOCK):
         return {"ok": False, "error": f"scope must be industry|board|stock, got {scope}"}
     top_n = max(1, min(int(top_n or 20), 100))
+
+    # Snapshot filters only apply to stock scope
+    if scope != SCOPE_STOCK:
+        price_min = price_max = market_cap_min = market_cap_max = pe_max = None
+    filters_applied = _rank_filters_applied(
+        price_min=price_min,
+        price_max=price_max,
+        market_cap_min=market_cap_min,
+        market_cap_max=market_cap_max,
+        pe_max=pe_max,
+    )
+    cap_min_yuan = _cap_filter_to_yuan(market_cap_min)
+    cap_max_yuan = _cap_filter_to_yuan(market_cap_max)
 
     start_d = parse_iso_date(start, field="start") if start not in (None, "") else None
     end_d = parse_iso_date(end, field="end") if end not in (None, "") else None
@@ -1091,6 +1140,7 @@ async def rank_flow(
         if days_out not in (1, 3, 5, 10):
             days_out = 1
 
+    snap_by_key: dict[str, dict[str, Any]] = {}
     factory = get_session_factory()
     async with factory() as db:
         latest = (
@@ -1114,6 +1164,7 @@ async def rank_flow(
                 "data_asof": None,
                 "real_since": None,
                 "note": "暂无资金流数据",
+                "filters_applied": filters_applied,
                 "granularity": "daily",
             }
 
@@ -1160,15 +1211,56 @@ async def rank_flow(
                 "real_coverage": 0.0,
                 "has_estimate": True,
                 "real_since": await resolve_real_since(),
+                "filters_applied": filters_applied,
                 "granularity": "daily",
             }
-        rows = (
-            await db.execute(
-                select(CapitalFlow).where(
-                    CapitalFlow.scope == scope, CapitalFlow.trade_date.in_(dates)
+
+        if scope == SCOPE_STOCK:
+            stmt = (
+                select(
+                    CapitalFlow,
+                    StockSnapshot.latest,
+                    StockSnapshot.total_market_cap,
+                    StockSnapshot.pe,
+                    StockSnapshot.pb,
+                    StockSnapshot.snapshot_time,
+                    StockSnapshot.name,
                 )
+                .select_from(CapitalFlow)
+                .outerjoin(StockSnapshot, StockSnapshot.symbol == CapitalFlow.scope_key)
+                .where(CapitalFlow.scope == scope, CapitalFlow.trade_date.in_(dates))
             )
-        ).scalars().all()
+            if price_min is not None:
+                stmt = stmt.where(StockSnapshot.latest >= float(price_min))
+            if price_max is not None:
+                stmt = stmt.where(StockSnapshot.latest <= float(price_max))
+            if cap_min_yuan is not None:
+                stmt = stmt.where(StockSnapshot.total_market_cap >= float(cap_min_yuan))
+            if cap_max_yuan is not None:
+                stmt = stmt.where(StockSnapshot.total_market_cap <= float(cap_max_yuan))
+            if pe_max is not None:
+                stmt = stmt.where(StockSnapshot.pe.is_not(None), StockSnapshot.pe <= float(pe_max))
+            joined = (await db.execute(stmt)).all()
+            rows = []
+            for cf, close, tmv, pe, pb, snap_t, name in joined:
+                rows.append(cf)
+                if cf.scope_key not in snap_by_key:
+                    snap_by_key[cf.scope_key] = {
+                        "latest_close": close,
+                        "total_market_cap": tmv,
+                        "pe": pe,
+                        "pb": pb,
+                        "snapshot_time": snap_t.isoformat() if snap_t else None,
+                        "name": name or "",
+                    }
+        else:
+            rows = (
+                await db.execute(
+                    select(CapitalFlow).where(
+                        CapitalFlow.scope == scope, CapitalFlow.trade_date.in_(dates)
+                    )
+                )
+            ).scalars().all()
 
     agg: dict[str, dict[str, Any]] = {}
     method_hits = 0
@@ -1201,8 +1293,25 @@ async def rank_flow(
         it["method_label"] = _method_label(methods)
         amt = float(it["amount"] or 0)
         it["inflow_amount_ratio"] = (float(it["net_inflow"]) / amt) if amt > 0 else None
+        snap = snap_by_key.get(str(it["scope_key"])) if scope == SCOPE_STOCK else None
+        if snap:
+            it["latest_close"] = snap.get("latest_close")
+            it["total_market_cap"] = snap.get("total_market_cap")
+            it["pe"] = snap.get("pe")
+            it["pb"] = snap.get("pb")
+            it["snapshot_time"] = snap.get("snapshot_time")
+            if snap.get("name"):
+                it.setdefault("name", snap["name"])
+            tmv = snap.get("total_market_cap")
+            it["total_market_cap_yi"] = (
+                round(float(tmv) / 1e8, 2) if tmv is not None else None
+            )
 
     trade_dates_sorted = sorted(dates)
+    filt_note = ""
+    if filters_applied:
+        parts = [f"{k}={v:g}" for k, v in filters_applied.items()]
+        filt_note = f"；已应用过滤 {', '.join(parts)}"
     return {
         "ok": True,
         "scope": scope,
@@ -1218,11 +1327,13 @@ async def rank_flow(
         "estimate_ratio": estimate_ratio,
         "has_estimate": has_est,
         "real_since": await resolve_real_since(),
+        "filters_applied": filters_applied,
         "note": (
             f"真实源覆盖率 {coverage:.0%}；估算行占比 {estimate_ratio:.0%}；含估算值（量价估算，非主力净流入）"
             if has_est
             else f"真实源覆盖率 {coverage:.0%}；估算行占比 {estimate_ratio:.0%}"
-        ),
+        )
+        + filt_note,
         "granularity": "daily",
     }
 

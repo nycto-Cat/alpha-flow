@@ -67,20 +67,49 @@ def query_capital_flow(
     )
 
 
+def _opt_float(v: Any) -> float | None:
+    if v is None or v == "":
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def capital_flow_rank(
     scope: str = "industry",
     days: int = 1,
     top_n: int = 20,
+    price_min: float | None = None,
+    price_max: float | None = None,
+    market_cap_min: float | None = None,
+    market_cap_max: float | None = None,
+    pe_max: float | None = None,
     **_extra: Any,
 ) -> ToolResult:
     from server.market import capital_flow as cf
 
     global _LAST_SUCCESS, _LAST_ASOF
+    # Allow filters via kwargs aliases from LLM plans
+    price_min = _opt_float(price_min if price_min is not None else _extra.get("price_min"))
+    price_max = _opt_float(price_max if price_max is not None else _extra.get("price_max"))
+    market_cap_min = _opt_float(
+        market_cap_min if market_cap_min is not None else _extra.get("market_cap_min")
+    )
+    market_cap_max = _opt_float(
+        market_cap_max if market_cap_max is not None else _extra.get("market_cap_max")
+    )
+    pe_max = _opt_float(pe_max if pe_max is not None else _extra.get("pe_max"))
     data = _run_async(
         cf.rank_flow,
         scope=scope or "industry",
         days=int(days or 1),
         top_n=int(top_n or 20),
+        price_min=price_min,
+        price_max=price_max,
+        market_cap_min=market_cap_min,
+        market_cap_max=market_cap_max,
+        pe_max=pe_max,
     )
     _LAST_SUCCESS = _now()
     _LAST_ASOF = _asof_dt(data.get("data_asof"))
@@ -91,9 +120,12 @@ def capital_flow_rank(
         f"{it.get('scope_key')}({float(it.get('net_inflow') or 0)/1e8:.2f}亿)"
         for it in top[:3]
     )
+    filt = data.get("filters_applied") or {}
+    filt_s = (" 过滤=" + ",".join(f"{k}:{v:g}" for k, v in filt.items())) if filt else ""
     summary = (
         f"{scope} {days}日净流入排行 Top{len(top)}；真实源覆盖率 {cov:.0%}。"
         f"{' 含估算值。' if data.get('has_estimate') else ''}"
+        f"{filt_s}"
         f"{(' 前三：' + head) if head else ''} {note}"
     ).strip()
     return ToolResult(
@@ -244,6 +276,8 @@ class CapitalFlowPlugin(AlphaFlowPlugin):
                 description=(
                     "区间净流入排行（industry|board|stock）；"
                     "days=1|3|5|10 为区间内逐日加总。含估算时摘要会标注。"
+                    "scope=stock 时可传 price_min/price_max/market_cap_min/"
+                    "market_cap_max/pe_max，在 SQL 层按快照过滤（市值单位：亿）。"
                 ),
                 parameters={
                     "type": "object",
@@ -254,6 +288,26 @@ class CapitalFlowPlugin(AlphaFlowPlugin):
                         },
                         "days": {"type": "integer", "description": "1|3|5|10"},
                         "top_n": {"type": "integer", "description": "默认20"},
+                        "price_min": {
+                            "type": "number",
+                            "description": "个股最低价（元），仅 scope=stock",
+                        },
+                        "price_max": {
+                            "type": "number",
+                            "description": "个股最高价（元），仅 scope=stock；如「10块以下」→10",
+                        },
+                        "market_cap_min": {
+                            "type": "number",
+                            "description": "最低总市值（亿元），仅 scope=stock",
+                        },
+                        "market_cap_max": {
+                            "type": "number",
+                            "description": "最高总市值（亿元），仅 scope=stock",
+                        },
+                        "pe_max": {
+                            "type": "number",
+                            "description": "最高市盈率，仅 scope=stock",
+                        },
                     },
                     "required": [],
                 },

@@ -150,6 +150,254 @@ async def check_citations(
     return issues, verified
 
 
+_STOCK_CODE_RE = re.compile(r"\b(\d{6})\b")
+
+
+def extract_user_constraints(task: str) -> dict[str, float]:
+    """Parse numeric hard constraints from user task text (price / mcap / PE)."""
+    t = task or ""
+    out: dict[str, float] = {}
+
+    # price_max — 「股价10块以下」「低于10元」「≤10」等
+    price_max_patterns = [
+        r"(?:股价|价格|单价)[^。；,\n]{0,16}?(?:≤|<=|＜|<|小于|低于|不超过)\s*(\d+(?:\.\d+)?)\s*(?:元|块)?",
+        r"(?:股价|价格|单价)[^。；,\n]{0,16}?(\d+(?:\.\d+)?)\s*(?:元|块)?\s*(?:以下|以内)",
+        r"(?:低于|小于|不超过)\s*(\d+(?:\.\d+)?)\s*(?:元|块)",
+        r"(\d+(?:\.\d+)?)\s*(?:元|块)\s*(?:以下|以内)",
+    ]
+    if re.search(r"(?:股价|价格|单价|元|块)", t):
+        price_max_patterns.append(r"(?:≤|<=)\s*(\d+(?:\.\d+)?)\s*(?:元|块)?")
+    for pat in price_max_patterns:
+        m = re.search(pat, t)
+        if m:
+            out["price_max"] = float(m.group(1))
+            break
+
+    # price_min — 「股价大于/以上 X 元」
+    price_min_patterns = [
+        r"(?:股价|价格|单价)[^。；,\n]{0,16}?(?:≥|>=|＞|>|大于|高于|不低于)\s*(\d+(?:\.\d+)?)\s*(?:元|块)?",
+        r"(?:股价|价格|单价)[^。；,\n]{0,16}?(\d+(?:\.\d+)?)\s*(?:元|块)?\s*(?:以上|及以上)",
+    ]
+    for pat in price_min_patterns:
+        m = re.search(pat, t)
+        if m:
+            out["price_min"] = float(m.group(1))
+            break
+
+    # market_cap_min / max（亿）
+    m = re.search(
+        r"市值\s*(?:≥|>=|＞|>|大于|超过|不低于)\s*(\d+(?:\.\d+)?)\s*亿",
+        t,
+    )
+    if m:
+        out["market_cap_min"] = float(m.group(1))
+    m = re.search(r"市值\s*(\d+(?:\.\d+)?)\s*亿\s*(?:以上|及以上)", t)
+    if m:
+        out["market_cap_min"] = float(m.group(1))
+    m = re.search(
+        r"市值\s*(?:≤|<=|＜|<|小于|低于|不超过)\s*(\d+(?:\.\d+)?)\s*亿",
+        t,
+    )
+    if m:
+        out["market_cap_max"] = float(m.group(1))
+    m = re.search(r"市值\s*(\d+(?:\.\d+)?)\s*亿\s*(?:以下|以内)", t)
+    if m:
+        out["market_cap_max"] = float(m.group(1))
+
+    # pe_max
+    m = re.search(
+        r"(?:PE|pe|市盈率)\s*(?:≤|<=|＜|<|小于|低于|不超过|以下|以内)\s*(\d+(?:\.\d+)?)",
+        t,
+    )
+    if m:
+        out["pe_max"] = float(m.group(1))
+    else:
+        m = re.search(r"(?:PE|pe|市盈率)\s*(\d+(?:\.\d+)?)\s*(?:以下|以内)", t)
+        if m:
+            out["pe_max"] = float(m.group(1))
+
+    return out
+
+
+def extract_answer_symbols(text: str) -> list[str]:
+    """Deduped 6-digit stock codes from model answer."""
+    seen: list[str] = []
+    for m in _STOCK_CODE_RE.finditer(text or ""):
+        code = m.group(1)
+        if code not in seen:
+            seen.append(code)
+    return seen
+
+
+async def check_constraints(
+    text: str,
+    *,
+    task_text: str | None = None,
+) -> list[GateIssue]:
+    """Deterministic constraint conformance vs stock_snapshots (anti brain-filter)."""
+    constraints = extract_user_constraints(task_text or "")
+    if not constraints:
+        return []
+    symbols = extract_answer_symbols(text)
+    if not symbols:
+        return []
+
+    from sqlalchemy import select
+
+    from server.storage.db import get_session_factory
+    from server.storage.models import StockSnapshot
+
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(
+                    StockSnapshot.symbol,
+                    StockSnapshot.latest,
+                    StockSnapshot.total_market_cap,
+                    StockSnapshot.pe,
+                ).where(StockSnapshot.symbol.in_(symbols))
+            )
+        ).all()
+    by_sym = {
+        str(r[0]): {
+            "latest_close": r[1],
+            "total_market_cap": r[2],
+            "pe": r[3],
+        }
+        for r in rows
+    }
+
+    issues: list[GateIssue] = []
+    for sym in symbols:
+        snap = by_sym.get(sym)
+        if not snap:
+            issues.append(
+                GateIssue(
+                    code="constraint_check",
+                    message=(
+                        f"列出的 {sym} 快照缺数据，无法验证约束，"
+                        "请补充 batch_query_quote 数据后重试"
+                    ),
+                    severity="veto",
+                )
+            )
+            continue
+
+        if "price_max" in constraints or "price_min" in constraints:
+            close = snap.get("latest_close")
+            if close is None:
+                issues.append(
+                    GateIssue(
+                        code="constraint_check",
+                        message=(
+                            f"列出的 {sym} 最新价缺失，无法验证约束，"
+                            "请补充 batch_query_quote 数据后重试"
+                        ),
+                        severity="veto",
+                    )
+                )
+            else:
+                close_f = float(close)
+                if "price_max" in constraints and close_f > constraints["price_max"] + 1e-9:
+                    pm = constraints["price_max"]
+                    issues.append(
+                        GateIssue(
+                            code="constraint_check",
+                            message=(
+                                f"列出的 {sym} 最新价 {close_f:.2f} 元，"
+                                f"违反用户约束 ≤{pm:g} 元，"
+                                f"请用 capital_flow_rank(price_max={pm:g}) 重新筛选"
+                            ),
+                            severity="veto",
+                        )
+                    )
+                if "price_min" in constraints and close_f < constraints["price_min"] - 1e-9:
+                    pm = constraints["price_min"]
+                    issues.append(
+                        GateIssue(
+                            code="constraint_check",
+                            message=(
+                                f"列出的 {sym} 最新价 {close_f:.2f} 元，"
+                                f"违反用户约束 ≥{pm:g} 元，"
+                                f"请用 capital_flow_rank(price_min={pm:g}) 重新筛选"
+                            ),
+                            severity="veto",
+                        )
+                    )
+
+        if "market_cap_min" in constraints or "market_cap_max" in constraints:
+            tmv = snap.get("total_market_cap")
+            if tmv is None:
+                issues.append(
+                    GateIssue(
+                        code="constraint_check",
+                        message=(
+                            f"列出的 {sym} 市值缺失，无法验证约束，"
+                            "请补充 batch_query_quote 数据后重试"
+                        ),
+                        severity="veto",
+                    )
+                )
+            else:
+                yi = float(tmv) / 1e8
+                if "market_cap_min" in constraints and yi < constraints["market_cap_min"] - 1e-9:
+                    mm = constraints["market_cap_min"]
+                    issues.append(
+                        GateIssue(
+                            code="constraint_check",
+                            message=(
+                                f"列出的 {sym} 市值 {yi:.2f} 亿，"
+                                f"违反用户约束 ≥{mm:g} 亿，"
+                                f"请用 capital_flow_rank(market_cap_min={mm:g}) 重新筛选"
+                            ),
+                            severity="veto",
+                        )
+                    )
+                if "market_cap_max" in constraints and yi > constraints["market_cap_max"] + 1e-9:
+                    mm = constraints["market_cap_max"]
+                    issues.append(
+                        GateIssue(
+                            code="constraint_check",
+                            message=(
+                                f"列出的 {sym} 市值 {yi:.2f} 亿，"
+                                f"违反用户约束 ≤{mm:g} 亿，"
+                                f"请用 capital_flow_rank(market_cap_max={mm:g}) 重新筛选"
+                            ),
+                            severity="veto",
+                        )
+                    )
+
+        if "pe_max" in constraints:
+            pe = snap.get("pe")
+            if pe is None:
+                issues.append(
+                    GateIssue(
+                        code="constraint_check",
+                        message=(
+                            f"列出的 {sym} PE 缺失，无法验证约束，"
+                            "请补充 batch_query_quote 数据后重试"
+                        ),
+                        severity="veto",
+                    )
+                )
+            elif float(pe) > constraints["pe_max"] + 1e-9:
+                pm = constraints["pe_max"]
+                issues.append(
+                    GateIssue(
+                        code="constraint_check",
+                        message=(
+                            f"列出的 {sym} PE {float(pe):.2f}，"
+                            f"违反用户约束 ≤{pm:g}，"
+                            f"请用 capital_flow_rank(pe_max={pm:g}) 重新筛选"
+                        ),
+                        severity="veto",
+                    )
+                )
+
+    return issues[:8]
+
+
 def _mask_non_claim_noise(text: str) -> str:
     """Strip structural tokens so date/id fragments are not treated as claimed figures."""
     t = text or ""
@@ -240,7 +488,11 @@ def is_demo_data_batch(tool_results: list[ToolResult]) -> bool:
     return all(is_demo_source(tr.source) for tr in tool_results)
 
 
-def allowed_number_set(tool_results: list[ToolResult]) -> set[str]:
+def allowed_number_set(
+    tool_results: list[ToolResult],
+    *,
+    task_text: str | None = None,
+) -> set[str]:
     allowed: set[str] = set()
     for tr in tool_results:
         _flatten_numbers_from_obj(tr.data, allowed)
@@ -256,6 +508,14 @@ def allowed_number_set(tool_results: list[ToolResult]) -> set[str]:
                     allowed.add(f"{v:.4f}")
                     allowed.add(f"{v}%")
                     allowed.add(f"{v:.2f}%")
+    # User-stated constraints (e.g. 「10块以下」) are not fabrications
+    if task_text:
+        _flatten_numbers_from_obj(task_text, allowed)
+        for v in extract_user_constraints(task_text).values():
+            allowed.add(str(v))
+            allowed.add(f"{v:g}")
+            allowed.add(f"{v:.2f}")
+            allowed.add(f"{v:.1f}")
     # expand canons
     expanded: set[str] = set()
     for a in list(allowed):
@@ -273,11 +533,16 @@ def allowed_number_set(tool_results: list[ToolResult]) -> set[str]:
     return expanded
 
 
-def check_numbers(text: str, tool_results: list[ToolResult]) -> list[GateIssue]:
+def check_numbers(
+    text: str,
+    tool_results: list[ToolResult],
+    *,
+    task_text: str | None = None,
+) -> list[GateIssue]:
     settings = get_settings()
     if not settings.number_check_enabled:
         return []
-    allowed = allowed_number_set(tool_results)
+    allowed = allowed_number_set(tool_results, task_text=task_text)
     issues: list[GateIssue] = []
     for raw in extract_numbers(text):
         variants = {
@@ -475,6 +740,7 @@ async def run_risk_gate(
     backtest_id: str | None = None,
     factor_evaluation_ids: list[str] | None = None,
     allowed_context_card_ids: list[str] | None = None,
+    task_text: str | None = None,
     settings: Settings | None = None,
     provider: ModelProvider | None = None,
     skip_llm: bool = False,
@@ -484,7 +750,7 @@ async def run_risk_gate(
         return GateResult(decision="pass", sanitized_text=text)
 
     issues: list[GateIssue] = []
-    issues.extend(check_numbers(text, tool_results))
+    issues.extend(check_numbers(text, tool_results, task_text=task_text))
     fresh = check_freshness(tool_results, settings=settings)
     # Freshness: warn by default; escalate to veto only if settings want — plan says
     # "强制附警示或打回". For M3 we attach warn and let officer decide; if only freshness
@@ -499,6 +765,7 @@ async def run_risk_gate(
         + list(evidence_card_ids or []),
     )
     issues.extend(cite_issues)
+    issues.extend(await check_constraints(text, task_text=task_text))
     wording_issues, sanitized = check_banned_phrases(text)
     issues.extend(wording_issues)
 
