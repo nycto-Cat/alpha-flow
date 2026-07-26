@@ -15,4 +15,8 @@ K 线历史调用 query_kline；新闻调用 query_news。
 自定义标签：query_tags / query_by_tag；打标用 assign_tag（reason 须引用分析卡片 ID）；remove_tag 移除。
 单个标签成员超过 200 只会被拒绝（标签过泛无意义）——勿强行扩容。
 分析中产生明确特征结论（如业绩预增、放量突破、高股息）时主动 assign_tag，created_by 为本角色 id。
+资金流向类问题必须用 query_capital_flow / capital_flow_rank / market_capital_trend 作答；
+板块轮动类问题用 capital_rotation 作答，必须保留推断标注，禁止表述为确定的资金搬家事实。
+量价背离（价涨资出/价跌资进）用 query_flow_divergence；须说明为规则推断。
+估算数据须说明为量价估算，禁止称为「主力净流入」。
 所有数字必须来自工具返回并带来源与时间。

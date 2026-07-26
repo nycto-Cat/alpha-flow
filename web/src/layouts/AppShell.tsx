@@ -8,6 +8,7 @@ import {
 const NAV: { to: string; label: string; end?: boolean }[] = [
   { to: "/", label: "工作台", end: true },
   { to: "/stocks", label: "行情" },
+  { to: "/stocks?tab=capital", label: "资金流向" },
   { to: "/tags", label: "标签" },
   { to: "/chat", label: "会话" },
   { to: "/roles", label: "角色" },
@@ -80,23 +81,54 @@ function AppShellInner() {
           <span className="text-[15px] font-semibold tracking-wide text-ink">AlphaFlow</span>
         </div>
         <nav className="flex flex-1 flex-col gap-0.5 p-3" aria-label="主导航">
-          {NAV.map((item) => (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              end={item.end}
-              className={({ isActive }) =>
-                [
-                  "rounded-[8px] px-3 py-2 text-[13px] transition-colors duration-150",
-                  isActive
-                    ? "bg-elevated text-accent"
-                    : "text-muted hover:bg-elevated/60 hover:text-ink",
-                ].join(" ")
-              }
-            >
-              {item.label}
-            </NavLink>
-          ))}
+          {NAV.map((item) => {
+            const [path, qs] = item.to.split("?");
+            const wantTab = qs ? new URLSearchParams(qs).get("tab") : null;
+            const curTab = new URLSearchParams(location.search).get("tab");
+            const active =
+              item.end
+                ? location.pathname === path
+                : path === "/stocks"
+                  ? location.pathname === "/stocks" &&
+                    (wantTab === "capital" ? curTab === "capital" : curTab !== "capital")
+                  : location.pathname === path || location.pathname.startsWith(`${path}/`);
+            const cls = [
+              "rounded-[8px] px-3 py-2 text-[13px] transition-colors duration-150",
+              active
+                ? "bg-elevated text-accent"
+                : "text-muted hover:bg-elevated/60 hover:text-ink",
+            ].join(" ");
+            // Query-string targets: use Link so only one sidebar item is aria-current
+            if (path === "/stocks") {
+              return (
+                <Link
+                  key={item.to}
+                  to={item.to}
+                  className={cls}
+                  aria-current={active ? "page" : undefined}
+                >
+                  {item.label}
+                </Link>
+              );
+            }
+            return (
+              <NavLink
+                key={item.to}
+                to={item.to}
+                end={item.end}
+                className={({ isActive }) =>
+                  [
+                    "rounded-[8px] px-3 py-2 text-[13px] transition-colors duration-150",
+                    isActive
+                      ? "bg-elevated text-accent"
+                      : "text-muted hover:bg-elevated/60 hover:text-ink",
+                  ].join(" ")
+                }
+              >
+                {item.label}
+              </NavLink>
+            );
+          })}
         </nav>
         <p className="border-t border-line px-4 py-3 text-[11px] text-muted">
           研究辅助 · 非荐股工具

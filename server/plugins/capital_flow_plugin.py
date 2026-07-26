@@ -1,0 +1,325 @@
+"""Capital-flow tools: pool history, rank, market/external trend."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from server.core.tools import ToolResult
+from server.plugins.base import AlphaFlowPlugin, FreshnessReport, PluginSpec, Tool, ToolHandler
+
+_LAST_SUCCESS: datetime | None = None
+_LAST_ASOF: datetime | None = None
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _run_async(async_fn, *args: Any, **kwargs: Any) -> Any:
+    from server.core.loopref import run_coro_on_main
+
+    return run_coro_on_main(
+        lambda: async_fn(*args, **kwargs),
+        timeout=120,
+        label="capital_flow",
+    )
+
+
+def _asof_dt(value: str | None) -> datetime:
+    if not value:
+        return _now()
+    try:
+        return datetime.fromisoformat(f"{value}T15:00:00+08:00").astimezone(timezone.utc)
+    except ValueError:
+        return _now()
+
+
+def query_capital_flow(
+    scope: str = "stock",
+    key: str = "",
+    days: int = 20,
+    **_extra: Any,
+) -> ToolResult:
+    from server.market import capital_flow as cf
+
+    global _LAST_SUCCESS, _LAST_ASOF
+    if not key:
+        return ToolResult(
+            data={"ok": False, "error": "missing key"},
+            summary="query_capital_flow 缺少 key",
+            source="plugin.capital_flow.query_capital_flow",
+            data_asof=_now(),
+            granularity="daily",
+        )
+    data = _run_async(cf.query_flow, scope, key, days=int(days or 20))
+    _LAST_SUCCESS = _now()
+    _LAST_ASOF = _asof_dt(data.get("data_asof"))
+    n = len(data.get("items") or [])
+    has_est = bool(data.get("has_estimate"))
+    est_note = "；含量价估算值（非主力净流入）" if has_est else ""
+    return ToolResult(
+        data=data,
+        summary=f"{scope}/{key} 近 {n} 日资金流{est_note}",
+        source="plugin.capital_flow.query_capital_flow",
+        data_asof=_LAST_ASOF,
+        granularity="daily",
+    )
+
+
+def capital_flow_rank(
+    scope: str = "industry",
+    days: int = 1,
+    top_n: int = 20,
+    **_extra: Any,
+) -> ToolResult:
+    from server.market import capital_flow as cf
+
+    global _LAST_SUCCESS, _LAST_ASOF
+    data = _run_async(
+        cf.rank_flow,
+        scope=scope or "industry",
+        days=int(days or 1),
+        top_n=int(top_n or 20),
+    )
+    _LAST_SUCCESS = _now()
+    _LAST_ASOF = _asof_dt(data.get("data_asof"))
+    cov = float(data.get("real_coverage") or 0)
+    note = data.get("note") or ""
+    top = data.get("top") or data.get("items") or []
+    head = "、".join(
+        f"{it.get('scope_key')}({float(it.get('net_inflow') or 0)/1e8:.2f}亿)"
+        for it in top[:3]
+    )
+    summary = (
+        f"{scope} {days}日净流入排行 Top{len(top)}；真实源覆盖率 {cov:.0%}。"
+        f"{' 含估算值。' if data.get('has_estimate') else ''}"
+        f"{(' 前三：' + head) if head else ''} {note}"
+    ).strip()
+    return ToolResult(
+        data=data,
+        summary=summary,
+        source="plugin.capital_flow.capital_flow_rank",
+        data_asof=_LAST_ASOF,
+        granularity="daily",
+    )
+
+
+def market_capital_trend(days: int = 20, **_extra: Any) -> ToolResult:
+    from server.market import capital_flow as cf
+
+    global _LAST_SUCCESS, _LAST_ASOF
+    data = _run_async(cf.market_trend, days=int(days or 20))
+    _LAST_SUCCESS = _now()
+    _LAST_ASOF = _asof_dt(data.get("data_asof"))
+    latest = data.get("latest") or {}
+    label = latest.get("external_label") or "—"
+    net = float(latest.get("market_net_inflow") or 0)
+    amt = float(latest.get("market_amount") or 0)
+    est_note = "；含量价估算" if data.get("has_estimate") else ""
+    return ToolResult(
+        data=data,
+        summary=(
+            f"场内净流入 {net/1e8:.2f}亿，成交额 {amt/1e8:.0f}亿，"
+            f"场外推断={label}{est_note}"
+        ),
+        source="plugin.capital_flow.market_capital_trend",
+        data_asof=_LAST_ASOF,
+        granularity="daily",
+    )
+
+
+def capital_rotation(
+    mode: str = "snapshot",
+    days: int | None = None,
+    top_n: int = 5,
+    **_extra: Any,
+) -> ToolResult:
+    from server.research import capital_rotation as rot
+
+    global _LAST_SUCCESS, _LAST_ASOF
+    data = _run_async(
+        rot.capital_rotation,
+        mode or "snapshot",
+        days=days,
+        top_n=int(top_n or 5),
+    )
+    _LAST_SUCCESS = _now()
+    asof = data.get("data_asof")
+    if not asof:
+        tds = data.get("trade_dates") or []
+        asof = tds[-1] if tds else None
+    _LAST_ASOF = _asof_dt(asof if isinstance(asof, str) else None)
+    mode_s = data.get("mode") or mode
+    note = data.get("inference_note") or rot.INFERENCE_NOTE
+    if mode_s == "snapshot":
+        ctx = data.get("context_label") or "—"
+        top_in = "、".join(
+            f"{x.get('scope_key')}" for x in (data.get("top_inflow") or [])[:3]
+        )
+        summary = f"板块轮动快照：上下文={ctx}；流入前三={top_in or '—'}。※{note}"
+    elif mode_s == "pairs":
+        n = len(data.get("pairs") or [])
+        summary = f"跷跷板对 {n} 对（r<{rot.CORRELATION_THRESHOLD}）。※{note}"
+    else:
+        n = len(data.get("rotating") or [])
+        summary = f"进行中的轮动推断 {n} 条。※{note}"
+    return ToolResult(
+        data=data,
+        summary=summary,
+        source="plugin.capital_flow.capital_rotation",
+        data_asof=_LAST_ASOF,
+        granularity="daily",
+    )
+
+
+def query_flow_divergence(days: int = 5, top_n: int = 20, **_extra: Any) -> ToolResult:
+    from server.research import flow_divergence as fd
+
+    global _LAST_SUCCESS, _LAST_ASOF
+    data = _run_async(fd.query_flow_divergence, days=int(days or 5), top_n=int(top_n or 20))
+    _LAST_SUCCESS = _now()
+    _LAST_ASOF = _asof_dt(data.get("trade_date") if isinstance(data.get("trade_date"), str) else None)
+    items = data.get("items") or []
+    head = "、".join(
+        f"{it.get('symbol')}({it.get('direction_label')})" for it in items[:5]
+    )
+    summary = (
+        f"量价背离 {len(items)} 条"
+        + (f"：{head}" if head else "")
+        + "。※统计规则推断，非账户级资金追踪。"
+    )
+    return ToolResult(
+        data=data,
+        summary=summary,
+        source="plugin.capital_flow.query_flow_divergence",
+        data_asof=_LAST_ASOF,
+        granularity="daily",
+    )
+
+
+class CapitalFlowPlugin(AlphaFlowPlugin):
+    spec = PluginSpec(
+        name="capital_flow",
+        version="0.3.0",
+        category="data",
+        description="资金流向池 + 板块轮动推断 + 量价背离",
+        env_keys=[],
+        status="active",
+    )
+
+    def tools(self) -> list[Tool]:
+        return [
+            Tool(
+                name="query_capital_flow",
+                description=(
+                    "查询单池资金流历史（个股/行业/板块/市场）。"
+                    "估算数据为量价估算，禁止称为主力净流入。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "scope": {
+                            "type": "string",
+                            "description": "stock|industry|board|market",
+                        },
+                        "key": {
+                            "type": "string",
+                            "description": "股票代码/行业名/板块名/ALL",
+                        },
+                        "days": {"type": "integer", "description": "默认20"},
+                    },
+                    "required": ["scope", "key"],
+                },
+            ),
+            Tool(
+                name="capital_flow_rank",
+                description=(
+                    "区间净流入排行（industry|board|stock）；"
+                    "days=1|3|5|10 为区间内逐日加总。含估算时摘要会标注。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "scope": {
+                            "type": "string",
+                            "description": "industry|board|stock",
+                        },
+                        "days": {"type": "integer", "description": "1|3|5|10"},
+                        "top_n": {"type": "integer", "description": "默认20"},
+                    },
+                    "required": [],
+                },
+            ),
+            Tool(
+                name="market_capital_trend",
+                description="场内外水位序列、成交额趋势、场外推断标签（入场|离场|观望）。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "days": {"type": "integer", "description": "默认20"},
+                    },
+                    "required": [],
+                },
+            ),
+            Tool(
+                name="capital_rotation",
+                description=(
+                    "板块轮动统计推断：snapshot=流入/流出对照+上下文标签；"
+                    "pairs=负相关跷跷板对；streaks=连续≥3日流出→流入清单。"
+                    "结果为统计推断，禁止表述为确定的资金搬家事实。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "description": "snapshot|pairs|streaks",
+                        },
+                        "days": {
+                            "type": "integer",
+                            "description": "snapshot:1|3|5|10；pairs:默认60",
+                        },
+                        "top_n": {"type": "integer", "description": "pairs 返回对数，默认5"},
+                    },
+                    "required": [],
+                },
+            ),
+            Tool(
+                name="query_flow_divergence",
+                description=(
+                    "量价背离清单：价涨资出(warn/看空)与价跌资进(info/看多)；"
+                    "返回方向/涨跌幅/净流入/连续天数。统计规则推断，非账户级事实。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "days": {"type": "integer", "description": "窗口默认5"},
+                        "top_n": {"type": "integer", "description": "默认20"},
+                    },
+                    "required": [],
+                },
+            ),
+        ]
+
+    def handlers(self) -> dict[str, ToolHandler]:
+        return {
+            "query_capital_flow": query_capital_flow,
+            "capital_flow_rank": capital_flow_rank,
+            "market_capital_trend": market_capital_trend,
+            "capital_rotation": capital_rotation,
+            "query_flow_divergence": query_flow_divergence,
+        }
+
+    def healthcheck(self) -> bool:
+        return True
+
+    def freshness(self) -> FreshnessReport:
+        return FreshnessReport(
+            source="plugin.capital_flow",
+            category="data",
+            last_success_at=_LAST_SUCCESS,
+            last_data_asof=_LAST_ASOF or _LAST_SUCCESS,
+            status="fresh" if _LAST_SUCCESS else "n/a",
+            detail="capital_flows + 轮动推断 + 量价背离",
+        )

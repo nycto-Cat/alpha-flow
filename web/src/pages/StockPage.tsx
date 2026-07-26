@@ -13,6 +13,7 @@ import {
   CardHeader,
   DemoDataBanner,
 } from "../components/ui";
+import { CapitalFlowMiniCard } from "../components/CapitalFlowMiniCard";
 import { formatDataAsOf } from "../lib/dataAsOf";
 import { accentAlpha, useThemeTokens } from "../styles/tokens";
 
@@ -959,6 +960,8 @@ export function StockPage() {
 
       {demo ? <DemoDataBanner /> : null}
       {error ? <p className="text-[13px] text-up">{error}</p> : null}
+
+      {bareCode ? <CapitalFlowMiniCard symbol={bareCode} /> : null}
 
       <div className="grid gap-4 xl:grid-cols-[1fr_320px]">
         <div className="space-y-4">

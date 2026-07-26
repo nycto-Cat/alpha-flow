@@ -20,6 +20,7 @@ from server.api.research import router as research_router
 from server.api.settings import router as settings_router
 from server.api.stocks import router as stocks_router
 from server.api.classification import router as classification_router
+from server.api.capital import router as capital_router
 from server.api.logs import router as logs_router
 from server.config import ConfigError, get_settings, reload_settings
 from server.core.model_provider import ModelProvider
@@ -95,6 +96,7 @@ app.include_router(plugins_router)
 app.include_router(research_router)
 app.include_router(settings_router)
 app.include_router(classification_router)
+app.include_router(capital_router)
 app.include_router(stocks_router)
 app.include_router(logs_router)
 

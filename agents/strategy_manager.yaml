@@ -4,7 +4,7 @@ builtin: true
 description: 接收用户任务、拆解执行计划、调度专家角色并汇总结论；唯一可与用户直接对话的内置角色。
 system_prompt_file: prompts/strategy_manager.md
 model: null
-allowed_tools: [query_quote, query_kline, query_financials, query_news, query_macro, query_announcements, list_valid_factors, rank_stocks_by_factor, rank_by_composite, query_boards, query_board_members, assign_tag, remove_tag, query_tags, query_by_tag]
+allowed_tools: [query_quote, query_kline, query_financials, query_news, query_macro, query_announcements, list_valid_factors, rank_stocks_by_factor, rank_by_composite, query_boards, query_board_members, assign_tag, remove_tag, query_tags, query_by_tag, query_capital_flow, capital_flow_rank, market_capital_trend, capital_rotation, query_flow_divergence]
 memory_policy:
   read: [working, cards, graph, knowledge]
   write: [cards]

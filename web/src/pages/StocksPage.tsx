@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import {
   Badge,
   Banner,
@@ -12,6 +12,7 @@ import {
   THead,
   TR,
 } from "../components/ui";
+import { CapitalFlowPanel } from "../components/CapitalFlowPanel";
 import { formatCnClock, formatDataAsOf } from "../lib/dataAsOf";
 
 type StockRow = {
@@ -135,6 +136,23 @@ function setsEqual(a: Set<string>, b: Set<string>): boolean {
 
 export function StocksPage() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const pageTab: "screen" | "capital" =
+    searchParams.get("tab") === "capital" ? "capital" : "screen";
+  const setPageTab = useCallback(
+    (id: "screen" | "capital") => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (id === "capital") next.set("tab", "capital");
+          else next.delete("tab");
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
   const [keyword, setKeyword] = useState("");
   const [industry, setIndustry] = useState("");
   const [industries, setIndustries] = useState<{ industry: string; count: number }[]>([]);
@@ -619,7 +637,30 @@ export function StocksPage() {
             <p className="mt-1 text-[13px] text-muted">
               全 A 快照筛选 · Agent 选股工作台
             </p>
+            <div className="mt-3 flex gap-1 border-b border-line">
+              {(
+                [
+                  ["screen", "行情筛选"],
+                  ["capital", "资金流向"],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setPageTab(id)}
+                  className={[
+                    "border-b-2 px-3 py-1.5 text-[13px]",
+                    pageTab === id
+                      ? "border-accent text-accent"
+                      : "border-transparent text-muted hover:text-ink",
+                  ].join(" ")}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
+          {pageTab === "screen" ? (
           <div className="flex flex-wrap items-center gap-2">
             <Badge tone={asOf || meta.view_mode === "eod" ? "warn" : meta.session_active ? "fresh" : "info"}>
               {asOf
@@ -658,8 +699,13 @@ export function StocksPage() {
               {phase === "refreshing" ? "刷新中…" : "手动刷新"}
             </Button>
           </div>
+          ) : null}
         </div>
 
+        {pageTab === "capital" ? (
+          <CapitalFlowPanel />
+        ) : (
+        <>
         {asOf ? (
           <p className="rounded-[8px] border border-accent-dim/40 bg-elevated px-3 py-2 text-[12px] text-ink">
             当前查看：<span className="font-num text-accent">{asOf} 收盘</span>
@@ -1149,8 +1195,11 @@ export function StocksPage() {
             </Button>
           </div>
         </div>
+        </>
+        )}
       </div>
 
+      {pageTab === "screen" ? (
       <aside className="w-full shrink-0 space-y-3 lg:w-[320px]">
         <div className="rounded-[8px] border border-line bg-panel p-4">
           <h2 className="text-[13px] font-semibold uppercase tracking-[0.05em] text-muted">
@@ -1204,6 +1253,7 @@ export function StocksPage() {
         </p>
         {meta.source?.includes("demo") ? <DemoDataBanner /> : null}
       </aside>
+      ) : null}
     </div>
   );
 }

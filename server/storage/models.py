@@ -574,3 +574,31 @@ class AppSetting(Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
 
+
+class CapitalFlow(Base):
+    """Daily capital-flow pool row: stock / industry / board / market / external."""
+
+    __tablename__ = "capital_flows"
+    __table_args__ = (
+        UniqueConstraint("scope", "scope_key", "trade_date", name="uq_capital_flows_scope_key_date"),
+        Index("ix_capital_flows_scope_trade_date", "scope", "trade_date"),
+        Index("ix_capital_flows_scope_key_trade_date", "scope_key", "trade_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    scope: Mapped[str] = mapped_column(String(16), nullable=False)  # stock|industry|board|market|external
+    scope_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    net_inflow: Mapped[float] = mapped_column(Float, nullable=False)
+    main_net_inflow: Mapped[float | None] = mapped_column(Float, nullable=True)
+    est_net_inflow: Mapped[float | None] = mapped_column(Float, nullable=True)
+    gross_inflow: Mapped[float | None] = mapped_column(Float, nullable=True)
+    gross_outflow: Mapped[float | None] = mapped_column(Float, nullable=True)
+    amount: Mapped[float | None] = mapped_column(Float, nullable=True)
+    method: Mapped[str] = mapped_column(String(16), nullable=False)  # real_ths|real_em|estimate
+    source: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+

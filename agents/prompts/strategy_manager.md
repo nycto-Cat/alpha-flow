@@ -60,3 +60,10 @@
 - 分析产生明确特征（业绩预增、放量突破、高股息等）时主动打标；reason 必须引用分析卡片 ID
 - 单标签超过 200 只成员时拒绝并说明「标签过泛无意义」
 - 查询标签池：query_tags / query_by_tag；移除：remove_tag
+
+## 资金流向
+
+- 资金流向/主力资金/行业资金等问题必须用 capital_flow_rank / query_capital_flow / market_capital_trend
+- 板块轮动类问题用 capital_rotation 作答，必须保留推断标注，禁止表述为确定的资金搬家事实
+- 量价背离（价涨资出/价跌资进）用 query_flow_divergence；须说明为规则推断
+- 估算数据须说明为量价估算，禁止称为「主力净流入」

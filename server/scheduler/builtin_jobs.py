@@ -628,6 +628,85 @@ async def job_close_snapshot(job_id: str, **_kw: Any) -> dict[str, Any]:
     )
 
 
+def _fmt_yi(v: float) -> str:
+    return f"{v / 1e8:.2f}亿"
+
+
+async def job_capital_flow(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """15:35 资金流向：真实源(THS→EM) + 量价估算 + 行业/板块/市场/场外聚合。"""
+    from server.market import capital_flow as cf
+
+    try:
+        result = await cf.run_capital_flow_job()
+    except Exception as exc:  # noqa: BLE001
+        err = f"{type(exc).__name__}: {exc}"
+        await append_run_log(job_id, status="error", message=err[:4000], detail={"error": err})
+        return await publish_proactive(
+            job_id=job_id,
+            title="资金流向采集失败",
+            body=f"【资金流向失败】{err}",
+            role_id="data_analyst",
+            push_mode="job_session",
+        )
+
+    td = result.get("trade_date") or "—"
+    net = float(result.get("market_net_inflow") or 0)
+    label = result.get("external_label") or "观望"
+    cov = float(result.get("real_coverage") or 0)
+    top_in = result.get("top_inflow_industries") or []
+    top_out = result.get("top_outflow_industries") or []
+    in_line = "、".join(
+        f"{x.get('key')}({_fmt_yi(float(x.get('net_inflow') or 0))})" for x in top_in
+    ) or "—"
+    out_line = "、".join(
+        f"{x.get('key')}({_fmt_yi(float(x.get('net_inflow') or 0))})" for x in top_out
+    ) or "—"
+    est_note = ""
+    if result.get("has_estimate") or cov < 0.999:
+        est_note = f"\n※ 真实源覆盖率 {cov:.0%}；未覆盖部分为量价估算（非主力净流入）。"
+    cons = result.get("conservation") or {}
+    cons_note = ""
+    if not cons.get("ok", True):
+        cons_note = "\n⚠ 守恒校验未通过，已记 data_source_status warning。"
+
+    # 量价背离：扫描 + 写卡片 + 日报尾部
+    div_payload: dict[str, Any] = {}
+    div_note = ""
+    try:
+        from datetime import date as date_cls
+
+        from server.research import flow_divergence as fd
+
+        td_d = None
+        try:
+            td_d = date_cls.fromisoformat(str(td)[:10])
+        except ValueError:
+            td_d = None
+        div_payload = await fd.run_divergence_after_job(trade_date=td_d)
+        div_note = fd.format_divergence_push_lines(list(div_payload.get("items") or []), limit=10)
+        if div_note:
+            div_note = "\n" + div_note
+    except Exception as exc:  # noqa: BLE001
+        div_payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        div_note = f"\n⚠ 量价背离扫描失败：{type(exc).__name__}"
+
+    body = (
+        f"【资金日报】{td}\n"
+        f"场内净流入 {_fmt_yi(net)}；场外推断={label}\n"
+        f"行业流入前三：{in_line}\n"
+        f"行业流出前三：{out_line}"
+        f"{est_note}{cons_note}{div_note}"
+    )
+    pub = await publish_proactive(
+        job_id=job_id,
+        title="资金日报",
+        body=body,
+        role_id="data_analyst",
+        push_mode="job_session",
+    )
+    return {**pub, **result, "divergence": div_payload}
+
+
 async def job_announcement_ingest(job_id: str, **_kw: Any) -> dict[str, Any]:
     """Daily 17:30 — query announcements for watchlist+positions; ingest PDFs; push majors."""
     from server.knowledge.connectors import announcement as ann_conn
@@ -803,6 +882,7 @@ HANDLERS: dict[str, Any] = {
     "board_sync": job_board_sync,
     "stock_snapshot_refresh": job_stock_snapshot_refresh,
     "close_snapshot": job_close_snapshot,
+    "capital_flow": job_capital_flow,
     "data_reconcile": job_data_reconcile,
     "custom": job_custom,
 }
@@ -942,6 +1022,15 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "handler": "close_snapshot",
         "prompt": "15:35 强制拉取全市场收盘快照并归档 stock_daily",
         "push_mode": "timeline_only",
+    },
+    {
+        "id": "builtin_capital_flow",
+        "name": "资金流向采集",
+        "cron": "35 15 * * mon-fri",
+        "role_id": "data_analyst",
+        "handler": "capital_flow",
+        "prompt": "收盘后资金流向：THS/EM 真实源 + 量价估算 + 行业/板块/市场聚合",
+        "push_mode": "job_session",
     },
     {
         "id": "builtin_data_reconcile",

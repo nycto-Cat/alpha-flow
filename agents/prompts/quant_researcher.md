@@ -43,3 +43,9 @@ rank_by_composite / factor_usage_stats / run_factor_backtest。
 可用 query_boards / query_board_members / assign_tag / remove_tag / query_tags / query_by_tag。
 因子选股命中池可打特征标签（如「高 IC 候选」）；reason 须引用分析卡片 ID。
 单标签超过 200 只拒绝（过泛无意义）。
+
+## 资金流向
+
+资金流向类问题必须用 query_capital_flow / capital_flow_rank / market_capital_trend；
+板块轮动类问题用 capital_rotation 作答，必须保留推断标注，禁止表述为确定的资金搬家事实。
+估算数据须说明为量价估算，禁止称为「主力净流入」。
