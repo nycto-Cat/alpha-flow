@@ -586,7 +586,6 @@ export function PaperPage() {
     };
   }, [equity, equityCompare]);
 
-  const agentAlpha = equityCompare?.latest?.agent_alpha;
   const mechRet =
     accountList.find((a) => a.id === "paper_mechanical")?.cumulative_return ??
     equityCompare?.latest?.mechanical_return ??
