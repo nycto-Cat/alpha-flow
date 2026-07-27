@@ -135,13 +135,16 @@ class TestPlaceOrderRules(unittest.IsolatedAsyncioTestCase):
         # cleanup — only this account + test symbol
         from sqlalchemy import delete
 
-        from server.storage.models import TradeAccount, TradeRecord, WorkingPosition
+        from server.storage.models import TradeAccount, TradePosition, TradeRecord
 
         factory = get_session_factory()
         async with factory() as db:
             await db.execute(delete(TradeRecord).where(TradeRecord.account_id == account_id))
             await db.execute(
-                delete(WorkingPosition).where(WorkingPosition.symbol == symbol)
+                delete(TradePosition).where(
+                    TradePosition.account_id == account_id,
+                    TradePosition.symbol == symbol,
+                )
             )
             await db.execute(delete(TradeAccount).where(TradeAccount.id == account_id))
             await db.commit()

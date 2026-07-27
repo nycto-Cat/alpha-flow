@@ -72,6 +72,12 @@ async def api_equity(
     return {"items": items, "count": len(items)}
 
 
+@router.get("/equity/compare")
+async def api_equity_compare(days: int = Query(120, ge=7, le=730)) -> dict[str, Any]:
+    """Agent vs 机械基准 dual curves + alpha."""
+    return await te.equity_compare(days=days)
+
+
 @router.get("/symbols")
 async def api_symbol_search(q: str = Query("", max_length=32)) -> dict[str, Any]:
     items = await te.search_symbols(q)
@@ -79,6 +85,73 @@ async def api_symbol_search(q: str = Query("", max_length=32)) -> dict[str, Any]
 
 
 @router.post("/settle")
-async def api_settle(account_id: str | None = None) -> dict[str, Any]:
+async def api_settle(account_id: str | None = None, all_accounts: bool = False) -> dict[str, Any]:
     """Manual settle (same as 15:45 job)."""
+    if all_accounts or account_id is None:
+        return await te.settle_all_paper()
     return await te.settle_daily(account_id=account_id)
+
+
+class AutoConfigBody(BaseModel):
+    enabled: bool | None = None
+    target_return_pct: float | None = None
+    deadline: str | None = None
+    max_positions: int | None = Field(default=None, ge=1, le=20)
+    max_position_pct: float | None = Field(default=None, ge=1, le=100)
+    stop_loss_pct: float | None = None
+    take_profit_pct: float | None = None
+    max_daily_orders: int | None = Field(default=None, ge=1, le=50)
+    universe: str | None = None
+    mechanical_top_k: int | None = Field(default=None, ge=1, le=20)
+    qty_pct_min: float | None = Field(default=None, ge=1, le=100)
+    confirm_enable: bool = False
+
+
+@router.get("/auto/config")
+async def api_get_auto_config() -> dict[str, Any]:
+    from server.trading import auto_config as acfg
+
+    cfg = await acfg.get_auto_config()
+    summary = await te.account_summary()
+    progress = acfg.progress_snapshot(cfg, equity=float(summary.get("total_assets") or 0))
+    return {"key": acfg.KEY_TRADING_AUTO, "value": cfg, "progress": progress}
+
+
+@router.put("/auto/config")
+async def api_put_auto_config(body: AutoConfigBody) -> dict[str, Any]:
+    from server.trading import auto_config as acfg
+
+    payload = {k: v for k, v in body.model_dump().items() if k != "confirm_enable" and v is not None}
+    try:
+        saved = await acfg.save_auto_config(payload, confirm_enable=body.confirm_enable)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    summary = await te.account_summary()
+    progress = acfg.progress_snapshot(
+        saved.get("value") or {},
+        equity=float(summary.get("total_assets") or 0),
+    )
+    return {**saved, "progress": progress}
+
+
+@router.get("/auto/logs")
+async def api_auto_logs(days: int = Query(60, ge=1, le=365)) -> dict[str, Any]:
+    from server.trading import auto_trade as at
+
+    items = await at.list_auto_logs(days=days)
+    return {"items": items, "count": len(items)}
+
+
+@router.get("/auto/experiments")
+async def api_auto_experiments() -> dict[str, Any]:
+    from server.trading import auto_trade as at
+
+    return await at.experiment_stats()
+
+
+@router.post("/auto/run")
+async def api_auto_run(force: bool = False) -> dict[str, Any]:
+    """Manual trigger (respects enabled unless force=true)."""
+    from server.trading import auto_trade as at
+
+    return await at.run_auto_trade(force=force)

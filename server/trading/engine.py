@@ -18,8 +18,8 @@ from server.storage.models import (
     StockSnapshot,
     TradeAccount,
     TradeAccountDaily,
+    TradePosition,
     TradeRecord,
-    WorkingPosition,
 )
 from server.trading.fees import commission_for_notional, sell_fees
 
@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 CN_TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_ACCOUNT_ID = "paper_default"
+MECHANICAL_ACCOUNT_ID = "paper_mechanical"
 DEFAULT_INITIAL_CASH = 10000.0
 LOT_SIZE = 100
 HS300_SYMBOL = "000300"
@@ -86,28 +87,56 @@ def sell_cash_proceeds(price: float, quantity: float) -> dict[str, float]:
 
 async def ensure_default_account(db: AsyncSession | None = None) -> TradeAccount:
     if db is not None:
-        return await _ensure_account(db)
+        return await _ensure_builtin_account(db, DEFAULT_ACCOUNT_ID, name="Agent 模拟盘")
     factory = get_session_factory()
     async with factory() as session:
-        return await _ensure_account(session)
+        return await _ensure_builtin_account(session, DEFAULT_ACCOUNT_ID, name="Agent 模拟盘")
 
 
-async def _ensure_account(db: AsyncSession) -> TradeAccount:
-    row = await db.get(TradeAccount, DEFAULT_ACCOUNT_ID)
+async def ensure_mechanical_account(db: AsyncSession | None = None) -> TradeAccount:
+    if db is not None:
+        return await _ensure_builtin_account(
+            db, MECHANICAL_ACCOUNT_ID, name="机械基准", extra_meta={"role": "mechanical_baseline"}
+        )
+    factory = get_session_factory()
+    async with factory() as session:
+        return await _ensure_builtin_account(
+            session, MECHANICAL_ACCOUNT_ID, name="机械基准", extra_meta={"role": "mechanical_baseline"}
+        )
+
+
+async def _ensure_builtin_account(
+    db: AsyncSession,
+    account_id: str,
+    *,
+    name: str,
+    extra_meta: dict[str, Any] | None = None,
+) -> TradeAccount:
+    row = await db.get(TradeAccount, account_id)
     if row is not None:
         return row
-    # Derive cash from existing working positions
-    pos_cost = (
-        await db.execute(select(func.coalesce(func.sum(WorkingPosition.quantity * WorkingPosition.cost), 0.0)))
-    ).scalar()
-    cost_sum = float(pos_cost or 0.0)
-    cash = max(0.0, DEFAULT_INITIAL_CASH - cost_sum)
+    meta: dict[str, Any] = {"name": name}
+    if extra_meta:
+        meta.update(extra_meta)
+    # Agent account: derive cash from existing trade_positions if any
+    cash = DEFAULT_INITIAL_CASH
+    if account_id == DEFAULT_ACCOUNT_ID:
+        pos_cost = (
+            await db.execute(
+                select(func.coalesce(func.sum(TradePosition.quantity * TradePosition.cost), 0.0)).where(
+                    TradePosition.account_id == account_id
+                )
+            )
+        ).scalar()
+        cost_sum = float(pos_cost or 0.0)
+        cash = max(0.0, DEFAULT_INITIAL_CASH - cost_sum)
+        meta["seeded_from_positions"] = True
     row = TradeAccount(
-        id=DEFAULT_ACCOUNT_ID,
+        id=account_id,
         type="paper",
         cash=cash,
         initial_cash=DEFAULT_INITIAL_CASH,
-        meta={"seeded_from_positions": True},
+        meta=meta,
     )
     db.add(row)
     await db.commit()
@@ -115,16 +144,24 @@ async def _ensure_account(db: AsyncSession) -> TradeAccount:
     return row
 
 
+async def _resolve_account(db: AsyncSession, account_id: str) -> TradeAccount:
+    if account_id == DEFAULT_ACCOUNT_ID:
+        return await _ensure_builtin_account(db, DEFAULT_ACCOUNT_ID, name="Agent 模拟盘")
+    if account_id == MECHANICAL_ACCOUNT_ID:
+        return await _ensure_builtin_account(
+            db, MECHANICAL_ACCOUNT_ID, name="机械基准", extra_meta={"role": "mechanical_baseline"}
+        )
+    row = await db.get(TradeAccount, account_id)
+    if row is None:
+        raise OrderError("account_not_found", f"账户不存在：{account_id}")
+    return row
+
+
 async def get_or_create_account(account_id: str | None = None) -> TradeAccount:
     aid = account_id or DEFAULT_ACCOUNT_ID
     factory = get_session_factory()
     async with factory() as db:
-        if aid == DEFAULT_ACCOUNT_ID:
-            return await _ensure_account(db)
-        row = await db.get(TradeAccount, aid)
-        if row is None:
-            raise OrderError("account_not_found", f"账户不存在：{aid}")
-        return row
+        return await _resolve_account(db, aid)
 
 
 async def latest_price(symbol: str) -> float | None:
@@ -162,7 +199,10 @@ async def sellable_quantity(
     async def _run(session: AsyncSession) -> float:
         pos = (
             await session.execute(
-                select(WorkingPosition).where(WorkingPosition.symbol == code)
+                select(TradePosition).where(
+                    TradePosition.account_id == account_id,
+                    TradePosition.symbol == code,
+                )
             )
         ).scalar_one_or_none()
         if pos is None or float(pos.quantity or 0) <= 0:
@@ -198,6 +238,7 @@ async def place_order(
     card_id: str | None = None,
     note: str | None = None,
     trade_time: datetime | None = None,
+    require_card: bool = False,
 ) -> dict[str, Any]:
     """Execute a paper fill. Raises OrderError on rejection."""
     aid = account_id or DEFAULT_ACCOUNT_ID
@@ -205,6 +246,8 @@ async def place_order(
     side_n = (side or "").strip().lower()
     if side_n not in {"buy", "sell"}:
         raise OrderError("invalid_side", "方向须为 buy 或 sell")
+    if require_card and not (card_id or "").strip():
+        raise OrderError("missing_card", "自动交易必须关联决策卡片 card_id")
     validate_lot(quantity)
     qty = float(int(round(float(quantity))))
 
@@ -221,12 +264,15 @@ async def place_order(
 
     factory = get_session_factory()
     async with factory() as db:
-        account = await _ensure_account(db) if aid == DEFAULT_ACCOUNT_ID else await db.get(TradeAccount, aid)
-        if account is None:
-            raise OrderError("account_not_found", f"账户不存在：{aid}")
+        account = await _resolve_account(db, aid)
 
         pos = (
-            await db.execute(select(WorkingPosition).where(WorkingPosition.symbol == code))
+            await db.execute(
+                select(TradePosition).where(
+                    TradePosition.account_id == aid,
+                    TradePosition.symbol == code,
+                )
+            )
         ).scalar_one_or_none()
 
         if side_n == "buy":
@@ -238,13 +284,14 @@ async def place_order(
                 )
             account.cash = float(account.cash) - fees["total_debit"]
             if pos is None:
-                pos = WorkingPosition(
+                pos = TradePosition(
                     id=uuid4().hex,
+                    account_id=aid,
                     symbol=code,
                     quantity=qty,
                     cost=fill_price,
                     notes=note,
-                    meta={"account_id": aid},
+                    meta={},
                 )
                 db.add(pos)
             else:
@@ -344,11 +391,13 @@ async def account_summary(account_id: str | None = None) -> dict[str, Any]:
     aid = account_id or DEFAULT_ACCOUNT_ID
     factory = get_session_factory()
     async with factory() as db:
-        account = await _ensure_account(db) if aid == DEFAULT_ACCOUNT_ID else await db.get(TradeAccount, aid)
-        if account is None:
-            raise OrderError("account_not_found", f"账户不存在：{aid}")
+        account = await _resolve_account(db, aid)
         positions = (
-            await db.execute(select(WorkingPosition).order_by(WorkingPosition.symbol))
+            await db.execute(
+                select(TradePosition)
+                .where(TradePosition.account_id == aid)
+                .order_by(TradePosition.symbol)
+            )
         ).scalars().all()
         mv = 0.0
         details: list[dict[str, Any]] = []
@@ -375,9 +424,13 @@ async def account_summary(account_id: str | None = None) -> dict[str, Any]:
         initial = float(account.initial_cash)
         cum_pnl = total - initial
         cum_ret = (cum_pnl / initial) if initial else 0.0
+        name = None
+        if isinstance(account.meta, dict):
+            name = account.meta.get("name")
         return {
             "id": account.id,
             "type": account.type,
+            "name": name,
             "cash": round(cash, 4),
             "initial_cash": round(initial, 4),
             "market_value": round(mv, 4),
@@ -403,7 +456,7 @@ async def list_orders(
     start = cutoff - timedelta(days=max(1, int(days)))
     factory = get_session_factory()
     async with factory() as db:
-        await _ensure_account(db)
+        await _resolve_account(db, aid)
         q = select(TradeRecord).where(
             TradeRecord.account_id == aid,
             TradeRecord.trade_date >= start,
@@ -422,9 +475,13 @@ async def list_positions_paper(account_id: str | None = None) -> list[dict[str, 
     day = cn_trade_date()
     factory = get_session_factory()
     async with factory() as db:
-        await _ensure_account(db)
+        await _resolve_account(db, aid)
         rows = (
-            await db.execute(select(WorkingPosition).order_by(WorkingPosition.symbol))
+            await db.execute(
+                select(TradePosition)
+                .where(TradePosition.account_id == aid)
+                .order_by(TradePosition.symbol)
+            )
         ).scalars().all()
         out: list[dict[str, Any]] = []
         for r in rows:
@@ -462,8 +519,10 @@ async def settle_daily(
     day = as_of or cn_trade_date()
     factory = get_session_factory()
     async with factory() as db:
-        account = await _ensure_account(db)
-        positions = (await db.execute(select(WorkingPosition))).scalars().all()
+        account = await _resolve_account(db, aid)
+        positions = (
+            await db.execute(select(TradePosition).where(TradePosition.account_id == aid))
+        ).scalars().all()
         mv = 0.0
         priced: list[dict[str, Any]] = []
         for p in positions:
@@ -568,7 +627,7 @@ async def equity_curve(
     start = cn_trade_date() - timedelta(days=max(1, int(days)))
     factory = get_session_factory()
     async with factory() as db:
-        await _ensure_account(db)
+        await _resolve_account(db, aid)
         rows = (
             await db.execute(
                 select(TradeAccountDaily)
@@ -591,6 +650,38 @@ async def equity_curve(
             }
             for r in rows
         ]
+
+
+async def equity_compare(*, days: int = 120) -> dict[str, Any]:
+    """Agent vs mechanical cumulative returns + alpha."""
+    await ensure_mechanical_account()
+    agent = await equity_curve(account_id=DEFAULT_ACCOUNT_ID, days=days)
+    mech = await equity_curve(account_id=MECHANICAL_ACCOUNT_ID, days=days)
+    agent_sum = await account_summary(DEFAULT_ACCOUNT_ID)
+    mech_sum = await account_summary(MECHANICAL_ACCOUNT_ID)
+    a_ret = float(agent_sum.get("cumulative_return") or 0)
+    m_ret = float(mech_sum.get("cumulative_return") or 0)
+    return {
+        "agent": agent,
+        "mechanical": mech,
+        "agent_account_id": DEFAULT_ACCOUNT_ID,
+        "mechanical_account_id": MECHANICAL_ACCOUNT_ID,
+        "latest": {
+            "agent_return": a_ret,
+            "mechanical_return": m_ret,
+            "agent_alpha": round(a_ret - m_ret, 6),
+            "agent_assets": agent_sum.get("total_assets"),
+            "mechanical_assets": mech_sum.get("total_assets"),
+        },
+    }
+
+
+async def settle_all_paper(*, as_of: date | None = None) -> dict[str, Any]:
+    """Settle Agent + mechanical accounts."""
+    await ensure_mechanical_account()
+    agent = await settle_daily(account_id=DEFAULT_ACCOUNT_ID, as_of=as_of)
+    mech = await settle_daily(account_id=MECHANICAL_ACCOUNT_ID, as_of=as_of)
+    return {"ok": True, "agent": agent, "mechanical": mech}
 
 
 async def search_symbols(q: str, *, limit: int = 12) -> list[dict[str, Any]]:

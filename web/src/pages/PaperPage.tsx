@@ -75,7 +75,67 @@ type EquityPoint = {
 
 type SymHit = { symbol: string; name?: string | null; last?: number | null };
 
-type TabId = "positions" | "trades" | "equity";
+type TabId = "positions" | "trades" | "equity" | "auto" | "experiments";
+
+type AutoProgress = {
+  current_return_pct?: number;
+  target_return_pct?: number;
+  return_progress?: number;
+  time_progress?: number;
+  days_remaining?: number;
+  daily_return_needed_pct?: number | null;
+  deadline?: string | null;
+  enabled?: boolean;
+};
+
+type AutoConfig = {
+  enabled?: boolean;
+  target_return_pct?: number;
+  deadline?: string | null;
+  max_positions?: number;
+  max_position_pct?: number;
+  stop_loss_pct?: number;
+  take_profit_pct?: number;
+  max_daily_orders?: number;
+  universe?: string;
+  mechanical_top_k?: number;
+  qty_pct_min?: number;
+};
+
+type AutoLog = {
+  id: string;
+  trade_date: string;
+  decision?: { summary?: string; actions?: any[]; candidate_pool?: any };
+  executed?: any[];
+  blocked?: any[];
+  holds?: any[];
+  progress?: AutoProgress;
+};
+
+type EquityCompare = {
+  agent?: EquityPoint[];
+  mechanical?: EquityPoint[];
+  latest?: {
+    agent_return?: number;
+    mechanical_return?: number;
+    agent_alpha?: number;
+  };
+};
+
+function ProgressBar({ value, label }: { value: number; label: string }) {
+  const pct = Math.max(0, Math.min(100, value * 100));
+  return (
+    <div>
+      <div className="mb-1 flex justify-between text-[11px] text-muted">
+        <span>{label}</span>
+        <span className="font-num">{pct.toFixed(0)}%</span>
+      </div>
+      <div className="h-2 overflow-hidden rounded-full bg-elevated">
+        <div className="h-full rounded-full bg-accent" style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  );
+}
 
 function fmt2(n: number | null | undefined): string {
   if (n == null || Number.isNaN(n)) return "—";
@@ -99,6 +159,7 @@ export function PaperPage() {
   const [positions, setPositions] = useState<Position[]>([]);
   const [trades, setTrades] = useState<Trade[]>([]);
   const [equity, setEquity] = useState<EquityPoint[]>([]);
+  const [equityCompare, setEquityCompare] = useState<EquityCompare | null>(null);
   const [anyDemo, setAnyDemo] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -111,13 +172,23 @@ export function PaperPage() {
   const [qty, setQty] = useState(100);
   const [hits, setHits] = useState<SymHit[]>([]);
   const [showHits, setShowHits] = useState(false);
+  const [autoCfg, setAutoCfg] = useState<AutoConfig>({});
+  const [autoProgress, setAutoProgress] = useState<AutoProgress | null>(null);
+  const [autoLogs, setAutoLogs] = useState<AutoLog[]>([]);
+  const [experiments, setExperiments] = useState<any>(null);
+  const [autoDraft, setAutoDraft] = useState<AutoConfig>({});
+  const [autoSaving, setAutoSaving] = useState(false);
 
   const refresh = useCallback(async () => {
-    const [accRes, posRes, ordRes, eqRes] = await Promise.all([
+    const [accRes, posRes, ordRes, eqRes, cmpRes, autoRes, logRes, expRes] = await Promise.all([
       fetch("/api/paper/account"),
       fetch("/api/paper/positions"),
       fetch("/api/paper/orders?days=180"),
       fetch("/api/paper/equity?days=180"),
+      fetch("/api/paper/equity/compare?days=180"),
+      fetch("/api/paper/auto/config"),
+      fetch("/api/paper/auto/logs?days=90"),
+      fetch("/api/paper/auto/experiments"),
     ]);
     if (!accRes.ok) throw new Error(await accRes.text());
     if (!posRes.ok) throw new Error(await posRes.text());
@@ -132,6 +203,20 @@ export function PaperPage() {
       const ed = await eqRes.json();
       setEquity((ed.items || []) as EquityPoint[]);
     }
+    if (cmpRes.ok) {
+      setEquityCompare(await cmpRes.json());
+    }
+    if (autoRes.ok) {
+      const ad = await autoRes.json();
+      setAutoCfg(ad.value || {});
+      setAutoDraft(ad.value || {});
+      setAutoProgress(ad.progress || null);
+    }
+    if (logRes.ok) {
+      const ld = await logRes.json();
+      setAutoLogs((ld.items || []) as AutoLog[]);
+    }
+    if (expRes.ok) setExperiments(await expRes.json());
     const needQuote = ((posData.items || []) as Position[])
       .filter((p) => p.last == null)
       .map((p) => p.symbol);
@@ -179,6 +264,38 @@ export function PaperPage() {
     const item = (data.items || [])[0];
     if (item?.last != null) setPrice(String(Number(item.last).toFixed(2)));
     if (item?.name) setSymName(String(item.name));
+  };
+
+  const saveAutoConfig = async (next: AutoConfig, confirmEnable = false) => {
+    setAutoSaving(true);
+    try {
+      const res = await fetch("/api/paper/auto/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...next, confirm_enable: confirmEnable }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.detail || res.statusText);
+      setAutoCfg(data.value || next);
+      setAutoDraft(data.value || next);
+      setAutoProgress(data.progress || null);
+      await refresh();
+    } finally {
+      setAutoSaving(false);
+    }
+  };
+
+  const toggleAuto = async () => {
+    const turningOn = !autoDraft.enabled;
+    if (turningOn) {
+      const ok = window.confirm(
+        "确认开启自动交易？将按目标收益与风控硬闸门在每个交易日 15:40 自动下单（默认关，可随时关闭）。",
+      );
+      if (!ok) return;
+      await saveAutoConfig({ ...autoDraft, enabled: true }, true);
+    } else {
+      await saveAutoConfig({ ...autoDraft, enabled: false }, false);
+    }
   };
 
   const feePreview = useMemo(() => {
@@ -265,13 +382,20 @@ export function PaperPage() {
 
   const equityOption = useMemo(() => {
     const theme = getChartTheme();
-    const dates = equity.map((e) => e.trade_date);
+    const agent = equityCompare?.agent?.length ? equityCompare.agent : equity;
+    const mech = equityCompare?.mechanical || [];
+    const dateSet = new Set<string>();
+    agent.forEach((e) => dateSet.add(e.trade_date));
+    mech.forEach((e) => dateSet.add(e.trade_date));
+    const dates = Array.from(dateSet).sort();
+    const agentMap = Object.fromEntries(agent.map((e) => [e.trade_date, e]));
+    const mechMap = Object.fromEntries(mech.map((e) => [e.trade_date, e]));
     return {
       backgroundColor: theme.backgroundColor,
       color: theme.color,
       tooltip: { trigger: "axis", ...theme.tooltip },
       legend: {
-        data: ["累计收益", "沪深300"],
+        data: ["Agent", "机械基准", "沪深300"],
         textStyle: theme.legend?.textStyle,
       },
       grid: { left: 48, right: 24, top: 36, bottom: 28 },
@@ -290,22 +414,31 @@ export function PaperPage() {
       },
       series: [
         {
-          name: "累计收益",
+          name: "Agent",
           type: "line",
-          data: equity.map((e) => e.cumulative_return),
+          data: dates.map((d) => agentMap[d]?.cumulative_return ?? null),
+          showSymbol: false,
+          lineStyle: { width: 2 },
+        },
+        {
+          name: "机械基准",
+          type: "line",
+          data: dates.map((d) => mechMap[d]?.cumulative_return ?? null),
           showSymbol: false,
           lineStyle: { width: 2 },
         },
         {
           name: "沪深300",
           type: "line",
-          data: equity.map((e) => e.hs300_return ?? null),
+          data: dates.map((d) => agentMap[d]?.hs300_return ?? mechMap[d]?.hs300_return ?? null),
           showSymbol: false,
           lineStyle: { width: 1.5, type: "dashed" },
         },
       ],
     };
-  }, [equity]);
+  }, [equity, equityCompare]);
+
+  const agentAlpha = equityCompare?.latest?.agent_alpha;
 
   return (
     <div className="w-full space-y-5">
@@ -329,7 +462,7 @@ export function PaperPage() {
       {error ? <p className="text-[13px] text-up">{error}</p> : null}
 
       {/* 资产卡 */}
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
         {[
           { label: "现金", value: fmt2(account?.cash), tone: "text-ink" },
           { label: "持仓市值", value: fmt2(account?.market_value), tone: "text-ink" },
@@ -339,12 +472,112 @@ export function PaperPage() {
             value: `${fmt2(account?.cumulative_pnl)}（${fmtPct(account?.cumulative_return)}）`,
             tone: pnlTone(account?.cumulative_pnl),
           },
+          {
+            label: "Agent 增值（vs 机械）",
+            value: fmtPct(agentAlpha),
+            tone: pnlTone(agentAlpha),
+          },
         ].map((c) => (
           <div key={c.label} className="rounded-[8px] border border-line bg-panel px-4 py-3">
             <p className="text-[11px] text-muted">{c.label}</p>
             <p className={["mt-1 font-num text-[18px] font-semibold", c.tone].join(" ")}>{c.value}</p>
           </div>
         ))}
+      </div>
+
+      {/* 目标进度 */}
+      {autoProgress ? (
+        <div className="rounded-[8px] border border-line bg-panel px-4 py-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-[14px] font-medium text-ink">自动交易 · 目标进度</h2>
+            <Badge tone={autoCfg.enabled ? "fresh" : "warn"}>
+              {autoCfg.enabled ? "已开启" : "已关闭"}
+            </Badge>
+          </div>
+          <div className="grid gap-3 md:grid-cols-3">
+            <ProgressBar
+              label={`收益 ${fmt2(autoProgress.current_return_pct)}% / 目标 ${fmt2(autoProgress.target_return_pct)}%`}
+              value={Number(autoProgress.return_progress) || 0}
+            />
+            <ProgressBar label="时间进度" value={Number(autoProgress.time_progress) || 0} />
+            <div className="text-[12px] text-muted">
+              <p>
+                剩余 <span className="font-num text-ink">{autoProgress.days_remaining ?? "—"}</span> 天
+                {autoProgress.deadline ? ` · 截止 ${autoProgress.deadline}` : ""}
+              </p>
+              <p className="mt-1">
+                预计需日均{" "}
+                <span className="font-num text-ink">
+                  {autoProgress.daily_return_needed_pct != null
+                    ? `${fmt2(autoProgress.daily_return_needed_pct)}%`
+                    : "—"}
+                </span>{" "}
+                达标
+              </p>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* 自动交易设置 */}
+      <div className="rounded-[8px] border border-line bg-panel px-4 py-4">
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <h2 className="text-[14px] font-medium text-ink">自动交易设置</h2>
+          <Button size="sm" variant="secondary" disabled={autoSaving} onClick={() => void toggleAuto().catch((e: Error) => setError(e.message))}>
+            {autoDraft.enabled ? "关闭自动交易" : "开启自动交易"}
+          </Button>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {(
+            [
+              ["target_return_pct", "目标收益 %", "number"],
+              ["deadline", "期限 YYYY-MM-DD", "date"],
+              ["max_positions", "最大持仓数", "number"],
+              ["max_position_pct", "单票仓位 %", "number"],
+              ["stop_loss_pct", "止损 %", "number"],
+              ["take_profit_pct", "止盈 %", "number"],
+              ["max_daily_orders", "日订单上限", "number"],
+              ["mechanical_top_k", "机械基准 Top-K", "number"],
+              ["qty_pct_min", "下单比例下限 %", "number"],
+            ] as const
+          ).map(([key, label, typ]) => (
+            <label key={key} className="block text-[12px] text-muted">
+              {label}
+              <input
+                type={typ}
+                className="mt-1 w-full rounded-[6px] border border-line bg-elevated px-3 py-2 font-num text-[13px] text-ink"
+                value={(autoDraft as any)[key] ?? ""}
+                onChange={(e) =>
+                  setAutoDraft((d) => ({
+                    ...d,
+                    [key]:
+                      typ === "number"
+                        ? e.target.value === ""
+                          ? undefined
+                          : Number(e.target.value)
+                        : e.target.value,
+                  }))
+                }
+              />
+            </label>
+          ))}
+        </div>
+        <div className="mt-3 flex gap-2">
+          <Button
+            size="sm"
+            disabled={autoSaving}
+            onClick={() =>
+              void saveAutoConfig({ ...autoDraft, enabled: Boolean(autoCfg.enabled) }).catch((e: Error) =>
+                setError(e.message),
+              )
+            }
+          >
+            保存设置
+          </Button>
+          <p className="self-center text-[11px] text-muted">
+            风控在代码层强制；15:40 任务执行。宇宙：{autoDraft.universe || "全A非ST"}
+          </p>
+        </div>
       </div>
 
       {/* 下单面板 */}
@@ -480,6 +713,8 @@ export function PaperPage() {
             ["positions", "持仓"],
             ["trades", "成交记录"],
             ["equity", "收益曲线"],
+            ["auto", "决策日志"],
+            ["experiments", "目标实验"],
           ] as const
         ).map(([id, label]) => (
           <button
@@ -637,6 +872,151 @@ export function PaperPage() {
             <ReactECharts option={equityOption} style={{ height: 280 }} opts={{ renderer: "canvas" }} />
           </div>
         )
+      ) : null}
+
+      {tab === "auto" ? (
+        autoLogs.length === 0 ? (
+          <p className="rounded-[8px] border border-line bg-panel py-12 text-center text-[13px] text-muted">
+            暂无自动交易决策日志。开启后每个交易日 15:40 写入。
+          </p>
+        ) : (
+          <div className="space-y-3">
+            {autoLogs.map((log) => (
+              <article key={log.id} className="rounded-[8px] border border-line bg-panel px-4 py-3">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <h3 className="font-num text-[13px] text-accent">{log.trade_date}</h3>
+                  <p className="text-[12px] text-muted">{log.decision?.summary || "—"}</p>
+                </div>
+                {(log.holds || []).length > 0 ? (
+                  <p className="mt-2 text-[12px] text-ink">
+                    观望：{(log.holds || []).map((h: any) => h.rationale).join("；")}
+                  </p>
+                ) : null}
+                {(log.executed || []).length > 0 ? (
+                  <ul className="mt-2 space-y-1 text-[12px] text-ink">
+                    {(log.executed || []).map((e: any, i: number) => (
+                      <li key={i}>
+                        {e.side} {e.symbol} ×{e.quantity} @{e.price}
+                        {e.pool_override ? (
+                          <Badge tone="warn" title="池外覆盖买入">
+                            {" "}
+                            池外
+                          </Badge>
+                        ) : null}
+                        {e.qty_pct_clamped ? (
+                          <Badge tone="info" title="quantity_pct 已截断">
+                            {" "}
+                            截断
+                          </Badge>
+                        ) : null}{" "}
+                        · {e.rationale}
+                        {e.card_id ? (
+                          <>
+                            {" "}
+                            ·{" "}
+                            <Link className="text-accent" to={`/memory?card=${e.card_id}`}>
+                              卡片 {String(e.card_id).slice(0, 8)}
+                            </Link>
+                          </>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                {(log.blocked || []).length > 0 ? (
+                  <div className="mt-2 rounded-[6px] border border-warn/40 bg-warn/10 px-3 py-2 text-[12px]">
+                    <p className="text-warn">风控拦截</p>
+                    <ul className="mt-1 space-y-0.5 text-muted">
+                      {(log.blocked || []).map((b: any, i: number) => (
+                        <li key={i}>
+                          {b.side} {b.symbol}：{b.reason}（{b.code}）
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+              </article>
+            ))}
+          </div>
+        )
+      ) : null}
+
+      {tab === "experiments" ? (
+        <div className="rounded-[8px] border border-line bg-panel px-4 py-4">
+          <h3 className="text-[14px] font-medium text-ink">目标达成统计</h3>
+          <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div>
+              <p className="text-[11px] text-muted">历史轮次</p>
+              <p className="font-num text-[18px] text-ink">{experiments?.count ?? 0}</p>
+            </div>
+            <div>
+              <p className="text-[11px] text-muted">达成率</p>
+              <p className="font-num text-[18px] text-ink">
+                {experiments?.hit_rate != null ? fmtPct(experiments.hit_rate) : "—"}
+              </p>
+            </div>
+            <div>
+              <p className="text-[11px] text-muted">平均收益</p>
+              <p className={["font-num text-[18px]", pnlTone(experiments?.avg_return)].join(" ")}>
+                {experiments?.avg_return != null ? fmtPct(experiments.avg_return) : "—"}
+              </p>
+            </div>
+            <div>
+              <p className="text-[11px] text-muted">超额 vs 沪深300</p>
+              <p className={["font-num text-[18px]", pnlTone(experiments?.excess_vs_hs300)].join(" ")}>
+                {experiments?.excess_vs_hs300 != null ? fmtPct(experiments.excess_vs_hs300) : "—"}
+              </p>
+            </div>
+            <div>
+              <p className="text-[11px] text-muted">池外覆盖胜率</p>
+              <p className="font-num text-[18px] text-ink">
+                {experiments?.pool_override?.win_rate != null
+                  ? fmtPct(experiments.pool_override.win_rate)
+                  : "—"}
+                <span className="ml-1 text-[11px] text-muted">
+                  ({experiments?.pool_override?.wins ?? 0}/{experiments?.pool_override?.count ?? 0})
+                </span>
+              </p>
+            </div>
+          </div>
+          <p className="mt-2 text-[11px] text-muted">
+            最差轮次 {experiments?.worst_return != null ? fmtPct(experiments.worst_return) : "—"} ·{" "}
+            {experiments?.note || ""}
+          </p>
+          {(experiments?.pool_override?.items || []).length > 0 ? (
+            <div className="mt-3">
+              <p className="text-[12px] text-ink">池外决策明细</p>
+              <ul className="mt-1 max-h-40 space-y-1 overflow-auto text-[12px] text-muted">
+                {(experiments.pool_override.items as any[]).map((it, i) => (
+                  <li key={i}>
+                    <Badge tone="warn">池外</Badge> {it.trade_date} {it.symbol} @
+                    {fmt2(it.price)} → 标价 {fmt2(it.mark_price)}（{fmtPct(it.pnl_pct)}）
+                    {it.win ? " 胜" : " 负"}
+                    {it.card_id ? (
+                      <>
+                        {" "}
+                        ·{" "}
+                        <Link className="text-accent" to={`/memory?card=${it.card_id}`}>
+                          卡片
+                        </Link>
+                      </>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+          <ul className="mt-3 max-h-64 space-y-1 overflow-auto text-[12px] text-muted">
+            {(experiments?.rounds || []).map((r: any) => (
+              <li key={r.round_id || r.started_at}>
+                <span className="font-num text-ink">{String(r.started_at || "").slice(0, 10)}</span>
+                {" → "}
+                {r.ended_at ? String(r.ended_at).slice(0, 10) : "进行中"} · 收益{" "}
+                {fmtPct(r.realized_return)} · {r.hit_target ? "达标" : "未达标"} · {r.reason}
+              </li>
+            ))}
+          </ul>
+        </div>
       ) : null}
 
       <p className="text-[12px] text-muted">

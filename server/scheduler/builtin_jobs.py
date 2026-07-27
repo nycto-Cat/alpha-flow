@@ -682,11 +682,11 @@ async def job_valuation_backfill(job_id: str, **_kw: Any) -> dict[str, Any]:
 
 
 async def job_trade_settle(job_id: str, **_kw: Any) -> dict[str, Any]:
-    """15:45 paper account mark-to-market vs stock_daily + HS300."""
+    """15:45 paper account mark-to-market vs stock_daily + HS300 (Agent + 机械基准)."""
     from server.trading import engine as te
 
     try:
-        result = await te.settle_daily()
+        result = await te.settle_all_paper()
     except Exception as exc:  # noqa: BLE001
         err = f"{type(exc).__name__}: {exc}"
         await append_run_log(job_id, status="error", message=err[:4000], detail={"error": err})
@@ -697,17 +697,57 @@ async def job_trade_settle(job_id: str, **_kw: Any) -> dict[str, Any]:
             role_id="strategy_manager",
             push_mode="timeline_only",
         )
+    agent = result.get("agent") or {}
+    mech = result.get("mechanical") or {}
     body = (
-        f"【模拟盘结算】{result.get('trade_date')}\n"
-        f"现金 {result.get('cash')} · 市值 {result.get('market_value')} · "
-        f"总资产 {result.get('total_assets')}\n"
-        f"日盈亏 {result.get('daily_pnl')} · 累计收益 {float(result.get('cumulative_return') or 0):.2%}"
+        f"【模拟盘结算】{agent.get('trade_date')}\n"
+        f"Agent 现金 {agent.get('cash')} · 市值 {agent.get('market_value')} · "
+        f"总资产 {agent.get('total_assets')} · 累计 {float(agent.get('cumulative_return') or 0):.2%}\n"
+        f"机械基准 总资产 {mech.get('total_assets')} · 累计 {float(mech.get('cumulative_return') or 0):.2%}"
     )
-    if result.get("hs300_return") is not None:
-        body += f" · 沪深300 {float(result['hs300_return']):.2%}"
+    a_ret = float(agent.get("cumulative_return") or 0)
+    m_ret = float(mech.get("cumulative_return") or 0)
+    body += f"\nAgent 增值（相对机械）{(a_ret - m_ret):.2%}"
+    if agent.get("hs300_return") is not None:
+        body += f" · 沪深300 {float(agent['hs300_return']):.2%}"
     pub = await publish_proactive(
         job_id=job_id,
         title="模拟盘日终结算",
+        body=body,
+        role_id="strategy_manager",
+        push_mode="timeline_only",
+    )
+    return {**pub, **result}
+
+
+async def job_auto_trade(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """15:40 paper auto-trade (skip when trading.auto.enabled=false)."""
+    from server.trading import auto_trade as at
+
+    try:
+        result = await at.run_auto_trade()
+    except Exception as exc:  # noqa: BLE001
+        err = f"{type(exc).__name__}: {exc}"
+        await append_run_log(job_id, status="error", message=err[:4000], detail={"error": err})
+        return await publish_proactive(
+            job_id=job_id,
+            title="自动交易失败",
+            body=f"【自动交易失败】{err}",
+            role_id="strategy_manager",
+            push_mode="timeline_only",
+        )
+    if result.get("skipped"):
+        await append_run_log(
+            job_id,
+            status="ok",
+            message="auto_trade disabled — skipped",
+            detail=result,
+        )
+        return {**result, "skipped": True}
+    body = str(result.get("push_body") or "自动交易完成")
+    pub = await publish_proactive(
+        job_id=job_id,
+        title="模拟盘自动交易",
         body=body,
         role_id="strategy_manager",
         push_mode="timeline_only",
@@ -1050,6 +1090,7 @@ HANDLERS: dict[str, Any] = {
     "data_reconcile": job_data_reconcile,
     "valuation_backfill": job_valuation_backfill,
     "trade_settle": job_trade_settle,
+    "auto_trade": job_auto_trade,
     "custom": job_custom,
 }
 
@@ -1196,6 +1237,15 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "strategy_manager",
         "handler": "trade_settle",
         "prompt": "15:45 按 stock_daily 收盘价重估模拟盘资产并写每日快照（含沪深300对比）",
+        "push_mode": "timeline_only",
+    },
+    {
+        "id": "builtin_auto_trade",
+        "name": "模拟盘自动交易",
+        "cron": "40 15 * * mon-fri",
+        "role_id": "strategy_manager",
+        "handler": "auto_trade",
+        "prompt": "15:40 目标驱动自动交易（代码风控硬闸门 + 决策卡片留痕）；enabled=false 跳过",
         "push_mode": "timeline_only",
     },
     {

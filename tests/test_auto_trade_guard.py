@@ -1,0 +1,317 @@
+"""Hard-gate unit tests for auto trading guard."""
+
+from __future__ import annotations
+
+import unittest
+
+from server.trading.guard import (
+    GuardContext,
+    ProposedOrder,
+    forced_stop_orders,
+    guard_order,
+    is_limit_down,
+    is_limit_up,
+)
+
+
+def _ctx(**kwargs) -> GuardContext:
+    base = GuardContext(
+        cash=10000.0,
+        total_assets=10000.0,
+        max_positions=4,
+        max_position_pct=40.0,
+        max_daily_orders=4,
+        today_order_count=0,
+        positions={},
+        quotes={
+            "600519": {
+                "name": "贵州茅台",
+                "last": 100.0,
+                "prev_close": 100.0,
+                "change_pct": 0.0,
+                "volume": 1e6,
+                "suspended": False,
+            },
+            "000001": {
+                "name": "*ST测试",
+                "last": 5.0,
+                "prev_close": 5.0,
+                "change_pct": 0.0,
+                "volume": 1e5,
+                "suspended": False,
+            },
+            "300001": {
+                "name": "创业板样例",
+                "last": 12.0,
+                "prev_close": 10.0,
+                "change_pct": 20.0,
+                "volume": 1e5,
+                "suspended": False,
+            },
+        },
+    )
+    for k, v in kwargs.items():
+        setattr(base, k, v)
+    return base
+
+
+class TestGuardRules(unittest.TestCase):
+    def test_limit_up_blocks_buy(self) -> None:
+        ctx = _ctx()
+        # 主板 10% limit: prev 10 → up 11
+        ctx.quotes["600000"] = {
+            "name": "测试涨停",
+            "last": 11.0,
+            "prev_close": 10.0,
+            "change_pct": 10.0,
+            "volume": 1e5,
+            "suspended": False,
+        }
+        self.assertTrue(is_limit_up("600000", ctx.quotes["600000"]))
+        v = guard_order(
+            ProposedOrder(
+                symbol="600000",
+                side="buy",
+                quantity=100,
+                rationale="追涨",
+                price=11.0,
+            ),
+            ctx,
+        )
+        self.assertFalse(v.ok)
+        self.assertEqual(v.code, "limit_up")
+
+    def test_limit_down_blocks_sell(self) -> None:
+        ctx = _ctx(
+            positions={"600000": {"quantity": 100, "sellable": 100, "cost": 10.0}},
+        )
+        ctx.quotes["600000"] = {
+            "name": "测试跌停",
+            "last": 9.0,
+            "prev_close": 10.0,
+            "change_pct": -10.0,
+            "volume": 1e5,
+            "suspended": False,
+        }
+        self.assertTrue(is_limit_down("600000", ctx.quotes["600000"]))
+        v = guard_order(
+            ProposedOrder(
+                symbol="600000",
+                side="sell",
+                quantity=100,
+                rationale="止损",
+                price=9.0,
+            ),
+            ctx,
+        )
+        self.assertFalse(v.ok)
+        self.assertEqual(v.code, "limit_down")
+
+    def test_st_banned(self) -> None:
+        ctx = _ctx()
+        v = guard_order(
+            ProposedOrder(symbol="000001", side="buy", quantity=100, rationale="捡尸", price=5.0),
+            ctx,
+        )
+        self.assertFalse(v.ok)
+        self.assertEqual(v.code, "st_banned")
+
+    def test_max_positions(self) -> None:
+        ctx = _ctx(
+            max_positions=1,
+            positions={"600519": {"quantity": 100, "sellable": 100, "cost": 100}},
+        )
+        v = guard_order(
+            ProposedOrder(symbol="600000", side="buy", quantity=100, rationale="加仓", price=10.0),
+            ctx,
+        )
+        # need quote for 600000
+        ctx.quotes["600000"] = {
+            "name": "浦发",
+            "last": 10.0,
+            "prev_close": 10.0,
+            "change_pct": 0,
+            "volume": 1,
+            "suspended": False,
+        }
+        v = guard_order(
+            ProposedOrder(symbol="600000", side="buy", quantity=100, rationale="加仓", price=10.0),
+            ctx,
+        )
+        self.assertFalse(v.ok)
+        self.assertEqual(v.code, "max_positions")
+
+    def test_max_position_pct(self) -> None:
+        ctx = _ctx(max_position_pct=10.0, total_assets=10000.0, cash=10000.0)
+        # 100 * 50 = 5000 → 50% > 10%
+        v = guard_order(
+            ProposedOrder(symbol="600519", side="buy", quantity=100, rationale="重仓", price=50.0),
+            ctx,
+        )
+        self.assertFalse(v.ok)
+        self.assertEqual(v.code, "max_position_pct")
+
+    def test_daily_order_cap(self) -> None:
+        ctx = _ctx(max_daily_orders=1, today_order_count=1)
+        v = guard_order(
+            ProposedOrder(symbol="600519", side="buy", quantity=100, rationale="再买", price=10.0),
+            ctx,
+        )
+        self.assertFalse(v.ok)
+        self.assertEqual(v.code, "daily_order_cap")
+
+    def test_empty_rationale_rejected(self) -> None:
+        ctx = _ctx()
+        v = guard_order(
+            ProposedOrder(symbol="600519", side="buy", quantity=100, rationale="  ", price=10.0),
+            ctx,
+        )
+        self.assertFalse(v.ok)
+        self.assertEqual(v.code, "empty_rationale")
+
+    def test_stop_loss_forced(self) -> None:
+        ctx = _ctx(
+            positions={"600519": {"quantity": 100, "sellable": 100, "cost": 100.0}},
+        )
+        ctx.quotes["600519"]["last"] = 90.0  # -10% < -8%
+        orders = forced_stop_orders(ctx, stop_loss_pct=-8.0, take_profit_pct=15.0)
+        self.assertEqual(len(orders), 1)
+        self.assertEqual(orders[0].side, "sell")
+        self.assertTrue(orders[0].forced)
+        self.assertEqual(orders[0].source, "stop_loss")
+
+    def test_forced_stop_passes_without_rationale_check_bypass(self) -> None:
+        """Forced stop-loss sells pass guard (price below stop but not limit-down)."""
+        ctx = _ctx(
+            positions={"600519": {"quantity": 100, "sellable": 100, "cost": 100}},
+        )
+        # -8.5% triggers stop; not at -10% limit-down (which would block sells)
+        ctx.quotes["600519"]["last"] = 91.5
+        ctx.quotes["600519"]["change_pct"] = -8.5
+        order = forced_stop_orders(ctx, stop_loss_pct=-8.0)[0]
+        self.assertTrue(order.forced)
+        self.assertTrue((order.rationale or "").strip())
+        v = guard_order(order, ctx)
+        self.assertTrue(v.ok, v.message)
+
+    def test_limit_down_blocks_forced_stop(self) -> None:
+        """跌停禁卖 applies even to forced stop-loss."""
+        ctx = _ctx(
+            positions={"600519": {"quantity": 100, "sellable": 100, "cost": 100}},
+        )
+        ctx.quotes["600519"]["last"] = 90.0
+        ctx.quotes["600519"]["prev_close"] = 100.0
+        ctx.quotes["600519"]["change_pct"] = -10.0
+        order = forced_stop_orders(ctx, stop_loss_pct=-8.0)[0]
+        v = guard_order(order, ctx)
+        self.assertFalse(v.ok)
+        self.assertEqual(v.code, "limit_down")
+
+    def test_outside_pool_rejected(self) -> None:
+        ctx = _ctx(candidate_pool={"600519"})
+        v = guard_order(
+            ProposedOrder(
+                symbol="000002",
+                side="buy",
+                quantity=100,
+                rationale="追涨短理由",
+                price=10.0,
+            ),
+            ctx,
+        )
+        self.assertFalse(v.ok)
+        self.assertEqual(v.code, "outside_pool")
+
+    def test_pool_override_requires_long_rationale(self) -> None:
+        ctx = _ctx(candidate_pool={"600519"})
+        ctx.quotes["000002"] = {
+            "name": "池外票",
+            "last": 10.0,
+            "prev_close": 10.0,
+            "change_pct": 0.0,
+            "volume": 1e5,
+            "suspended": False,
+        }
+        short = guard_order(
+            ProposedOrder(
+                symbol="000002",
+                side="buy",
+                quantity=100,
+                rationale="x" * 50,
+                price=10.0,
+                pool_override=True,
+            ),
+            ctx,
+        )
+        self.assertFalse(short.ok)
+        long = guard_order(
+            ProposedOrder(
+                symbol="000002",
+                side="buy",
+                quantity=100,
+                rationale="y" * 201,
+                price=10.0,
+                pool_override=True,
+            ),
+            ctx,
+        )
+        self.assertTrue(long.ok, long.message)
+        self.assertTrue(long.order and long.order.pool_override)
+
+    def test_in_pool_buy_ok(self) -> None:
+        ctx = _ctx(candidate_pool={"600519"}, cash=50000.0, total_assets=50000.0)
+        v = guard_order(
+            ProposedOrder(
+                symbol="600519",
+                side="buy",
+                quantity=100,
+                rationale="池内买入",
+                price=100.0,
+            ),
+            ctx,
+        )
+        self.assertTrue(v.ok, v.message)
+
+
+class TestCandidatePool(unittest.TestCase):
+    def test_intersection_filters_outflow_and_divergence(self) -> None:
+        from server.trading.candidate_pool import build_candidate_pool, clamp_quantity_pct
+
+        bundle = {
+            "rank_by_composite": {
+                "data": {
+                    "long": [
+                        {"symbol": "600519", "score": 2.0, "rank": 1, "name": "茅台"},
+                        {"symbol": "000001", "score": 1.5, "rank": 2, "name": "平安"},
+                        {"symbol": "000002", "score": 1.0, "rank": 3, "name": "万科"},
+                    ]
+                }
+            },
+            "capital_flow_rank": {
+                "data": {
+                    "top": [
+                        {"scope_key": "600519", "net_inflow": 1e8},
+                        {"scope_key": "000002", "net_inflow": 1e7},
+                    ],
+                    "bottom": [{"scope_key": "000001", "net_inflow": -1e8}],
+                }
+            },
+            "flow_divergence": {
+                "data": {
+                    "items": [{"symbol": "000002", "direction": "价涨资出"}],
+                }
+            },
+        }
+        pool = build_candidate_pool(bundle)
+        self.assertEqual(pool["symbols"], ["600519"])
+        clamped, was, orig = clamp_quantity_pct(3, min_pct=5, max_pct=40)
+        self.assertEqual(clamped, 5.0)
+        self.assertTrue(was)
+        self.assertEqual(orig, 3.0)
+        clamped2, was2, _ = clamp_quantity_pct(50, min_pct=5, max_pct=40)
+        self.assertEqual(clamped2, 40.0)
+        self.assertTrue(was2)
+
+
+if __name__ == "__main__":
+    unittest.main()

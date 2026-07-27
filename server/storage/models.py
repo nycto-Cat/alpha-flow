@@ -746,6 +746,26 @@ class TradeAccount(Base):
     )
 
 
+class TradePosition(Base):
+    """Paper/live position scoped by account (separate from memory WorkingPosition)."""
+
+    __tablename__ = "trade_positions"
+    __table_args__ = (UniqueConstraint("account_id", "symbol", name="uq_trade_positions_account_symbol"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("trade_accounts.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    quantity: Mapped[float] = mapped_column(Float, nullable=False, default=0)
+    cost: Mapped[float] = mapped_column(Float, nullable=False, default=0)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
 class TradeRecord(Base):
     """Filled paper/live trade."""
 
@@ -787,4 +807,23 @@ class TradeAccountDaily(Base):
     hs300_close: Mapped[float | None] = mapped_column(Float, nullable=True)
     hs300_return: Mapped[float | None] = mapped_column(Float, nullable=True)
     meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+
+
+class AutoTradeLog(Base):
+    """Daily auto-trade decision + execution audit trail."""
+
+    __tablename__ = "auto_trade_logs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    decision: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    executed: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    blocked: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    holds: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    progress: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
 
