@@ -40,6 +40,11 @@ from server.research import cases as case_svc
 
 DemoMode = Literal["fabricate_numbers", "missing_evidence"] | None
 
+HISTORY_INTENT_HEADER = (
+    "以下是本次会话此前的对话（仅供理解用户意图，其中数字、结论、日期可能已过期，"
+    "禁止作为事实引用；如用户问题存在指代，请先解析为自包含任务）："
+)
+
 PLAN_JSON_HINT = """只输出 JSON：
 {"steps":[{"id":1,"title":"...","role":"data_analyst","tool":"query_quote","arguments":{"symbol":"<用户问题中的股票代码>"}}]}
 约束：最多 6 步；role 必须是可调度专家；tool 可空。
@@ -1253,6 +1258,80 @@ async def _stream_text(
         yield se.token_event(sid, role, text[i : i + chunk], phase=phase)
 
 
+def _format_history_for_plan(history: list[dict[str, Any]] | None) -> str:
+    """Intent-only history block for the planning prompt (not for experts/tools)."""
+    if not history:
+        return ""
+    lines = [HISTORY_INTENT_HEADER]
+    for m in history:
+        role = str(m.get("role") or "")
+        content = str(m.get("content") or "")[:500]
+        if role == "user":
+            lines.append(f"用户：{content}")
+        elif role == "assistant":
+            lines.append(f"助手：{content}")
+    if len(lines) <= 1:
+        return ""
+    return "\n".join(lines)
+
+
+def _task_is_self_contained(task: str) -> bool:
+    """True when the user question already names a symbol/entity clearly."""
+    if _explicit_task_symbols(task):
+        return True
+    if _guess_symbol_or_none(task):
+        return True
+    return False
+
+
+async def _resolve_task_from_history(
+    provider: ModelProvider,
+    task: str,
+    history: list[dict[str, Any]] | None,
+) -> str:
+    """Map follow-up / pronouns into a self-contained task. Never for experts as history."""
+    if not history or _task_is_self_contained(task):
+        return task
+    hist_block = _format_history_for_plan(history)
+    try:
+        text = await provider.complete_text(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "你负责把用户追问解析为自包含研究任务。"
+                        "只输出一行中文任务，必须包含明确的股票代码或名称，以及指标/时间范围（如适用）。"
+                        "禁止引用历史对话中的数字或结论当作事实；不要解释、不要引号。"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"{hist_block}\n\n当前用户问题：{task}\n\n自包含任务：",
+                },
+            ],
+            temperature=0.0,
+            max_tokens=256,
+            prefer_content=False,
+        )
+        resolved = (text or "").strip().splitlines()[0].strip()
+        if resolved:
+            return resolved
+    except ModelProviderError:
+        pass
+    # Rule fallback: attach last mentioned symbol from prior user turns
+    for m in reversed(history):
+        if str(m.get("role") or "") != "user":
+            continue
+        prior = str(m.get("content") or "")
+        syms = _explicit_task_symbols(prior)
+        if syms:
+            return f"针对 {syms[0]}：{task}"
+        one = _guess_symbol_or_none(prior)
+        if one:
+            return f"针对 {one}：{task}"
+    return task
+
+
 async def run_orchestrator(
     task: str,
     *,
@@ -1262,6 +1341,7 @@ async def run_orchestrator(
     abort_event: asyncio.Event | None = None,
     demo: DemoMode = None,
     max_veto_retries: int = 2,
+    history: list[dict[str, Any]] | None = None,
 ) -> AsyncIterator[StreamEvent]:
     """strategy_manager → experts → draft → risk gate (code) → risk_officer → output."""
     settings = settings or get_settings()
@@ -1272,6 +1352,7 @@ async def run_orchestrator(
     sm = get_role("strategy_manager")
     tool_results: list[ToolResult] = []
     expert_summaries: list[dict[str, str]] = []
+    original_task = task
 
     if demo is not None and not settings.demo_tools:
         yield se.error_event(
@@ -1282,29 +1363,32 @@ async def run_orchestrator(
         yield se.done_event(sid, status="error")
         return
 
-    yield se.session_start(sid, task=task, role=sm.id)
+    yield se.session_start(sid, task=original_task, role=sm.id)
     yield se.role_start(sid, sm.id, role_name=sm.name)
 
     try:
         memory_ctx = ""
         context_card_ids: list[str] = []
         try:
-            memory_ctx = await format_context_for_llm(task, top_k=6)
+            memory_ctx = await format_context_for_llm(original_task, top_k=6)
             context_card_ids = extract_injected_card_ids(memory_ctx)
         except Exception:  # noqa: BLE001
             memory_ctx = ""
             context_card_ids = []
 
-        # ---- Plan (with catalog + validate + one replan) ----
+        # ---- Plan (with catalog + validate + one replan); history is intent-only ----
         yield se.token_event(sid, sm.id, "正在拆解执行计划…\n", phase="plan")
         if abort_event.is_set():
             async for ev in _abort(sid, sm.id):
                 yield ev
             return
 
-        plan_user = task
+        history_block = _format_history_for_plan(history)
+        plan_user = original_task
+        if history_block:
+            plan_user = f"{history_block}\n\n当前用户问题：{original_task}"
         if memory_ctx:
-            plan_user = f"{task}\n\n{memory_ctx}"
+            plan_user = f"{plan_user}\n\n{memory_ctx}"
         plan_system = (
             sm.system_prompt
             + "\n"
@@ -1322,41 +1406,43 @@ async def run_orchestrator(
                 temperature=0.0,
                 max_tokens=2048,
             )
-            steps = _parse_plan(plan_data, task)
+            steps = _parse_plan(plan_data, original_task)
         except ModelProviderError:
-            steps = _default_plan(task)
+            steps = _default_plan(original_task)
 
         # Heuristic override: reject moutai-only / incomplete index-theme / bad capital-flow plans
-        cf_intent = _detect_capital_flow_intent(task)
+        cf_intent = _detect_capital_flow_intent(original_task)
         if (
-            not _plan_covers_index_theme(steps, task)
-            or not _plan_covers_capital_flow(steps, task)
-            or not _plan_covers_deep_consult(steps, task)
+            not _plan_covers_index_theme(steps, original_task)
+            or not _plan_covers_capital_flow(steps, original_task)
+            or not _plan_covers_deep_consult(steps, original_task)
         ):
-            steps = _default_plan(task)
+            steps = _default_plan(original_task)
             if cf_intent and not _plan_covers_capital_flow(
                 # recompute cover on replaced plan (should pass)
                 steps,
-                task,
+                original_task,
             ):
                 tip = "已按资金流向意图改用 capital_flow 工具计划（禁止仅用行情泛查）。\n"
             elif cf_intent:
                 tip = "已按资金流向意图改用 capital_flow_rank / market_capital_trend 等工具计划。\n"
-            elif _is_deep_stock_analysis(task) and _plan_covers_deep_consult(steps, task):
+            elif _is_deep_stock_analysis(original_task) and _plan_covers_deep_consult(
+                steps, original_task
+            ):
                 tip = "已按个股深度分析改用多角色会诊计划（技术/基本面/舆情/量化）。\n"
-            elif _guess_indices(task) or _guess_theme(task):
+            elif _guess_indices(original_task) or _guess_theme(original_task):
                 tip = "已按主题/广度意图改用筛选或关注池计划（避免默认单标的）。\n"
             else:
                 tip = "已拦截仅查固定单标的的计划，改用更合理默认步骤。\n"
             if (
                 not cf_intent
-                and not _extract_symbols(task)
-                and not (_guess_indices(task) or _guess_theme(task))
+                and not _extract_symbols(original_task)
+                and not (_guess_indices(original_task) or _guess_theme(original_task))
             ):
                 tip = f"{NO_SYMBOL_HINT}\n"
             yield se.token_event(sid, sm.id, tip, phase="plan")
-        elif not _extract_symbols(task) and not (
-            _guess_indices(task) or _guess_theme(task) or cf_intent
+        elif not _extract_symbols(original_task) and not (
+            _guess_indices(original_task) or _guess_theme(original_task) or cf_intent
         ):
             # Clarification path already in plan, still surface the hint
             if all(not s.tool for s in steps):
@@ -1384,15 +1470,15 @@ async def run_orchestrator(
                     temperature=0.0,
                     max_tokens=2048,
                 )
-                steps = _parse_plan(plan_data2, task)
+                steps = _parse_plan(plan_data2, original_task)
             except ModelProviderError:
-                steps = _default_plan(task)
+                steps = _default_plan(original_task)
             if (
-                not _plan_covers_index_theme(steps, task)
-                or not _plan_covers_capital_flow(steps, task)
-                or not _plan_covers_deep_consult(steps, task)
+                not _plan_covers_index_theme(steps, original_task)
+                or not _plan_covers_capital_flow(steps, original_task)
+                or not _plan_covers_deep_consult(steps, original_task)
             ):
-                steps = _default_plan(task)
+                steps = _default_plan(original_task)
             # Second pass: still-illegal → mark failed (no silent skip)
             for iss in validate_plan_tools(steps):
                 for step in steps:
@@ -1400,7 +1486,34 @@ async def run_orchestrator(
                         step.fail_reason = iss.message
                         break
 
-        yield se.plan_event(sid, [s.to_dict() for s in steps])
+        # Resolve follow-ups into a self-contained task (execution layer never sees history)
+        resolved_task = await _resolve_task_from_history(provider, original_task, history)
+        if resolved_task != original_task:
+            if (
+                not _plan_covers_index_theme(steps, resolved_task)
+                or not _plan_covers_capital_flow(steps, resolved_task)
+                or not _plan_covers_deep_consult(steps, resolved_task)
+                or (
+                    not any(s.tool for s in steps)
+                    and (_extract_symbols(resolved_task) or _detect_capital_flow_intent(resolved_task))
+                )
+            ):
+                steps = _default_plan(resolved_task)
+                yield se.token_event(
+                    sid,
+                    sm.id,
+                    f"已将追问解析为自包含任务：{resolved_task}\n",
+                    phase="plan",
+                )
+
+        # From here: experts / tools / citations use resolved_task only (no history)
+        task = resolved_task
+
+        yield se.plan_event(
+            sid,
+            [s.to_dict() for s in steps],
+            meta={"resolved_task": resolved_task},
+        )
         yield se.role_end(sid, sm.id)
 
         # ---- Experts (serial for ordered streaming; context isolated) ----

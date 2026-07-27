@@ -448,8 +448,15 @@ export function useSessionChat() {
         if (data.type === "snapshot" && data.session) {
           setSessionId(data.session.id);
           setMessages(hydrateResearchMeta(data.session.messages.map(toUi)));
-          if (data.active_run?.events?.length) {
-            for (const ev of data.active_run.events) handleEventRef.current(ev);
+          const active = data.active_run as
+            | { status?: string; events?: StreamEvent[]; assistant_buffer?: string }
+            | null
+            | undefined;
+          if (active?.status === "running") {
+            setStreaming(true);
+          }
+          if (active?.events?.length) {
+            for (const ev of active.events) handleEventRef.current(ev);
           }
           return;
         }
@@ -481,16 +488,24 @@ export function useSessionChat() {
   const sendChat = useCallback(
     async (
       text: string,
-      opts?: { regenerate?: boolean; demo?: "fabricate_numbers" | "missing_evidence" | null },
+      opts?: {
+        regenerate?: boolean;
+        demo?: "fabricate_numbers" | "missing_evidence" | null;
+        sessionId?: string;
+      },
     ) => {
       const trimmed = text.trim();
       if (!trimmed || streaming) return;
-      let sid = sessionId;
+      let sid = opts?.sessionId ?? sessionId;
       if (!sid) {
         const created = await createSession();
         sid = created.id;
         setSessionId(sid);
+        sessionIdRef.current = sid;
         await refreshSessions();
+      } else if (opts?.sessionId) {
+        setSessionId(sid);
+        sessionIdRef.current = sid;
       }
       if (!opts?.regenerate) {
         setMessages((prev) => [
@@ -522,7 +537,9 @@ export function useSessionChat() {
   );
 
   const abort = useCallback(() => {
-    wsRef.current?.send(JSON.stringify({ type: "abort" }));
+    wsRef.current?.send(
+      JSON.stringify({ type: "abort", session_id: sessionIdRef.current }),
+    );
     setStreaming(false);
     flush();
   }, [flush]);
@@ -547,6 +564,9 @@ export function useSessionChat() {
       } else {
         try {
           const snap = await getSnapshot(id);
+          if (snap.active_run?.status === "running") {
+            setStreaming(true);
+          }
           if (snap.active_run?.events) {
             for (const ev of snap.active_run.events) handleEventRef.current(ev);
           }
@@ -561,10 +581,12 @@ export function useSessionChat() {
   const newChat = useCallback(async () => {
     const created = await createSession();
     setSessionId(created.id);
+    sessionIdRef.current = created.id;
     setMessages([]);
     setTrace({ steps: [], tools: [], cards: [] });
     reset();
     await refreshSessions();
+    return created.id;
   }, [refreshSessions, reset]);
 
   const removeSession = useCallback(

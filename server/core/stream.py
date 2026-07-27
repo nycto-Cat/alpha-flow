@@ -56,11 +56,19 @@ def session_start(session_id: str, *, task: str, role: str) -> StreamEvent:
     )
 
 
-def plan_event(session_id: str, steps: list[dict[str, Any]]) -> StreamEvent:
+def plan_event(
+    session_id: str,
+    steps: list[dict[str, Any]],
+    *,
+    meta: dict[str, Any] | None = None,
+) -> StreamEvent:
+    payload: dict[str, Any] = {"steps": steps, "count": len(steps)}
+    if meta:
+        payload["meta"] = meta
     return StreamEvent(
         type=EventType.PLAN,
         session_id=session_id,
-        payload={"steps": steps, "count": len(steps)},
+        payload=payload,
     )
 
 

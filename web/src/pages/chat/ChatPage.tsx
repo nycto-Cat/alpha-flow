@@ -26,8 +26,8 @@ export function ChatPage() {
     if (!chat.connected) return;
     prefired.current = true;
     void (async () => {
-      await chat.newChat();
-      await chat.sendChat(q);
+      const sid = await chat.newChat();
+      await chat.sendChat(q, { sessionId: sid });
       setParams({}, { replace: true });
     })();
   }, [params, chat.connected, chat.streaming]); // eslint-disable-line react-hooks/exhaustive-deps

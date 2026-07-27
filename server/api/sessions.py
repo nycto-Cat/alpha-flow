@@ -1,4 +1,4 @@
-﻿"""Session REST + WebSocket API with PostgreSQL persistence (M2)."""
+"""Session REST + WebSocket API with PostgreSQL persistence (M2)."""
 
 from __future__ import annotations
 
@@ -30,6 +30,8 @@ from server.services.sessions import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["sessions"])
+
+_HISTORY_LIMIT = 6
 
 
 class ChatRequest(BaseModel):
@@ -110,6 +112,33 @@ async def api_session_snapshot(session_id: str) -> dict[str, Any]:
             "assistant_buffer": run.assistant_buffer,
         }
     return {"session": detail, "active_run": active}
+
+
+def _history_from_detail(
+    detail: dict[str, Any] | None,
+    *,
+    regenerate: bool = False,
+) -> list[dict[str, str]]:
+    """Last N user/assistant turns for intent resolution (skip tool/event)."""
+    msgs = list((detail or {}).get("messages") or [])
+    chat: list[dict[str, str]] = []
+    for m in msgs:
+        role = str(m.get("role") or "")
+        if role not in ("user", "assistant"):
+            continue
+        content = str(m.get("content") or "")
+        if not content.strip():
+            continue
+        chat.append({"role": role, "content": content})
+    if regenerate:
+        last_user_idx: int | None = None
+        for i in range(len(chat) - 1, -1, -1):
+            if chat[i]["role"] == "user":
+                last_user_idx = i
+                break
+        if last_user_idx is not None:
+            chat = chat[:last_user_idx]
+    return chat[-_HISTORY_LIMIT:]
 
 
 async def _persist_run(
@@ -225,31 +254,68 @@ async def _handle_stream_event(session_id: str, event: dict[str, Any], token_buf
     )
 
 
+async def _abort_sid(sid: str | None) -> None:
+    if not sid:
+        return
+    ev = active_runs.abort_events.get(sid)
+    if ev is not None:
+        ev.set()
+
+
 @router.websocket("/ws/session")
 async def session_ws(websocket: WebSocket) -> None:
     """WS: chat | abort | ping | subscribe(snapshot for reconnect)."""
     await websocket.accept()
-    abort_event = asyncio.Event()
-    runner: asyncio.Task[None] | None = None
-    current_sid: str | None = None
+    watching_sid: str | None = None
+    forwarder: asyncio.Task[None] | None = None
+
+    async def _stop_forwarder() -> None:
+        nonlocal forwarder
+        if forwarder and not forwarder.done():
+            forwarder.cancel()
+            try:
+                await forwarder
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        forwarder = None
+
+    async def _forward_live(sid: str, q: asyncio.Queue[Any]) -> None:
+        try:
+            while True:
+                item = await q.get()
+                if active_runs.is_end_sentinel(item):
+                    break
+                try:
+                    await websocket.send_json(item)
+                except (WebSocketDisconnect, RuntimeError):
+                    break
+        finally:
+            await active_runs.unsubscribe(sid, q)
 
     async def _run(payload: dict[str, Any]) -> None:
-        nonlocal current_sid
-        abort_event.clear()
         message = str(payload.get("message") or "").strip()
         if not message:
-            await websocket.send_json(
-                error_event(None, "message is required", code="bad_request").to_ws()
-            )
+            try:
+                await websocket.send_json(
+                    error_event(None, "message is required", code="bad_request").to_ws()
+                )
+            except (WebSocketDisconnect, RuntimeError):
+                pass
             return
         sid = str(payload.get("session_id") or new_session_id())
-        current_sid = sid
         force_loop = bool(payload.get("force_loop"))
         regenerate = bool(payload.get("regenerate"))
         orchestrate = payload.get("orchestrate", True)
         demo = payload.get("demo")
         token_buf: list[str] = []
+        abort_event = asyncio.Event()
+        active_runs.abort_events[sid] = abort_event
+        detached = False
         try:
+            await ensure_session(sid)
+            # History before persisting this turn (regenerate: cut before last user)
+            detail = await get_session_detail(sid)
+            history = _history_from_detail(detail, regenerate=regenerate)
             await _persist_run(sid, message, regenerate=regenerate)
             await active_runs.start(sid)
             if force_loop or orchestrate is False:
@@ -265,26 +331,34 @@ async def session_ws(websocket: WebSocket) -> None:
                     session_id=sid,
                     abort_event=abort_event,
                     demo=demo,
+                    history=history,
                 )
             async for event in stream:
                 wire = event.to_ws()
                 await _handle_stream_event(sid, wire, token_buf)
-                await websocket.send_json(wire)
+                if not detached:
+                    try:
+                        await websocket.send_json(wire)
+                    except (WebSocketDisconnect, RuntimeError):
+                        detached = True
             status = "aborted" if abort_event.is_set() else "done"
             leftover = "".join(token_buf).strip()
             if leftover:
                 await add_message(sid, role="assistant", content=leftover, agent_role="agent")
                 await update_summary(sid, leftover[:240])
             await active_runs.finish(sid, status=status)
-        except WebSocketDisconnect:
-            abort_event.set()
-            await active_runs.finish(sid, status="aborted")
         except Exception as exc:  # noqa: BLE001
             logger.exception("session ws run failed")
             await active_runs.finish(sid, status="error")
-            await websocket.send_json(
-                error_event(str(sid), f"session failed: {exc}", code="ws_error").to_ws()
-            )
+            if not detached:
+                try:
+                    await websocket.send_json(
+                        error_event(str(sid), f"session failed: {exc}", code="ws_error").to_ws()
+                    )
+                except (WebSocketDisconnect, RuntimeError):
+                    pass
+        finally:
+            active_runs.run_tasks.pop(sid, None)
 
     try:
         while True:
@@ -294,7 +368,8 @@ async def session_ws(websocket: WebSocket) -> None:
                 await websocket.send_json({"type": "pong"})
                 continue
             if msg_type == "abort":
-                abort_event.set()
+                target = str(data.get("session_id") or watching_sid or "") or None
+                await _abort_sid(target)
                 continue
             if msg_type == "subscribe":
                 sid = str(data.get("session_id") or "")
@@ -309,14 +384,13 @@ async def session_ws(websocket: WebSocket) -> None:
                         error_event(sid, "session not found", code="not_found").to_ws()
                     )
                     continue
-                run = await active_runs.get(sid)
-                active = None
-                if run is not None and run.status == "running":
-                    active = {
-                        "status": run.status,
-                        "events": list(run.events),
-                        "assistant_buffer": run.assistant_buffer,
-                    }
+                watching_sid = sid
+                active, live_q = await active_runs.snapshot_and_subscribe(sid)
+                if active is None or active.get("status") != "running":
+                    if live_q is not None:
+                        await active_runs.unsubscribe(sid, live_q)
+                        live_q = None
+                    active = None
                 await websocket.send_json(
                     {
                         "type": "snapshot",
@@ -325,16 +399,24 @@ async def session_ws(websocket: WebSocket) -> None:
                         "active_run": active,
                     }
                 )
+                await _stop_forwarder()
+                if live_q is not None:
+                    forwarder = asyncio.create_task(_forward_live(sid, live_q))
                 continue
             if msg_type == "chat":
-                if runner and not runner.done():
-                    abort_event.set()
+                sid = str(data.get("session_id") or new_session_id())
+                watching_sid = sid
+                # Abort prior run on this sid if still going
+                prior = active_runs.run_tasks.get(sid)
+                if prior and not prior.done():
+                    await _abort_sid(sid)
                     try:
-                        await asyncio.wait_for(runner, timeout=2.0)
-                    except (TimeoutError, asyncio.CancelledError):
-                        runner.cancel()
-                    abort_event = asyncio.Event()
-                runner = asyncio.create_task(_run(data))
+                        await asyncio.wait_for(asyncio.shield(prior), timeout=2.0)
+                    except (TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
+                        prior.cancel()
+                await _stop_forwarder()
+                task = asyncio.create_task(_run(data))
+                active_runs.run_tasks[sid] = task
                 continue
             await websocket.send_json(
                 error_event(
@@ -344,17 +426,17 @@ async def session_ws(websocket: WebSocket) -> None:
                 ).to_ws()
             )
     except WebSocketDisconnect:
-        abort_event.set()
-        if runner and not runner.done():
-            runner.cancel()
-        if current_sid:
-            await active_runs.finish(current_sid, status="aborted")
+        # Detach only — do not abort background runners
+        await _stop_forwarder()
 
 
 @router.post("/api/sessions/run")
 async def run_session_http(body: ChatRequest) -> dict[str, Any]:
     """HTTP helper — persists like WS and returns collected events."""
     sid = body.session_id or new_session_id()
+    await ensure_session(sid)
+    detail = await get_session_detail(sid)
+    history = _history_from_detail(detail, regenerate=body.regenerate)
     await _persist_run(sid, body.message, regenerate=body.regenerate)
     await active_runs.start(sid)
     events: list[dict[str, Any]] = []
@@ -370,6 +452,7 @@ async def run_session_http(body: ChatRequest) -> dict[str, Any]:
             body.message,
             session_id=sid,
             demo=body.demo,
+            history=history,
         )
     async for event in stream:
         wire = event.to_ws()
