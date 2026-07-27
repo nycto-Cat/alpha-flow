@@ -18,13 +18,16 @@ class OrderBody(BaseModel):
     quantity: float = Field(gt=0)
     price: float | None = Field(default=None, gt=0)
     card_id: str | None = None
-    note: str | None = None
+    note: str | None = Field(default=None, max_length=200)
     account_id: str | None = None
 
 
 @router.post("/orders")
 async def api_place_order(body: OrderBody) -> dict[str, Any]:
     try:
+        note = body.note
+        if note is not None:
+            note = note.strip()[:200] or None
         return await te.place_order(
             account_id=body.account_id,
             symbol=body.symbol,
@@ -32,7 +35,7 @@ async def api_place_order(body: OrderBody) -> dict[str, Any]:
             quantity=body.quantity,
             price=body.price,
             card_id=body.card_id,
-            note=body.note,
+            note=note,
         )
     except te.OrderError as exc:
         raise HTTPException(status_code=400, detail=exc.to_dict()) from exc
@@ -50,6 +53,16 @@ async def api_account(account_id: str | None = None) -> dict[str, Any]:
 async def api_accounts() -> dict[str, Any]:
     """List builtin paper accounts (user / agent / mechanical)."""
     items = await te.list_accounts()
+    return {"items": items, "count": len(items)}
+
+
+@router.get("/decisions")
+async def api_decisions(
+    account_id: str | None = None,
+    days: int = Query(60, ge=1, le=365),
+) -> dict[str, Any]:
+    """Unified decision log by account (user notes / AutoTradeLog / mechanical rebalance)."""
+    items = await te.list_decisions(account_id=account_id, days=days)
     return {"items": items, "count": len(items)}
 
 

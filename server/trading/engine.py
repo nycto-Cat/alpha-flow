@@ -741,6 +741,152 @@ async def settle_all_paper(*, as_of: date | None = None) -> dict[str, Any]:
     return {"ok": True, "agent": agent, "mechanical": mech, "user": user}
 
 
+def _mechanical_day_summary(notes: list[str]) -> str:
+    kinds: set[str] = set()
+    for n in notes:
+        raw = (n or "").lower()
+        if raw.startswith("mechanical:exit"):
+            kinds.add("exit")
+        elif raw.startswith("mechanical:trim"):
+            kinds.add("trim")
+        elif raw.startswith("mechanical:topk") or raw.startswith("mechanical:"):
+            kinds.add("topk")
+    labels = []
+    if "topk" in kinds:
+        labels.append("等权 Top-K 再平衡")
+    if "trim" in kinds:
+        labels.append("超仓修剪")
+    if "exit" in kinds:
+        labels.append("退出")
+    return " / ".join(labels) if labels else "机械再平衡"
+
+
+async def list_decisions(*, account_id: str | None = None, days: int = 60) -> list[dict[str, Any]]:
+    """Unified decision log for user / agent / mechanical accounts."""
+    from datetime import timedelta
+
+    from server.storage.models import AutoTradeLog
+
+    aid = account_id or DEFAULT_ACCOUNT_ID
+    day_span = max(1, min(365, int(days)))
+    start = cn_trade_date() - timedelta(days=day_span)
+
+    if aid == DEFAULT_ACCOUNT_ID:
+        factory = get_session_factory()
+        async with factory() as db:
+            rows = (
+                await db.execute(
+                    select(AutoTradeLog)
+                    .where(
+                        AutoTradeLog.account_id == DEFAULT_ACCOUNT_ID,
+                        AutoTradeLog.trade_date >= start,
+                    )
+                    .order_by(AutoTradeLog.trade_date.desc(), AutoTradeLog.created_at.desc())
+                    .limit(200)
+                )
+            ).scalars().all()
+            # fallback: logs without account filter historically
+            if not rows:
+                rows = (
+                    await db.execute(
+                        select(AutoTradeLog)
+                        .where(AutoTradeLog.trade_date >= start)
+                        .order_by(AutoTradeLog.trade_date.desc(), AutoTradeLog.created_at.desc())
+                        .limit(200)
+                    )
+                ).scalars().all()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            decision = r.decision if isinstance(r.decision, dict) else {}
+            actions: list[dict[str, Any]] = []
+            for e in r.executed or []:
+                if not isinstance(e, dict):
+                    continue
+                actions.append(
+                    {
+                        "side": e.get("side"),
+                        "symbol": e.get("symbol"),
+                        "quantity": e.get("quantity"),
+                        "price": e.get("price"),
+                        "rationale": e.get("rationale") or "",
+                        "note": e.get("note"),
+                    }
+                )
+            for h in r.holds or []:
+                if not isinstance(h, dict):
+                    continue
+                actions.append(
+                    {
+                        "side": "hold",
+                        "symbol": "",
+                        "quantity": None,
+                        "price": None,
+                        "rationale": h.get("rationale") or "观望",
+                        "note": None,
+                    }
+                )
+            if not actions:
+                for a in decision.get("actions") or []:
+                    if not isinstance(a, dict):
+                        continue
+                    actions.append(
+                        {
+                            "side": a.get("side"),
+                            "symbol": a.get("symbol"),
+                            "quantity": a.get("quantity_pct"),
+                            "price": None,
+                            "rationale": a.get("rationale") or "",
+                            "note": None,
+                        }
+                    )
+            items.append(
+                {
+                    "date": r.trade_date.isoformat(),
+                    "summary": decision.get("summary") or "自动交易决策",
+                    "actions": actions,
+                }
+            )
+        return items
+
+    # user / mechanical: group trade_records by trade_date
+    records = await list_orders(account_id=aid, days=day_span, limit=500)
+    if aid == MECHANICAL_ACCOUNT_ID:
+        records = [r for r in records if str(r.get("note") or "").startswith("mechanical:")]
+    by_day: dict[str, list[dict[str, Any]]] = {}
+    for r in records:
+        d = str(r.get("trade_date") or "")[:10]
+        if not d:
+            continue
+        by_day.setdefault(d, []).append(r)
+
+    out: list[dict[str, Any]] = []
+    for d in sorted(by_day.keys(), reverse=True):
+        day_recs = by_day[d]
+        actions = []
+        for r in day_recs:
+            note = r.get("note")
+            if aid == USER_ACCOUNT_ID:
+                rationale = (note or "").strip() or "（未填理由）"
+            else:
+                rationale = note or ""
+            actions.append(
+                {
+                    "side": r.get("side"),
+                    "symbol": r.get("symbol"),
+                    "quantity": r.get("quantity"),
+                    "price": r.get("price"),
+                    "rationale": rationale,
+                    "note": note,
+                }
+            )
+        if aid == MECHANICAL_ACCOUNT_ID:
+            summary = _mechanical_day_summary([str(a.get("note") or "") for a in actions])
+        else:
+            summary = f"手工交易 {len(actions)} 笔"
+        out.append({"date": d, "summary": summary, "actions": actions})
+    return out
+
+
 async def search_symbols(q: str, *, limit: int = 12) -> list[dict[str, Any]]:
     """Lightweight code/name search from snapshots + instrument registry."""
     from server.market import instrument_registry as ireg

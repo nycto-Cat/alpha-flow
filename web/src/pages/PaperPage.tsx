@@ -75,7 +75,20 @@ type EquityPoint = {
 
 type SymHit = { symbol: string; name?: string | null; last?: number | null };
 
-type TabId = "positions" | "trades" | "equity" | "auto" | "experiments";
+type TabId = "positions" | "trades" | "equity" | "decisions" | "auto" | "experiments";
+
+type DecisionDay = {
+  date: string;
+  summary?: string;
+  actions?: {
+    side?: string;
+    symbol?: string;
+    quantity?: number | null;
+    price?: number | null;
+    rationale?: string;
+    note?: string | null;
+  }[];
+};
 
 type AutoProgress = {
   current_return_pct?: number;
@@ -128,11 +141,27 @@ type EquityCompare = {
 type PaperAccountId = "paper_user" | "paper_default" | "paper_mechanical";
 
 const USER_ACCOUNT_ID: PaperAccountId = "paper_user";
-const ACCOUNT_TABS: { id: PaperAccountId; label: string }[] = [
+
+const ACCOUNT_SWITCHER: { id: PaperAccountId; label: string }[] = [
   { id: "paper_user", label: "我的模拟盘" },
   { id: "paper_default", label: "Agent 模拟盘" },
   { id: "paper_mechanical", label: "机械基准" },
 ];
+
+const ACCOUNT_FEATURE_TABS: Record<PaperAccountId, TabId[]> = {
+  paper_user: ["positions", "trades", "equity", "decisions"],
+  paper_default: ["positions", "trades", "equity", "decisions", "auto"],
+  paper_mechanical: ["positions", "trades", "equity", "decisions"],
+};
+
+const TAB_LABELS: Record<TabId, string> = {
+  positions: "持仓",
+  trades: "成交记录",
+  equity: "收益曲线",
+  decisions: "决策日志",
+  auto: "自动交易",
+  experiments: "实验对照",
+};
 
 function ProgressBar({ value, label }: { value: number; label: string }) {
   const pct = Math.max(0, Math.min(100, value * 100));
@@ -159,6 +188,24 @@ function fmtPct(n: number | null | undefined): string {
   return `${(n * 100).toFixed(2)}%`;
 }
 
+function fmtSignedMoney(n: number | null | undefined): string {
+  if (n == null || Number.isNaN(n)) return "—";
+  const sign = n > 0 ? "+" : "";
+  return `${sign}${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function fmtSignedPct(n: number | null | undefined): string {
+  if (n == null || Number.isNaN(n)) return "—";
+  const sign = n > 0 ? "+" : "";
+  return `${sign}${(n * 100).toFixed(2)}%`;
+}
+
+function fmtPctPoints(n: number | null | undefined): string {
+  if (n == null || Number.isNaN(n)) return "—";
+  const sign = n > 0 ? "+" : "";
+  return `${sign}${(n * 100).toFixed(1)} pct`;
+}
+
 /** Axis/tooltip: keep enough digits when return is tiny (e.g. 0.02%). */
 function fmtAxisPct(v: number): string {
   if (v == null || Number.isNaN(v)) return "—";
@@ -177,12 +224,15 @@ export function PaperPage() {
   const navigate = useNavigate();
   const [tab, setTab] = useState<TabId>("positions");
   const [selectedAccountId, setSelectedAccountId] = useState<PaperAccountId>(USER_ACCOUNT_ID);
-  const [accountList, setAccountList] = useState<{ id: string; name?: string }[]>([]);
+  const [accountList, setAccountList] = useState<
+    { id: string; name?: string; cumulative_return?: number }[]
+  >([]);
   const [account, setAccount] = useState<Account | null>(null);
   const [positions, setPositions] = useState<Position[]>([]);
   const [trades, setTrades] = useState<Trade[]>([]);
   const [equity, setEquity] = useState<EquityPoint[]>([]);
   const [equityCompare, setEquityCompare] = useState<EquityCompare | null>(null);
+  const [decisions, setDecisions] = useState<DecisionDay[]>([]);
   const [anyDemo, setAnyDemo] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -193,6 +243,7 @@ export function PaperPage() {
   const [symName, setSymName] = useState("");
   const [price, setPrice] = useState("");
   const [qty, setQty] = useState(100);
+  const [orderNote, setOrderNote] = useState("");
   const [hits, setHits] = useState<SymHit[]>([]);
   const [showHits, setShowHits] = useState(false);
   const [autoCfg, setAutoCfg] = useState<AutoConfig>({});
@@ -203,24 +254,30 @@ export function PaperPage() {
   const [autoSaving, setAutoSaving] = useState(false);
 
   const canManualTrade = selectedAccountId === USER_ACCOUNT_ID;
+  const isAgentAccount = selectedAccountId === "paper_default";
+  const isMechanicalAccount = selectedAccountId === "paper_mechanical";
 
   const refresh = useCallback(async () => {
     const aid = selectedAccountId;
     const q = `account_id=${encodeURIComponent(aid)}`;
-    const [listRes, accRes, posRes, ordRes, eqRes, cmpRes, autoRes, logRes, expRes] = await Promise.all([
-      fetch("/api/paper/accounts"),
-      fetch(`/api/paper/account?${q}`),
-      fetch(`/api/paper/positions?${q}`),
-      fetch(`/api/paper/orders?days=180&${q}`),
-      fetch(`/api/paper/equity?days=180&${q}`),
-      fetch("/api/paper/equity/compare?days=180"),
-      fetch("/api/paper/auto/config"),
-      fetch("/api/paper/auto/logs?days=90"),
-      fetch("/api/paper/auto/experiments"),
-    ]);
+    const [listRes, accRes, posRes, ordRes, eqRes, cmpRes, decRes, autoRes, logRes, expRes] =
+      await Promise.all([
+        fetch("/api/paper/accounts"),
+        fetch(`/api/paper/account?${q}`),
+        fetch(`/api/paper/positions?${q}`),
+        fetch(`/api/paper/orders?days=180&${q}`),
+        fetch(`/api/paper/equity?days=180&${q}`),
+        fetch("/api/paper/equity/compare?days=180"),
+        fetch(`/api/paper/decisions?days=60&${q}`),
+        fetch("/api/paper/auto/config"),
+        fetch("/api/paper/auto/logs?days=90"),
+        fetch("/api/paper/auto/experiments"),
+      ]);
     if (listRes.ok) {
       const ld = await listRes.json();
-      setAccountList((ld.items || []) as { id: string; name?: string }[]);
+      setAccountList(
+        (ld.items || []) as { id: string; name?: string; cumulative_return?: number }[],
+      );
     }
     if (!accRes.ok) throw new Error(await accRes.text());
     if (!posRes.ok) throw new Error(await posRes.text());
@@ -237,6 +294,10 @@ export function PaperPage() {
     }
     if (cmpRes.ok) {
       setEquityCompare(await cmpRes.json());
+    }
+    if (decRes.ok) {
+      const dd = await decRes.json();
+      setDecisions((dd.items || []) as DecisionDay[]);
     }
     if (autoRes.ok) {
       const ad = await autoRes.json();
@@ -264,6 +325,11 @@ export function PaperPage() {
   useEffect(() => {
     void refresh().catch((e: Error) => setError(e.message));
   }, [refresh]);
+
+  useEffect(() => {
+    const allowed = [...ACCOUNT_FEATURE_TABS[selectedAccountId], "experiments" as TabId];
+    if (!allowed.includes(tab)) setTab("positions");
+  }, [selectedAccountId, tab]);
 
   useEffect(() => {
     const q = symbol.trim();
@@ -369,6 +435,8 @@ export function PaperPage() {
       };
       const p = Number(price);
       if (p > 0) body.price = p;
+      const note = orderNote.trim().slice(0, 200);
+      if (note) body.note = note;
       const res = await fetch("/api/paper/orders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -385,9 +453,10 @@ export function PaperPage() {
               : res.statusText;
         throw new Error(msg);
       }
+      setOrderNote("");
       setSelectedAccountId(USER_ACCOUNT_ID);
       await refresh();
-      setTab("positions");
+      setTab("decisions");
     } finally {
       setBusy(false);
     }
@@ -518,6 +587,20 @@ export function PaperPage() {
   }, [equity, equityCompare]);
 
   const agentAlpha = equityCompare?.latest?.agent_alpha;
+  const mechRet =
+    accountList.find((a) => a.id === "paper_mechanical")?.cumulative_return ??
+    equityCompare?.latest?.mechanical_return ??
+    null;
+  const currentRet = account?.cumulative_return ?? null;
+  const vsMech =
+    isMechanicalAccount
+      ? null
+      : mechRet == null || currentRet == null
+        ? null
+        : currentRet - mechRet;
+  const vsMechLabel = isAgentAccount ? "Agent 增值（vs 机械）" : "增值（vs 机械）";
+  const vsMechValue = isMechanicalAccount ? "基准" : fmtPctPoints(vsMech);
+  const visibleTabs: TabId[] = [...ACCOUNT_FEATURE_TABS[selectedAccountId], "experiments"];
 
   return (
     <div className="w-full space-y-5">
@@ -539,7 +622,7 @@ export function PaperPage() {
 
       {/* 账户切换 */}
       <div className="flex flex-wrap gap-1 rounded-[8px] border border-line bg-panel p-1">
-        {ACCOUNT_TABS.map((a) => {
+        {ACCOUNT_SWITCHER.map((a) => {
           const fromApi = accountList.find((x) => x.id === a.id);
           const label = fromApi?.name || a.label;
           const active = selectedAccountId === a.id;
@@ -562,7 +645,7 @@ export function PaperPage() {
       {anyDemo ? <DemoDataBanner /> : null}
       {error ? <p className="text-[13px] text-up">{error}</p> : null}
 
-      {/* 资产卡 */}
+      {/* 五项统计卡 */}
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
         {[
           { label: "现金", value: fmt2(account?.cash), tone: "text-ink" },
@@ -570,13 +653,13 @@ export function PaperPage() {
           { label: "总资产", value: fmt2(account?.total_assets), tone: "text-ink" },
           {
             label: "累计收益（净）",
-            value: `${fmt2(account?.cumulative_pnl)}（${fmtPct(account?.cumulative_return)}）`,
+            value: `${fmtSignedMoney(account?.cumulative_pnl)}（${fmtSignedPct(account?.cumulative_return)}）`,
             tone: pnlTone(account?.cumulative_pnl),
           },
           {
-            label: "Agent 增值（vs 机械）",
-            value: fmtPct(agentAlpha),
-            tone: pnlTone(agentAlpha),
+            label: vsMechLabel,
+            value: vsMechValue,
+            tone: isMechanicalAccount ? "text-muted" : pnlTone(vsMech),
           },
         ].map((c) => (
           <div key={c.label} className="rounded-[8px] border border-line bg-panel px-4 py-3">
@@ -586,100 +669,26 @@ export function PaperPage() {
         ))}
       </div>
 
-      {/* 目标进度 */}
-      {autoProgress ? (
+      {/* 机械规则说明卡 */}
+      {isMechanicalAccount ? (
         <div className="rounded-[8px] border border-line bg-panel px-4 py-4">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-[14px] font-medium text-ink">自动交易 · 目标进度</h2>
-            <Badge tone={autoCfg.enabled ? "fresh" : "warn"}>
-              {autoCfg.enabled ? "已开启" : "已关闭"}
-            </Badge>
-          </div>
-          <div className="grid gap-3 md:grid-cols-3">
-            <ProgressBar
-              label={`收益 ${fmt2(autoProgress.current_return_pct)}% / 目标 ${fmt2(autoProgress.target_return_pct)}%`}
-              value={Number(autoProgress.return_progress) || 0}
-            />
-            <ProgressBar label="时间进度" value={Number(autoProgress.time_progress) || 0} />
-            <div className="text-[12px] text-muted">
-              <p>
-                剩余 <span className="font-num text-ink">{autoProgress.days_remaining ?? "—"}</span> 天
-                {autoProgress.deadline ? ` · 截止 ${autoProgress.deadline}` : ""}
-              </p>
-              <p className="mt-1">
-                预计需日均{" "}
-                <span className="font-num text-ink">
-                  {autoProgress.daily_return_needed_pct != null
-                    ? `${fmt2(autoProgress.daily_return_needed_pct)}%`
-                    : "—"}
-                </span>{" "}
-                达标
-              </p>
-            </div>
-          </div>
+          <h2 className="text-[14px] font-medium text-ink">规则说明</h2>
+          <p className="mt-2 text-[13px] text-ink">策略：等权 Top-K 再平衡基准</p>
+          <ul className="mt-2 list-disc space-y-1 pl-5 text-[12px] text-muted">
+            <li>从候选池等权买入 Top-K</li>
+            <li>每个交易日再平衡；超仓修剪</li>
+            <li>全程无 LLM、无人工干预</li>
+          </ul>
+          <p className="mt-2 text-[12px] text-muted">
+            用途：作为基准线，衡量 Agent 与人工决策相对死规则的超额收益。
+            {autoDraft.mechanical_top_k != null
+              ? ` 当前配置 Top-K = ${autoDraft.mechanical_top_k}。`
+              : ""}
+          </p>
         </div>
       ) : null}
 
-      {/* 自动交易设置 */}
-      <div className="rounded-[8px] border border-line bg-panel px-4 py-4">
-        <div className="mb-3 flex items-center justify-between gap-2">
-          <h2 className="text-[14px] font-medium text-ink">自动交易设置</h2>
-          <Button size="sm" variant="secondary" disabled={autoSaving} onClick={() => void toggleAuto().catch((e: Error) => setError(e.message))}>
-            {autoDraft.enabled ? "关闭自动交易" : "开启自动交易"}
-          </Button>
-        </div>
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {(
-            [
-              ["target_return_pct", "目标收益 %", "number"],
-              ["deadline", "期限 YYYY-MM-DD", "date"],
-              ["max_positions", "最大持仓数", "number"],
-              ["max_position_pct", "单票仓位 %", "number"],
-              ["stop_loss_pct", "止损 %", "number"],
-              ["take_profit_pct", "止盈 %", "number"],
-              ["max_daily_orders", "日订单上限", "number"],
-              ["mechanical_top_k", "机械基准 Top-K", "number"],
-              ["qty_pct_min", "下单比例下限 %", "number"],
-            ] as const
-          ).map(([key, label, typ]) => (
-            <label key={key} className="block text-[12px] text-muted">
-              {label}
-              <input
-                type={typ}
-                className="mt-1 w-full rounded-[6px] border border-line bg-elevated px-3 py-2 font-num text-[13px] text-ink"
-                value={(autoDraft as any)[key] ?? ""}
-                onChange={(e) =>
-                  setAutoDraft((d) => ({
-                    ...d,
-                    [key]:
-                      typ === "number"
-                        ? e.target.value === ""
-                          ? undefined
-                          : Number(e.target.value)
-                        : e.target.value,
-                  }))
-                }
-              />
-            </label>
-          ))}
-        </div>
-        <div className="mt-3 flex gap-2">
-          <Button
-            size="sm"
-            disabled={autoSaving}
-            onClick={() =>
-              void saveAutoConfig({ ...autoDraft, enabled: Boolean(autoCfg.enabled) }).catch((e: Error) =>
-                setError(e.message),
-              )
-            }
-          >
-            保存设置
-          </Button>
-          <p className="self-center text-[11px] text-muted">
-            风控在代码层强制；15:40 任务执行。宇宙：{autoDraft.universe || "全A非ST"}
-          </p>
-        </div>
-      </div>
+      {/* 目标进度 + 自动交易设置：仅 Agent 账户的「自动交易」Tab 内展示 */}
 
       {/* 下单面板：仅「我的模拟盘」可手工交易；下单永远落到 paper_user */}
       {canManualTrade ? (
@@ -806,31 +815,27 @@ export function PaperPage() {
             </Button>
           </div>
         </div>
+        <label className="mt-3 block text-[12px] text-muted">
+          理由（可选，复盘用）
+          <input
+            className="mt-1 w-full rounded-[6px] border border-line bg-elevated px-3 py-2 text-[13px] text-ink"
+            maxLength={200}
+            value={orderNote}
+            onChange={(e) => setOrderNote(e.target.value)}
+            placeholder="例如：突破前高、跟踪资金流入"
+          />
+        </label>
         {side === "buy" && Number(price) > 0 && qty > 0 ? (
           <p className="mt-2 text-[11px] text-muted">
             买入佣金最低 5 元；试算佣金 {fmt2(commissionForNotional(Number(price) * qty))}
           </p>
         ) : null}
       </div>
-      ) : (
-        <div className="rounded-[8px] border border-line bg-panel px-4 py-3 text-[12px] text-muted">
-          当前查看的是
-          {ACCOUNT_TABS.find((a) => a.id === selectedAccountId)?.label || selectedAccountId}
-          ，不允许手工买卖。请切换到「我的模拟盘」下单（成交永远记入我的模拟盘）。
-        </div>
-      )}
+      ) : null}
 
       {/* tabs */}
       <div className="flex gap-2 border-b border-line pb-2">
-        {(
-          [
-            ["positions", "持仓"],
-            ["trades", "成交记录"],
-            ["equity", "收益曲线"],
-            ["auto", "决策日志"],
-            ["experiments", "目标实验"],
-          ] as const
-        ).map(([id, label]) => (
+        {visibleTabs.map((id) => (
           <button
             key={id}
             type="button"
@@ -840,7 +845,7 @@ export function PaperPage() {
             ].join(" ")}
             onClick={() => setTab(id)}
           >
-            {label}
+            {TAB_LABELS[id]}
           </button>
         ))}
       </div>
@@ -947,6 +952,7 @@ export function PaperPage() {
                   <TH className="text-right">价</TH>
                   <TH className="text-right">量</TH>
                   <TH className="text-right">费用</TH>
+                  <TH>理由</TH>
                   <TH>关联卡片</TH>
                 </TR>
               </THead>
@@ -971,6 +977,9 @@ export function PaperPage() {
                         {t.tax ? `+税${fmt2(t.tax)}` : ""})
                       </span>
                     </TD>
+                    <TD className="max-w-[200px] truncate text-[12px] text-muted" title={t.note || ""}>
+                      {t.note?.trim() || "—"}
+                    </TD>
                     <TD className="font-num text-[11px] text-muted">
                       {t.card_id ? t.card_id.slice(0, 8) : "—"}
                     </TD>
@@ -994,71 +1003,195 @@ export function PaperPage() {
         )
       ) : null}
 
-      {tab === "auto" ? (
-        autoLogs.length === 0 ? (
+      {tab === "decisions" ? (
+        decisions.length === 0 ? (
           <p className="rounded-[8px] border border-line bg-panel py-12 text-center text-[13px] text-muted">
-            暂无自动交易决策日志。开启后每个交易日 15:40 写入。
+            {selectedAccountId === "paper_user"
+              ? "还没有手工交易，下单时填写的理由会出现在这里"
+              : selectedAccountId === "paper_default"
+                ? "暂无自动交易决策日志"
+                : "暂无再平衡记录"}
           </p>
         ) : (
           <div className="space-y-3">
-            {autoLogs.map((log) => (
-              <article key={log.id} className="rounded-[8px] border border-line bg-panel px-4 py-3">
+            {decisions.map((day) => (
+              <article key={day.date} className="rounded-[8px] border border-line bg-panel px-4 py-3">
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <h3 className="font-num text-[13px] text-accent">{log.trade_date}</h3>
-                  <p className="text-[12px] text-muted">{log.decision?.summary || "—"}</p>
+                  <h3 className="font-num text-[13px] text-accent">{day.date}</h3>
+                  <p className="text-[12px] text-muted">{day.summary || "—"}</p>
                 </div>
-                {(log.holds || []).length > 0 ? (
-                  <p className="mt-2 text-[12px] text-ink">
-                    观望：{(log.holds || []).map((h: any) => h.rationale).join("；")}
-                  </p>
-                ) : null}
-                {(log.executed || []).length > 0 ? (
-                  <ul className="mt-2 space-y-1 text-[12px] text-ink">
-                    {(log.executed || []).map((e: any, i: number) => (
-                      <li key={i}>
-                        {e.side} {e.symbol} ×{e.quantity} @{e.price}
-                        {e.pool_override ? (
-                          <Badge tone="warn" title="池外覆盖买入">
-                            {" "}
-                            池外
-                          </Badge>
-                        ) : null}
-                        {e.qty_pct_clamped ? (
-                          <Badge tone="info" title="quantity_pct 已截断">
-                            {" "}
-                            截断
-                          </Badge>
-                        ) : null}{" "}
-                        · {e.rationale}
-                        {e.card_id ? (
-                          <>
-                            {" "}
-                            ·{" "}
-                            <Link className="text-accent" to={`/memory?card=${e.card_id}`}>
-                              卡片 {String(e.card_id).slice(0, 8)}
-                            </Link>
-                          </>
-                        ) : null}
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-                {(log.blocked || []).length > 0 ? (
-                  <div className="mt-2 rounded-[6px] border border-warn/40 bg-warn/10 px-3 py-2 text-[12px]">
-                    <p className="text-warn">风控拦截</p>
-                    <ul className="mt-1 space-y-0.5 text-muted">
-                      {(log.blocked || []).map((b: any, i: number) => (
-                        <li key={i}>
-                          {b.side} {b.symbol}：{b.reason}（{b.code}）
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ) : null}
+                <ul className="mt-2 space-y-1 text-[12px] text-ink">
+                  {(day.actions || []).map((a, i) => (
+                    <li key={i}>
+                      {a.side} {a.symbol || ""}
+                      {a.quantity != null ? ` ×${a.quantity}` : ""}
+                      {a.price != null ? ` @${a.price}` : ""}
+                      {" · "}
+                      {a.rationale || "—"}
+                    </li>
+                  ))}
+                </ul>
               </article>
             ))}
           </div>
         )
+      ) : null}
+
+      {tab === "auto" && isAgentAccount ? (
+        <div className="space-y-4">
+          {autoProgress ? (
+            <div className="rounded-[8px] border border-line bg-panel px-4 py-4">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-[14px] font-medium text-ink">自动交易 · 目标进度</h2>
+                <Badge tone={autoCfg.enabled ? "fresh" : "warn"}>
+                  {autoCfg.enabled ? "已开启" : "已关闭"}
+                </Badge>
+              </div>
+              <div className="grid gap-3 md:grid-cols-3">
+                <ProgressBar
+                  label={`收益 ${fmt2(autoProgress.current_return_pct)}% / 目标 ${fmt2(autoProgress.target_return_pct)}%`}
+                  value={Number(autoProgress.return_progress) || 0}
+                />
+                <ProgressBar label="时间进度" value={Number(autoProgress.time_progress) || 0} />
+                <div className="text-[12px] text-muted">
+                  <p>
+                    剩余 <span className="font-num text-ink">{autoProgress.days_remaining ?? "—"}</span>{" "}
+                    天
+                    {autoProgress.deadline ? ` · 截止 ${autoProgress.deadline}` : ""}
+                  </p>
+                  <p className="mt-1">
+                    预计需日均{" "}
+                    <span className="font-num text-ink">
+                      {autoProgress.daily_return_needed_pct != null
+                        ? `${fmt2(autoProgress.daily_return_needed_pct)}%`
+                        : "—"}
+                    </span>{" "}
+                    达标
+                  </p>
+                </div>
+              </div>
+            </div>
+          ) : null}
+
+          <div className="rounded-[8px] border border-line bg-panel px-4 py-4">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h2 className="text-[14px] font-medium text-ink">自动交易设置</h2>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={autoSaving}
+                onClick={() => void toggleAuto().catch((e: Error) => setError(e.message))}
+              >
+                {autoDraft.enabled ? "关闭自动交易" : "开启自动交易"}
+              </Button>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              {(
+                [
+                  ["target_return_pct", "目标收益 %", "number"],
+                  ["deadline", "期限 YYYY-MM-DD", "date"],
+                  ["max_positions", "最大持仓数", "number"],
+                  ["max_position_pct", "单票仓位 %", "number"],
+                  ["stop_loss_pct", "止损 %", "number"],
+                  ["take_profit_pct", "止盈 %", "number"],
+                  ["max_daily_orders", "日订单上限", "number"],
+                  ["mechanical_top_k", "机械基准 Top-K", "number"],
+                  ["qty_pct_min", "下单比例下限 %", "number"],
+                ] as const
+              ).map(([key, label, typ]) => (
+                <label key={key} className="block text-[12px] text-muted">
+                  {label}
+                  <input
+                    type={typ}
+                    className="mt-1 w-full rounded-[6px] border border-line bg-elevated px-3 py-2 font-num text-[13px] text-ink"
+                    value={(autoDraft as any)[key] ?? ""}
+                    onChange={(e) =>
+                      setAutoDraft((d) => ({
+                        ...d,
+                        [key]:
+                          typ === "number"
+                            ? e.target.value === ""
+                              ? undefined
+                              : Number(e.target.value)
+                            : e.target.value,
+                      }))
+                    }
+                  />
+                </label>
+              ))}
+            </div>
+            <div className="mt-3 flex gap-2">
+              <Button
+                size="sm"
+                disabled={autoSaving}
+                onClick={() =>
+                  void saveAutoConfig({ ...autoDraft, enabled: Boolean(autoCfg.enabled) }).catch(
+                    (e: Error) => setError(e.message),
+                  )
+                }
+              >
+                保存设置
+              </Button>
+              <p className="self-center text-[11px] text-muted">
+                风控在代码层强制；15:40 任务执行。宇宙：{autoDraft.universe || "全A非ST"}
+              </p>
+            </div>
+          </div>
+
+          {autoLogs.length === 0 ? (
+            <p className="rounded-[8px] border border-line bg-panel py-8 text-center text-[13px] text-muted">
+              暂无自动交易运行日志。开启后每个交易日 15:40 写入；完整决策见「决策日志」Tab。
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {autoLogs.map((log) => (
+                <article key={log.id} className="rounded-[8px] border border-line bg-panel px-4 py-3">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <h3 className="font-num text-[13px] text-accent">{log.trade_date}</h3>
+                    <p className="text-[12px] text-muted">{log.decision?.summary || "—"}</p>
+                  </div>
+                  {(log.executed || []).length > 0 ? (
+                    <ul className="mt-2 space-y-1 text-[12px] text-ink">
+                      {(log.executed || []).map((e: any, i: number) => (
+                        <li key={i}>
+                          {e.side} {e.symbol} ×{e.quantity} @{e.price}
+                          {e.pool_override ? (
+                            <Badge tone="warn" title="池外覆盖买入">
+                              {" "}
+                              池外
+                            </Badge>
+                          ) : null}{" "}
+                          · {e.rationale}
+                          {e.card_id ? (
+                            <>
+                              {" "}
+                              ·{" "}
+                              <Link className="text-accent" to={`/memory?card=${e.card_id}`}>
+                                卡片 {String(e.card_id).slice(0, 8)}
+                              </Link>
+                            </>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                  {(log.blocked || []).length > 0 ? (
+                    <div className="mt-2 rounded-[6px] border border-warn/40 bg-warn/10 px-3 py-2 text-[12px]">
+                      <p className="text-warn">风控拦截</p>
+                      <ul className="mt-1 space-y-0.5 text-muted">
+                        {(log.blocked || []).map((b: any, i: number) => (
+                          <li key={i}>
+                            {b.side} {b.symbol}：{b.reason}（{b.code}）
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+                </article>
+              ))}
+            </div>
+          )}
+        </div>
       ) : null}
 
       {tab === "experiments" ? (
