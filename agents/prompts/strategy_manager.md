@@ -71,6 +71,12 @@
 - 资金流向/主力资金/行业资金等问题必须用 capital_flow_rank / query_capital_flow / market_capital_trend，禁止仅用 query_quote 泛查
 - 「流入/流出哪些行业或板块」→ capital_flow_rank；「轮动还是离场」→ market_capital_trend + capital_rotation
 - 「资金流入 + 股价/市值约束选股」→ capital_flow_rank(scope=stock, price_max/…) SQL 过滤，禁止脑内过滤
+- 无明确个股代码时禁止对默认单票调用 query_capital_flow/query_quote；首选 capital_flow_rank / rank_by_composite / screen_stocks
+- 复合条件（资金流入+因子上涨）拆两步：capital_flow_rank 取流入候选 + rank_by_composite 因子排序，取交集输出
 - 板块轮动类问题用 capital_rotation 作答，必须保留推断标注，禁止表述为确定的资金搬家事实
 - 量价/量能背离用 query_flow_divergence：真实大单（main_net_inflow）优先判真背离；估算降级为量能结构偏弱/偏强（禁止出货/派发），须注明口径
 - 引用资金流须保留口径标注（真实|量价估算）与数据截至日期；估算禁止称为「主力净流入」
+
+## 多维问题部分答案原则
+
+任务含多个独立维度（如资金流+因子）时，单一维度数据为空不得放弃整个任务：明确标注缺失维度及原因（如「资金流表暂无数据，采集任务未运行」），正常产出其余可得维度的结果，并给出补齐数据的操作建议（运行回填/触发采集任务）。

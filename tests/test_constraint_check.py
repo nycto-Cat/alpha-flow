@@ -136,10 +136,10 @@ class TestCitationStillWired(unittest.IsolatedAsyncioTestCase):
 
 
 class TestCapitalFlowStockPlan(unittest.TestCase):
+    TASK = "最近有资金流入、股价10块以下、因子挖掘具备上涨可能的股票"
+
     def test_price_constraint_stock_rank(self) -> None:
-        plan = _capital_flow_default_plan(
-            "最近有资金流入、股价10块以下、因子挖掘具备上涨可能的股票"
-        )
+        plan = _capital_flow_default_plan(self.TASK)
         self.assertIsNotNone(plan)
         assert plan is not None
         cf = next((s for s in plan if s.tool == "capital_flow_rank"), None)
@@ -147,6 +147,39 @@ class TestCapitalFlowStockPlan(unittest.TestCase):
         assert cf is not None
         self.assertEqual(cf.arguments.get("scope"), "stock")
         self.assertEqual(cf.arguments.get("price_max"), 10.0)
+
+    def test_composite_starts_with_rank_then_factor(self) -> None:
+        from server.core.orchestrator import (
+            OrchStep,
+            _default_plan,
+            _plan_covers_capital_flow,
+            _plan_has_default_single_stock,
+        )
+
+        plan = _default_plan(self.TASK)
+        self.assertGreaterEqual(len(plan), 2)
+        self.assertEqual(plan[0].tool, "capital_flow_rank")
+        self.assertEqual(plan[0].arguments.get("scope"), "stock")
+        self.assertEqual(plan[1].tool, "rank_by_composite")
+        tools = {s.tool for s in plan}
+        self.assertNotIn("query_quote", tools)
+        self.assertNotIn("query_capital_flow", tools)
+        self.assertFalse(_plan_has_default_single_stock(plan, self.TASK))
+        self.assertTrue(_plan_covers_capital_flow(plan, self.TASK))
+
+    def test_rejects_default_single_stock_plan(self) -> None:
+        from server.core.orchestrator import OrchStep, _plan_covers_capital_flow
+
+        bad = [
+            OrchStep(
+                1,
+                "默认查平安",
+                "data_analyst",
+                "query_capital_flow",
+                {"scope": "stock", "key": "000001", "days": 5},
+            )
+        ]
+        self.assertFalse(_plan_covers_capital_flow(bad, self.TASK))
 
 
 if __name__ == "__main__":

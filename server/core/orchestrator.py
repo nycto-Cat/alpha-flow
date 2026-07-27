@@ -51,8 +51,12 @@ PLAN_JSON_HINT = """只输出 JSON：
 - 「资金在流向哪里/哪个板块资金流入/流出最多」→ capital_flow_rank(scope=industry 或 board, days=1|3|5|10)
 - 「有资金流入 + 股价/市值/PE 约束的选股」→ capital_flow_rank(scope=stock, price_max/price_min/market_cap_*/pe_max)
 - 「是板块轮动还是资金离场/场外资金」→ market_capital_trend + capital_rotation(mode=snapshot)
-- 「某只股票资金流入流出/主力动向」→ query_capital_flow(scope=stock)
+- 「某只股票资金流入流出/主力动向」→ query_capital_flow(scope=stock)（必须用户给出明确代码）
 - 「价涨资出/量价背离/吸筹/派发迹象」→ query_flow_divergence
+资金流/选股类意图（无明确个股代码时）：
+- 禁止先对单只默认股票调用 query_capital_flow/query_quote；
+- 必须首选全市场工具：capital_flow_rank（资金流入排行）、rank_by_composite（因子打分排行）、screen_stocks（字段筛选）；
+- 复合条件（资金流入+因子上涨）应拆两步：capital_flow_rank 取流入候选 + rank_by_composite 因子排序，取交集输出。
 引用资金流数据必须保留工具返回的口径标注（真实|量价估算）。禁止仅用 query_quote 回答资金流向类问题。
 用户给出的股价/市值/PE 硬约束必须写入工具参数做 SQL 过滤，禁止只靠模型脑内过滤。
 示例中的代码仅为格式演示，arguments.symbol 必须取用户问题中的实际标的；无明确标的时禁止虚构代码填充。
@@ -166,6 +170,21 @@ def _guess_symbol(task: str) -> str | None:
     return _guess_symbol_or_none(task)
 
 
+def _explicit_task_symbols(task: str) -> list[str]:
+    """Symbols the user actually named (codes or known aliases) — never watchlist/theme fill."""
+    found = re.findall(r"(?<!\d)(\d{6})(?!\d)", task or "")
+    out: list[str] = []
+    seen: set[str] = set()
+    for c in found:
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+    if out:
+        return out
+    one = _guess_symbol_or_none(task)
+    return [one] if one else []
+
+
 def _extract_symbols(task: str, *, limit: int = 50) -> list[str]:
     """Resolve symbols: explicit codes → name alias → theme pool → watchlist → []."""
     found = re.findall(r"\b(\d{6})\b", task)
@@ -217,7 +236,12 @@ def _extract_symbols(task: str, *, limit: int = 50) -> list[str]:
                 "科技",
             )
         )
-        if not industryish:
+        # Market-wide CF/选股 must not inherit watchlist as "user symbols"
+        market_pick = any(
+            h in task
+            for h in ("资金流入", "净流入", "选股", "找票", "找股票", "哪些股", "股价")
+        )
+        if not industryish and not market_pick:
             for c in list_watchlist_symbols(limit=limit):
                 code = str(c).strip()
                 if code and code not in seen:
@@ -474,7 +498,7 @@ def _detect_capital_flow_intent(task: str) -> dict[str, Any] | None:
         and any(h in t for h in ("行业", "板块", "流入", "流出", "哪里", "哪些"))
         and not need_divergence
     )
-    symbols = _extract_symbols(t)
+    symbols = _explicit_task_symbols(t)
     need_stock = bool(symbols) and (
         any(h in t for h in stock_flow_hints) or (generic_flow and bool(symbols))
     )
@@ -500,46 +524,103 @@ def _detect_capital_flow_intent(task: str) -> dict[str, Any] | None:
     }
 
 
+def _has_factor_pick_intent(task: str) -> bool:
+    t = task or ""
+    return any(
+        h in t
+        for h in (
+            "因子",
+            "复合打分",
+            "上涨可能",
+            "rank_by_composite",
+            "因子挖掘",
+            "多因子",
+            "ICIR",
+        )
+    )
+
+
+def _is_stock_pick_without_symbol(task: str) -> bool:
+    """Market-wide pick/screen: no explicit 6-digit code in the user task."""
+    if _explicit_task_symbols(task):
+        return False
+    constraints = extract_user_constraints(task)
+    return any(
+        h in (task or "")
+        for h in ("股票", "选股", "找票", "找股票", "哪些股", "低价股", "标的")
+    ) or bool(constraints.get("price_max") or constraints.get("price_min"))
+
+
+def _plan_has_default_single_stock(steps: list[OrchStep], task: str) -> bool:
+    """True if plan queries a single stock though the user gave no code."""
+    if _explicit_task_symbols(task):
+        return False
+    for s in steps:
+        if s.tool not in {"query_quote", "query_capital_flow", "query_kline", "query_news", "query_financials"}:
+            continue
+        args = s.arguments or {}
+        sym = str(args.get("symbol") or args.get("key") or "").strip()
+        if sym and re.fullmatch(r"\d{6}", sym):
+            return True
+    return False
+
+
 def _plan_covers_capital_flow(steps: list[OrchStep], task: str) -> bool:
     intent = _detect_capital_flow_intent(task)
-    if not intent:
+    stock_pick = _is_stock_pick_without_symbol(task)
+    factor_pick = _has_factor_pick_intent(task)
+    # No CF intent and not a market-wide pick → nothing to enforce here
+    if not intent and not (stock_pick and (factor_pick or "资金" in (task or ""))):
         return True
     tools = {s.tool for s in steps if s.tool}
-    if not (tools & _CF_TOOLS):
+    if _plan_has_default_single_stock(steps, task):
         return False
-    # Forbid answering capital-flow with quote-only plans
-    non_cf = tools - _CF_TOOLS
-    if tools & {"query_quote", "batch_query_quote"} and not (tools & _CF_TOOLS):
-        return False
-    if non_cf and not (tools & _CF_TOOLS):
-        return False
-    if intent.get("need_rank") and "capital_flow_rank" not in tools:
-        return False
-    if intent.get("need_rotation") and not (
-        tools & {"market_capital_trend", "capital_rotation"}
-    ):
-        return False
-    if intent.get("need_stock") and "query_capital_flow" not in tools:
-        return False
-    if intent.get("need_divergence") and "query_flow_divergence" not in tools:
-        return False
+    if intent:
+        if not (tools & _CF_TOOLS):
+            return False
+        # Forbid answering capital-flow with quote-only plans
+        if tools & {"query_quote", "batch_query_quote"} and not (tools & _CF_TOOLS):
+            return False
+        if intent.get("need_rank") and "capital_flow_rank" not in tools:
+            return False
+        if intent.get("need_rotation") and not (
+            tools & {"market_capital_trend", "capital_rotation"}
+        ):
+            return False
+        if intent.get("need_stock") and "query_capital_flow" not in tools:
+            # need_stock implies user gave a symbol; otherwise prefer market-wide
+            if intent.get("symbol"):
+                return False
+        if intent.get("need_divergence") and "query_flow_divergence" not in tools:
+            return False
+    # Market-wide stock pick: must use universe tools, not single-name probes
+    if stock_pick and (intent or "资金" in (task or "") or factor_pick):
+        wide = tools & {"capital_flow_rank", "rank_by_composite", "screen_stocks", "rank_stocks_by_factor"}
+        if not wide:
+            return False
+        if factor_pick and intent and "rank_by_composite" not in tools and "rank_stocks_by_factor" not in tools:
+            return False
     return True
 
 
 def _capital_flow_default_plan(task: str) -> list[OrchStep] | None:
     intent = _detect_capital_flow_intent(task)
-    if not intent:
+    factor_pick = _has_factor_pick_intent(task)
+    # Allow factor+资金 composite even when CF detector is soft
+    if not intent and not (factor_pick and ("资金" in task or "流入" in task)):
         return None
-    days = int(intent["days"])
+    days = int((intent or {}).get("days") or _parse_capital_flow_days(task))
     steps: list[OrchStep] = []
     sid = 1
     constraints = extract_user_constraints(task)
-    stock_pick = any(
-        h in task
-        for h in ("股票", "选股", "找票", "找股票", "哪些股", "低价股", "标的")
-    ) or ("price_max" in constraints or "price_min" in constraints)
-    # 「资金流入 + 股价约束选股」→ stock-scope rank with SQL filters
-    if (intent.get("need_rank") or any(h in task for h in ("资金流入", "净流入"))) and stock_pick:
+    stock_pick = _is_stock_pick_without_symbol(task) or bool(
+        constraints.get("price_max") or constraints.get("price_min")
+    )
+    flow_hint = any(
+        h in task for h in ("资金流入", "净流入", "资金流", "资金流向")
+    ) or bool(intent and intent.get("need_rank"))
+    # 「资金流入 + 选股/股价约束」→ stock-scope rank（禁止默认单票 query_*）
+    if stock_pick and flow_hint:
         args: dict[str, Any] = {"scope": "stock", "days": days, "top_n": 20}
         for k in ("price_min", "price_max", "market_cap_min", "market_cap_max", "pe_max"):
             if k in constraints:
@@ -554,18 +635,30 @@ def _capital_flow_default_plan(task: str) -> list[OrchStep] | None:
             )
         )
         sid += 1
-    elif intent.get("need_rank"):
+    elif intent and intent.get("need_rank"):
         steps.append(
             OrchStep(
                 sid,
                 "行业/板块资金流入流出排行",
                 "data_analyst",
                 "capital_flow_rank",
-                {"scope": intent.get("scope") or "industry", "days": days, "top_n": 10},
+                {"scope": (intent.get("scope") or "industry"), "days": days, "top_n": 10},
             )
         )
         sid += 1
-    if intent.get("need_rotation"):
+    # 复合：资金流入候选 ∩ 因子排序
+    if stock_pick and factor_pick and sid <= 6:
+        steps.append(
+            OrchStep(
+                sid,
+                "多因子复合打分排行",
+                "data_analyst",
+                "rank_by_composite",
+                {"top_n": 30},
+            )
+        )
+        sid += 1
+    if intent and intent.get("need_rotation"):
         steps.append(
             OrchStep(
                 sid,
@@ -587,21 +680,40 @@ def _capital_flow_default_plan(task: str) -> list[OrchStep] | None:
                 )
             )
             sid += 1
-    if intent.get("need_stock") and sid <= 6:
+    # 个股资金流：仅当用户给出明确代码；无代码时绝不默认单票
+    if intent and intent.get("need_stock") and sid <= 6:
         sym = intent.get("symbol")
-        if not sym:
-            return _clarify_symbol_plan()
-        steps.append(
-            OrchStep(
-                sid,
-                f"个股资金流（{sym}）",
-                "data_analyst",
-                "query_capital_flow",
-                {"scope": "stock", "key": sym, "days": days},
+        if sym:
+            steps.append(
+                OrchStep(
+                    sid,
+                    f"个股资金流（{sym}）",
+                    "data_analyst",
+                    "query_capital_flow",
+                    {"scope": "stock", "key": sym, "days": days},
+                )
             )
-        )
-        sid += 1
-    if intent.get("need_divergence") and sid <= 6:
+            sid += 1
+        elif not steps:
+            # Prefer market-wide rank over clarify when user asked about 流入股票
+            if stock_pick:
+                args = {"scope": "stock", "days": days, "top_n": 20}
+                for k in ("price_min", "price_max", "market_cap_min", "market_cap_max", "pe_max"):
+                    if k in constraints:
+                        args[k] = constraints[k]
+                steps.append(
+                    OrchStep(
+                        sid,
+                        "个股资金流入排行",
+                        "data_analyst",
+                        "capital_flow_rank",
+                        args,
+                    )
+                )
+                sid += 1
+            else:
+                return _clarify_symbol_plan()
+    if intent and intent.get("need_divergence") and sid <= 6:
         steps.append(
             OrchStep(
                 sid,
@@ -614,22 +726,25 @@ def _capital_flow_default_plan(task: str) -> list[OrchStep] | None:
         sid += 1
     # Generic flow with neither flag resolved above
     if not steps:
-        steps = [
-            OrchStep(
-                1,
-                "行业资金流入流出排行",
-                "data_analyst",
-                "capital_flow_rank",
-                {"scope": "industry", "days": days, "top_n": 10},
-            ),
-            OrchStep(
-                2,
-                "场内外资金趋势",
-                "data_analyst",
-                "market_capital_trend",
-                {"days": days},
-            ),
-        ]
+        if intent:
+            steps = [
+                OrchStep(
+                    1,
+                    "行业资金流入流出排行",
+                    "data_analyst",
+                    "capital_flow_rank",
+                    {"scope": "industry", "days": days, "top_n": 10},
+                ),
+                OrchStep(
+                    2,
+                    "场内外资金趋势",
+                    "data_analyst",
+                    "market_capital_trend",
+                    {"days": days},
+                ),
+            ]
+        else:
+            return None
     return steps[:6]
 
 
