@@ -23,6 +23,7 @@ from server.api.classification import router as classification_router
 from server.api.capital import router as capital_router
 from server.api.supply_chain import router as supply_chain_router
 from server.api.logs import router as logs_router
+from server.api.paper import router as paper_router
 from server.config import ConfigError, get_settings, reload_settings
 from server.core.model_provider import ModelProvider
 from server.core.roles import load_roles
@@ -101,6 +102,7 @@ app.include_router(capital_router)
 app.include_router(supply_chain_router)
 app.include_router(stocks_router)
 app.include_router(logs_router)
+app.include_router(paper_router)
 
 
 @app.get("/api/health")

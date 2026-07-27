@@ -727,3 +727,64 @@ class PredictionReplayDaily(Base):
     hit: Mapped[float | None] = mapped_column(Float, nullable=True)  # Top20 正向命中率
     meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
 
+
+class TradeAccount(Base):
+    """Paper / live trading account (cash ledger)."""
+
+    __tablename__ = "trade_accounts"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    type: Mapped[str] = mapped_column(String(16), nullable=False, default="paper")
+    cash: Mapped[float] = mapped_column(Float, nullable=False, default=10000.0)
+    initial_cash: Mapped[float] = mapped_column(Float, nullable=False, default=10000.0)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class TradeRecord(Base):
+    """Filled paper/live trade."""
+
+    __tablename__ = "trade_records"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("trade_accounts.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    side: Mapped[str] = mapped_column(String(8), nullable=False)  # buy|sell
+    price: Mapped[float] = mapped_column(Float, nullable=False)
+    quantity: Mapped[float] = mapped_column(Float, nullable=False)
+    amount: Mapped[float] = mapped_column(Float, nullable=False)
+    commission: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    tax: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    trade_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    card_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+
+
+Index("ix_trade_records_account_date", TradeRecord.account_id, TradeRecord.trade_date)
+
+
+class TradeAccountDaily(Base):
+    """EOD paper account equity snapshot."""
+
+    __tablename__ = "trade_account_daily"
+
+    account_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    trade_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    cash: Mapped[float] = mapped_column(Float, nullable=False)
+    market_value: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    total_assets: Mapped[float] = mapped_column(Float, nullable=False)
+    daily_pnl: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    cumulative_return: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    hs300_close: Mapped[float | None] = mapped_column(Float, nullable=True)
+    hs300_return: Mapped[float | None] = mapped_column(Float, nullable=True)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+

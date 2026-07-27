@@ -1,0 +1,658 @@
+"""Paper trading engine — place orders, T+1 sellable, settle equity."""
+
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime, timezone
+from typing import Any
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from server.market.symbol_sources import normalize_symbol
+from server.storage.db import get_session_factory
+from server.storage.models import (
+    StockDaily,
+    StockSnapshot,
+    TradeAccount,
+    TradeAccountDaily,
+    TradeRecord,
+    WorkingPosition,
+)
+from server.trading.fees import commission_for_notional, sell_fees
+
+logger = logging.getLogger(__name__)
+
+CN_TZ = ZoneInfo("Asia/Shanghai")
+DEFAULT_ACCOUNT_ID = "paper_default"
+DEFAULT_INITIAL_CASH = 10000.0
+LOT_SIZE = 100
+HS300_SYMBOL = "000300"
+
+
+class OrderError(Exception):
+    """User-facing order rejection (not executed)."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        self.message = message
+        super().__init__(message)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"ok": False, "error": self.code, "message": self.message}
+
+
+def cn_trade_date(now: datetime | None = None) -> date:
+    dt = now or datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(CN_TZ).date()
+
+
+def validate_lot(quantity: float) -> None:
+    qty = float(quantity)
+    if qty <= 0:
+        raise OrderError("invalid_qty", "数量必须大于 0")
+    if abs(qty - round(qty)) > 1e-9:
+        raise OrderError("invalid_qty", "数量须为整数股")
+    iq = int(round(qty))
+    if iq % LOT_SIZE != 0:
+        raise OrderError("lot_size", f"A股买入/卖出数量须为 {LOT_SIZE} 股整数倍（当前 {iq}）")
+
+
+def buy_cash_needed(price: float, quantity: float) -> dict[str, float]:
+    amount = float(price) * float(quantity)
+    commission = commission_for_notional(amount)
+    return {
+        "amount": round(amount, 4),
+        "commission": round(commission, 4),
+        "tax": 0.0,
+        "total_debit": round(amount + commission, 4),
+    }
+
+
+def sell_cash_proceeds(price: float, quantity: float) -> dict[str, float]:
+    fees = sell_fees(price, quantity)
+    amount = float(fees["notional"])
+    return {
+        "amount": round(amount, 4),
+        "commission": float(fees["commission"]),
+        "tax": float(fees["stamp_tax"]),
+        "total_credit": round(amount - fees["commission"] - fees["stamp_tax"], 4),
+    }
+
+
+async def ensure_default_account(db: AsyncSession | None = None) -> TradeAccount:
+    if db is not None:
+        return await _ensure_account(db)
+    factory = get_session_factory()
+    async with factory() as session:
+        return await _ensure_account(session)
+
+
+async def _ensure_account(db: AsyncSession) -> TradeAccount:
+    row = await db.get(TradeAccount, DEFAULT_ACCOUNT_ID)
+    if row is not None:
+        return row
+    # Derive cash from existing working positions
+    pos_cost = (
+        await db.execute(select(func.coalesce(func.sum(WorkingPosition.quantity * WorkingPosition.cost), 0.0)))
+    ).scalar()
+    cost_sum = float(pos_cost or 0.0)
+    cash = max(0.0, DEFAULT_INITIAL_CASH - cost_sum)
+    row = TradeAccount(
+        id=DEFAULT_ACCOUNT_ID,
+        type="paper",
+        cash=cash,
+        initial_cash=DEFAULT_INITIAL_CASH,
+        meta={"seeded_from_positions": True},
+    )
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    return row
+
+
+async def get_or_create_account(account_id: str | None = None) -> TradeAccount:
+    aid = account_id or DEFAULT_ACCOUNT_ID
+    factory = get_session_factory()
+    async with factory() as db:
+        if aid == DEFAULT_ACCOUNT_ID:
+            return await _ensure_account(db)
+        row = await db.get(TradeAccount, aid)
+        if row is None:
+            raise OrderError("account_not_found", f"账户不存在：{aid}")
+        return row
+
+
+async def latest_price(symbol: str) -> float | None:
+    """Prefer stock_snapshots.latest, else latest stock_daily.close."""
+    code = normalize_symbol(symbol)
+    factory = get_session_factory()
+    async with factory() as db:
+        snap = await db.get(StockSnapshot, code)
+        if snap is not None and snap.latest is not None and float(snap.latest) > 0:
+            return float(snap.latest)
+        row = (
+            await db.execute(
+                select(StockDaily)
+                .where(StockDaily.symbol == code, StockDaily.close.is_not(None))
+                .order_by(StockDaily.trade_date.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if row is not None and row.close is not None and float(row.close) > 0:
+            return float(row.close)
+    return None
+
+
+async def sellable_quantity(
+    account_id: str,
+    symbol: str,
+    *,
+    as_of: date | None = None,
+    db: AsyncSession | None = None,
+) -> float:
+    """Shares eligible to sell under T+1 (exclude same-day buys)."""
+    code = normalize_symbol(symbol)
+    day = as_of or cn_trade_date()
+
+    async def _run(session: AsyncSession) -> float:
+        pos = (
+            await session.execute(
+                select(WorkingPosition).where(WorkingPosition.symbol == code)
+            )
+        ).scalar_one_or_none()
+        if pos is None or float(pos.quantity or 0) <= 0:
+            return 0.0
+        today_buys = (
+            await session.execute(
+                select(func.coalesce(func.sum(TradeRecord.quantity), 0.0)).where(
+                    TradeRecord.account_id == account_id,
+                    TradeRecord.symbol == code,
+                    TradeRecord.side == "buy",
+                    TradeRecord.trade_date == day,
+                )
+            )
+        ).scalar()
+        held = float(pos.quantity)
+        locked = float(today_buys or 0.0)
+        return max(0.0, held - locked)
+
+    if db is not None:
+        return await _run(db)
+    factory = get_session_factory()
+    async with factory() as session:
+        return await _run(session)
+
+
+async def place_order(
+    *,
+    account_id: str | None = None,
+    symbol: str,
+    side: str,
+    quantity: float,
+    price: float | None = None,
+    card_id: str | None = None,
+    note: str | None = None,
+    trade_time: datetime | None = None,
+) -> dict[str, Any]:
+    """Execute a paper fill. Raises OrderError on rejection."""
+    aid = account_id or DEFAULT_ACCOUNT_ID
+    code = normalize_symbol(symbol)
+    side_n = (side or "").strip().lower()
+    if side_n not in {"buy", "sell"}:
+        raise OrderError("invalid_side", "方向须为 buy 或 sell")
+    validate_lot(quantity)
+    qty = float(int(round(float(quantity))))
+
+    fill_price = float(price) if price is not None else None
+    if fill_price is None:
+        fill_price = await latest_price(code)
+    if fill_price is None or fill_price <= 0:
+        raise OrderError("no_price", f"无法取得 {code} 最新价，请手动填写价格")
+
+    now = trade_time or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    trade_day = cn_trade_date(now)
+
+    factory = get_session_factory()
+    async with factory() as db:
+        account = await _ensure_account(db) if aid == DEFAULT_ACCOUNT_ID else await db.get(TradeAccount, aid)
+        if account is None:
+            raise OrderError("account_not_found", f"账户不存在：{aid}")
+
+        pos = (
+            await db.execute(select(WorkingPosition).where(WorkingPosition.symbol == code))
+        ).scalar_one_or_none()
+
+        if side_n == "buy":
+            fees = buy_cash_needed(fill_price, qty)
+            if float(account.cash) + 1e-9 < fees["total_debit"]:
+                raise OrderError(
+                    "insufficient_cash",
+                    f"资金不足：需要 {fees['total_debit']:.2f}，可用现金 {float(account.cash):.2f}",
+                )
+            account.cash = float(account.cash) - fees["total_debit"]
+            if pos is None:
+                pos = WorkingPosition(
+                    id=uuid4().hex,
+                    symbol=code,
+                    quantity=qty,
+                    cost=fill_price,
+                    notes=note,
+                    meta={"account_id": aid},
+                )
+                db.add(pos)
+            else:
+                old_q = float(pos.quantity or 0)
+                old_c = float(pos.cost or 0)
+                new_q = old_q + qty
+                pos.cost = ((old_q * old_c) + (qty * fill_price)) / new_q if new_q else fill_price
+                pos.quantity = new_q
+            commission = fees["commission"]
+            tax = 0.0
+            amount = fees["amount"]
+        else:
+            held = float(pos.quantity) if pos is not None else 0.0
+            if held + 1e-9 < qty:
+                raise OrderError("insufficient_position", f"持仓不足：持有 {held:.0f}，卖出 {qty:.0f}")
+            sellable = await sellable_quantity(aid, code, as_of=trade_day, db=db)
+            if sellable + 1e-9 < qty:
+                raise OrderError(
+                    "t1_locked",
+                    f"T+1 限制：可卖 {sellable:.0f} 股（当日买入次日可卖），请求卖出 {qty:.0f}",
+                )
+            fees = sell_cash_proceeds(fill_price, qty)
+            account.cash = float(account.cash) + fees["total_credit"]
+            assert pos is not None
+            new_q = held - qty
+            if new_q <= 1e-9:
+                await db.delete(pos)
+                pos = None
+            else:
+                pos.quantity = new_q
+            commission = fees["commission"]
+            tax = fees["tax"]
+            amount = fees["amount"]
+
+        rec = TradeRecord(
+            id=uuid4().hex,
+            account_id=aid,
+            symbol=code,
+            side=side_n,
+            price=fill_price,
+            quantity=qty,
+            amount=amount,
+            commission=commission,
+            tax=tax,
+            trade_time=now,
+            trade_date=trade_day,
+            card_id=card_id,
+            note=note,
+            meta={},
+        )
+        db.add(rec)
+        await db.commit()
+        await db.refresh(rec)
+        await db.refresh(account)
+
+        return {
+            "ok": True,
+            "order": _record_dict(rec),
+            "account": {
+                "id": account.id,
+                "cash": round(float(account.cash), 4),
+                "initial_cash": round(float(account.initial_cash), 4),
+            },
+            "position": (
+                {
+                    "symbol": pos.symbol,
+                    "quantity": pos.quantity,
+                    "cost": pos.cost,
+                }
+                if pos is not None
+                else None
+            ),
+        }
+
+
+def _record_dict(r: TradeRecord) -> dict[str, Any]:
+    return {
+        "id": r.id,
+        "account_id": r.account_id,
+        "symbol": r.symbol,
+        "side": r.side,
+        "price": r.price,
+        "quantity": r.quantity,
+        "amount": r.amount,
+        "commission": r.commission,
+        "tax": r.tax,
+        "fee_total": round(float(r.commission or 0) + float(r.tax or 0), 4),
+        "trade_time": r.trade_time.isoformat() if r.trade_time else None,
+        "trade_date": r.trade_date.isoformat() if r.trade_date else None,
+        "card_id": r.card_id,
+        "note": r.note,
+    }
+
+
+async def account_summary(account_id: str | None = None) -> dict[str, Any]:
+    """Cash + marked-to-market positions → total assets / cumulative P&L."""
+    aid = account_id or DEFAULT_ACCOUNT_ID
+    factory = get_session_factory()
+    async with factory() as db:
+        account = await _ensure_account(db) if aid == DEFAULT_ACCOUNT_ID else await db.get(TradeAccount, aid)
+        if account is None:
+            raise OrderError("account_not_found", f"账户不存在：{aid}")
+        positions = (
+            await db.execute(select(WorkingPosition).order_by(WorkingPosition.symbol))
+        ).scalars().all()
+        mv = 0.0
+        details: list[dict[str, Any]] = []
+        for p in positions:
+            last = None
+            snap = await db.get(StockSnapshot, p.symbol)
+            if snap is not None and snap.latest is not None:
+                last = float(snap.latest)
+            if last is None:
+                last = float(p.cost or 0)
+            row_mv = last * float(p.quantity or 0)
+            mv += row_mv
+            details.append(
+                {
+                    "symbol": p.symbol,
+                    "quantity": p.quantity,
+                    "cost": p.cost,
+                    "last": last,
+                    "market_value": round(row_mv, 4),
+                }
+            )
+        cash = float(account.cash)
+        total = cash + mv
+        initial = float(account.initial_cash)
+        cum_pnl = total - initial
+        cum_ret = (cum_pnl / initial) if initial else 0.0
+        return {
+            "id": account.id,
+            "type": account.type,
+            "cash": round(cash, 4),
+            "initial_cash": round(initial, 4),
+            "market_value": round(mv, 4),
+            "total_assets": round(total, 4),
+            "cumulative_pnl": round(cum_pnl, 4),
+            "cumulative_return": round(cum_ret, 6),
+            "positions": details,
+            "as_of": datetime.now(timezone.utc).isoformat(),
+        }
+
+
+async def list_orders(
+    *,
+    account_id: str | None = None,
+    symbol: str | None = None,
+    days: int = 90,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    aid = account_id or DEFAULT_ACCOUNT_ID
+    cutoff = cn_trade_date()
+    from datetime import timedelta
+
+    start = cutoff - timedelta(days=max(1, int(days)))
+    factory = get_session_factory()
+    async with factory() as db:
+        await _ensure_account(db)
+        q = select(TradeRecord).where(
+            TradeRecord.account_id == aid,
+            TradeRecord.trade_date >= start,
+        )
+        if symbol:
+            q = q.where(TradeRecord.symbol == normalize_symbol(symbol))
+        q = q.order_by(TradeRecord.trade_time.desc()).limit(min(500, max(1, limit)))
+        rows = (await db.execute(q)).scalars().all()
+        return [_record_dict(r) for r in rows]
+
+
+async def list_positions_paper(account_id: str | None = None) -> list[dict[str, Any]]:
+    from server.trading.fees import enrich_position_row
+
+    aid = account_id or DEFAULT_ACCOUNT_ID
+    day = cn_trade_date()
+    factory = get_session_factory()
+    async with factory() as db:
+        await _ensure_account(db)
+        rows = (
+            await db.execute(select(WorkingPosition).order_by(WorkingPosition.symbol))
+        ).scalars().all()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            sellable = await sellable_quantity(aid, r.symbol, as_of=day, db=db)
+            last = None
+            name = None
+            snap = await db.get(StockSnapshot, r.symbol)
+            if snap is not None:
+                if snap.latest is not None:
+                    last = float(snap.latest)
+                name = snap.name or None
+            base = {
+                "id": r.id,
+                "symbol": r.symbol,
+                "name": name,
+                "quantity": r.quantity,
+                "cost": r.cost,
+                "sellable": sellable,
+                "notes": r.notes,
+                "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+            }
+            enriched = enrich_position_row(base, last=last)
+            enriched["last"] = last
+            out.append(enriched)
+        return out
+
+
+async def settle_daily(
+    *,
+    account_id: str | None = None,
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    """Mark-to-market with stock_daily closes; upsert trade_account_daily."""
+    aid = account_id or DEFAULT_ACCOUNT_ID
+    day = as_of or cn_trade_date()
+    factory = get_session_factory()
+    async with factory() as db:
+        account = await _ensure_account(db)
+        positions = (await db.execute(select(WorkingPosition))).scalars().all()
+        mv = 0.0
+        priced: list[dict[str, Any]] = []
+        for p in positions:
+            close_row = (
+                await db.execute(
+                    select(StockDaily)
+                    .where(
+                        StockDaily.symbol == p.symbol,
+                        StockDaily.trade_date <= day,
+                        StockDaily.close.is_not(None),
+                    )
+                    .order_by(StockDaily.trade_date.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            px = float(close_row.close) if close_row and close_row.close is not None else float(p.cost or 0)
+            row_mv = px * float(p.quantity or 0)
+            mv += row_mv
+            priced.append({"symbol": p.symbol, "qty": p.quantity, "close": px, "mv": row_mv})
+
+        cash = float(account.cash)
+        total = cash + mv
+        initial = float(account.initial_cash)
+        cum_ret = ((total - initial) / initial) if initial else 0.0
+
+        prev = (
+            await db.execute(
+                select(TradeAccountDaily)
+                .where(TradeAccountDaily.account_id == aid, TradeAccountDaily.trade_date < day)
+                .order_by(TradeAccountDaily.trade_date.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        prev_total = float(prev.total_assets) if prev else initial
+        daily_pnl = total - prev_total
+
+        # HS300
+        hs300_close = None
+        hs300_ret = None
+        hs = (
+            await db.execute(
+                select(StockDaily)
+                .where(StockDaily.symbol == HS300_SYMBOL, StockDaily.trade_date <= day)
+                .order_by(StockDaily.trade_date.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if hs and hs.close is not None:
+            hs300_close = float(hs.close)
+            # baseline: first snapshot's hs300 or earliest available after account create
+            first_snap = (
+                await db.execute(
+                    select(TradeAccountDaily)
+                    .where(
+                        TradeAccountDaily.account_id == aid,
+                        TradeAccountDaily.hs300_close.is_not(None),
+                    )
+                    .order_by(TradeAccountDaily.trade_date.asc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            base = float(first_snap.hs300_close) if first_snap and first_snap.hs300_close else hs300_close
+            if base and base > 0:
+                hs300_ret = (hs300_close / base) - 1.0
+
+        existing = await db.get(TradeAccountDaily, {"account_id": aid, "trade_date": day})
+        if existing is None:
+            existing = TradeAccountDaily(account_id=aid, trade_date=day)
+            db.add(existing)
+        existing.cash = round(cash, 4)
+        existing.market_value = round(mv, 4)
+        existing.total_assets = round(total, 4)
+        existing.daily_pnl = round(daily_pnl, 4)
+        existing.cumulative_return = round(cum_ret, 6)
+        existing.hs300_close = hs300_close
+        existing.hs300_return = round(hs300_ret, 6) if hs300_ret is not None else None
+        existing.meta = {"positions": priced}
+        await db.commit()
+
+        return {
+            "ok": True,
+            "account_id": aid,
+            "trade_date": day.isoformat(),
+            "cash": existing.cash,
+            "market_value": existing.market_value,
+            "total_assets": existing.total_assets,
+            "daily_pnl": existing.daily_pnl,
+            "cumulative_return": existing.cumulative_return,
+            "hs300_close": existing.hs300_close,
+            "hs300_return": existing.hs300_return,
+        }
+
+
+async def equity_curve(
+    *,
+    account_id: str | None = None,
+    days: int = 120,
+) -> list[dict[str, Any]]:
+    from datetime import timedelta
+
+    aid = account_id or DEFAULT_ACCOUNT_ID
+    start = cn_trade_date() - timedelta(days=max(1, int(days)))
+    factory = get_session_factory()
+    async with factory() as db:
+        await _ensure_account(db)
+        rows = (
+            await db.execute(
+                select(TradeAccountDaily)
+                .where(
+                    TradeAccountDaily.account_id == aid,
+                    TradeAccountDaily.trade_date >= start,
+                )
+                .order_by(TradeAccountDaily.trade_date.asc())
+            )
+        ).scalars().all()
+        return [
+            {
+                "trade_date": r.trade_date.isoformat(),
+                "cash": r.cash,
+                "market_value": r.market_value,
+                "total_assets": r.total_assets,
+                "daily_pnl": r.daily_pnl,
+                "cumulative_return": r.cumulative_return,
+                "hs300_return": r.hs300_return,
+            }
+            for r in rows
+        ]
+
+
+async def search_symbols(q: str, *, limit: int = 12) -> list[dict[str, Any]]:
+    """Lightweight code/name search from snapshots + instrument registry."""
+    from server.market import instrument_registry as ireg
+
+    term = (q or "").strip()
+    if not term:
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    digits = "".join(c for c in term if c.isdigit())
+    factory = get_session_factory()
+    async with factory() as db:
+        if digits:
+            rows = (
+                await db.execute(
+                    select(StockSnapshot)
+                    .where(StockSnapshot.symbol.like(f"{digits}%"))
+                    .order_by(StockSnapshot.symbol)
+                    .limit(limit)
+                )
+            ).scalars().all()
+            for r in rows:
+                seen.add(r.symbol)
+                out.append(
+                    {
+                        "symbol": r.symbol,
+                        "name": r.name,
+                        "last": r.latest,
+                    }
+                )
+        if len(out) < limit and not term.isdigit():
+            like = f"%{term}%"
+            rows = (
+                await db.execute(
+                    select(StockSnapshot)
+                    .where(StockSnapshot.name.ilike(like))
+                    .order_by(StockSnapshot.symbol)
+                    .limit(limit - len(out))
+                )
+            ).scalars().all()
+            for r in rows:
+                if r.symbol in seen:
+                    continue
+                seen.add(r.symbol)
+                out.append({"symbol": r.symbol, "name": r.name, "last": r.latest})
+    # registry fallback
+    if len(out) < limit:
+        ireg.ensure_bootstrap()
+        with ireg._LOCK:  # noqa: SLF001
+            stocks = dict(ireg._STATE.get("stocks") or {})
+        for code, meta in stocks.items():
+            if code in seen:
+                continue
+            name = str((meta or {}).get("name") or "")
+            if digits and code.startswith(digits):
+                out.append({"symbol": code, "name": name, "last": None})
+                seen.add(code)
+            elif term in name:
+                out.append({"symbol": code, "name": name, "last": None})
+                seen.add(code)
+            if len(out) >= limit:
+                break
+    return out[:limit]

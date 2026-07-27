@@ -681,6 +681,40 @@ async def job_valuation_backfill(job_id: str, **_kw: Any) -> dict[str, Any]:
     return {**pub, **result}
 
 
+async def job_trade_settle(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """15:45 paper account mark-to-market vs stock_daily + HS300."""
+    from server.trading import engine as te
+
+    try:
+        result = await te.settle_daily()
+    except Exception as exc:  # noqa: BLE001
+        err = f"{type(exc).__name__}: {exc}"
+        await append_run_log(job_id, status="error", message=err[:4000], detail={"error": err})
+        return await publish_proactive(
+            job_id=job_id,
+            title="模拟盘结算失败",
+            body=f"【模拟盘结算失败】{err}",
+            role_id="strategy_manager",
+            push_mode="timeline_only",
+        )
+    body = (
+        f"【模拟盘结算】{result.get('trade_date')}\n"
+        f"现金 {result.get('cash')} · 市值 {result.get('market_value')} · "
+        f"总资产 {result.get('total_assets')}\n"
+        f"日盈亏 {result.get('daily_pnl')} · 累计收益 {float(result.get('cumulative_return') or 0):.2%}"
+    )
+    if result.get("hs300_return") is not None:
+        body += f" · 沪深300 {float(result['hs300_return']):.2%}"
+    pub = await publish_proactive(
+        job_id=job_id,
+        title="模拟盘日终结算",
+        body=body,
+        role_id="strategy_manager",
+        push_mode="timeline_only",
+    )
+    return {**pub, **result}
+
+
 def _fmt_yi(v: float) -> str:
     return f"{v / 1e8:.2f}亿"
 
@@ -1015,6 +1049,7 @@ HANDLERS: dict[str, Any] = {
     "supply_chain_extract": job_supply_chain_extract,
     "data_reconcile": job_data_reconcile,
     "valuation_backfill": job_valuation_backfill,
+    "trade_settle": job_trade_settle,
     "custom": job_custom,
 }
 
@@ -1152,6 +1187,15 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "data_analyst",
         "handler": "close_snapshot",
         "prompt": "15:35 强制拉取全市场收盘快照并归档 stock_daily",
+        "push_mode": "timeline_only",
+    },
+    {
+        "id": "builtin_trade_settle",
+        "name": "模拟盘结算",
+        "cron": "45 15 * * mon-fri",
+        "role_id": "strategy_manager",
+        "handler": "trade_settle",
+        "prompt": "15:45 按 stock_daily 收盘价重估模拟盘资产并写每日快照（含沪深300对比）",
         "push_mode": "timeline_only",
     },
     {

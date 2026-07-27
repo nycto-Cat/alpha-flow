@@ -1,4 +1,4 @@
-"""Paper / simulation trading helpers (fees, position P&L)."""
+"""Paper / simulation trading helpers (fees, position P&L, engine)."""
 
 from server.trading.fees import (
     COMMISSION_MIN,
