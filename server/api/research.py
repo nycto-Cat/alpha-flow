@@ -115,6 +115,15 @@ async def api_create_case(body: CaseCreateBody) -> dict[str, Any]:
     return await case_svc.create_selection_case(**body.model_dump())
 
 
+@router.get("/research/factor-weights")
+async def api_factor_weights(limit: int = 100) -> dict[str, Any]:
+    """Latest learned factor weight snapshots (final_weight desc)."""
+    from server.research.factor_weights import list_latest_factor_weights
+
+    items = await list_latest_factor_weights(limit=limit)
+    return {"items": items, "count": len(items)}
+
+
 # ---- Factors ----
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from typing import Any
 
 from server.trading.guard import (
     GuardContext,
@@ -311,6 +312,86 @@ class TestCandidatePool(unittest.TestCase):
         clamped2, was2, _ = clamp_quantity_pct(50, min_pct=5, max_pct=40)
         self.assertEqual(clamped2, 40.0)
         self.assertTrue(was2)
+
+
+class TestAutoTradePromptEnrich(unittest.IsolatedAsyncioTestCase):
+    async def test_llm_decide_pool_and_pos_lines(self) -> None:
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from server.trading import auto_trade as at
+
+        captured: dict[str, Any] = {}
+
+        async def _fake_complete(messages, **_kw):  # noqa: ANN001
+            captured["messages"] = messages
+            return {
+                "summary": "观望",
+                "actions": [
+                    {"symbol": "", "side": "hold", "quantity_pct": 0, "rationale": "空仓观望"}
+                ],
+            }
+
+        provider = MagicMock()
+        provider.complete_json = AsyncMock(side_effect=_fake_complete)
+
+        with (
+            patch("server.core.model_provider.ModelProvider", return_value=provider),
+            patch(
+                "server.research.composite.enrich_prediction_market_fields",
+                return_value={
+                    "600519": {"name": "贵州茅台", "industry": "白酒"},
+                    "_coverage": {"total": 1},
+                },
+            ),
+        ):
+            await at.llm_decide(
+                {
+                    "account": {"cash": 10000, "total_assets": 10000, "cumulative_pnl": 0},
+                    "positions": [
+                        {
+                            "symbol": "600519",
+                            "quantity": 100,
+                            "sellable": 100,
+                            "cost": 1400,
+                            "last": 1500,
+                        }
+                    ],
+                },
+                {
+                    "current_return_pct": 0,
+                    "target_return_pct": 10,
+                    "time_progress": 0.1,
+                    "days_remaining": 20,
+                    "daily_return_needed_pct": 0.5,
+                },
+                {
+                    "items": [
+                        {
+                            "symbol": "000001",
+                            "name": "平安银行",
+                            "industry": "银行",
+                            "score": 1.2,
+                            "rank": 1,
+                            "latest_close": 11.0,
+                            "market_cap": 2e11,
+                            "pe": 5.0,
+                            "flow_direction": "流入",
+                            "net_inflow": 1e8,
+                            "support_ma5": 10.5,
+                        }
+                    ]
+                },
+            )
+
+        user = captured["messages"][1]["content"]
+        system = captured["messages"][0]["content"]
+        self.assertIn("industry=银行", user)
+        self.assertIn("mcap亿=", user)
+        self.assertIn("资金=流入", user)
+        self.assertIn("ma5=10.5", user)
+        self.assertIn("industry=白酒", user)
+        self.assertIn("贵州茅台", user)
+        self.assertIn("禁止凭记忆补充行业", system)
 
 
 if __name__ == "__main__":

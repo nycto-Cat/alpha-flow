@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import date, datetime, timezone
 from typing import Any
@@ -139,21 +140,73 @@ async def llm_decide(
 ) -> dict[str, Any]:
     from server.config import get_settings
     from server.core.model_provider import ModelProvider, ModelProviderError
+    from server.research.composite import enrich_prediction_market_fields
 
     settings = get_settings()
     provider = ModelProvider(settings)
     acc = bundle.get("account") or {}
+
+    positions = list(bundle.get("positions") or [])
+    pos_syms = [str(p.get("symbol") or "") for p in positions if p.get("symbol")]
+    pos_market: dict[str, Any] = {}
+    if pos_syms:
+        try:
+            pos_market = await asyncio.to_thread(enrich_prediction_market_fields, pos_syms)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("auto_trade position enrich soft-fail: %s", exc)
+            pos_market = {}
+
+    def _mcap_yi(v: Any) -> str:
+        if v is None:
+            return "未知"
+        try:
+            return f"{float(v) / 1e8:.1f}"
+        except (TypeError, ValueError):
+            return "未知"
+
+    def _fmt_net(net: Any) -> str:
+        if net is None:
+            return ""
+        try:
+            n = float(net)
+        except (TypeError, ValueError):
+            return ""
+        if abs(n) >= 1e8:
+            return f"{n / 1e8:.2f}亿"
+        if abs(n) >= 1e4:
+            return f"{n / 1e4:.1f}万"
+        return f"{n:.0f}"
+
     pos_lines = []
-    for p in bundle.get("positions") or []:
+    for p in positions:
+        code = str(p.get("symbol") or "")
+        m = pos_market.get(code) or {}
+        name = m.get("name") if m.get("name") is not None else p.get("name")
+        industry = m.get("industry") if m.get("industry") is not None else p.get("industry")
         pos_lines.append(
-            f"- {p.get('symbol')} qty={p.get('quantity')} sellable={p.get('sellable')} "
+            f"- {code} {name or ''} industry={industry or '未知'} "
+            f"qty={p.get('quantity')} sellable={p.get('sellable')} "
             f"cost={p.get('cost')} last={p.get('last')}"
         )
     pool_lines = []
     for it in candidate_pool.get("items") or []:
+        mcap = it.get("market_cap")
+        if mcap is None:
+            mcap = it.get("total_market_cap")
+        flow_dir = it.get("flow_direction") or "无数据"
+        net_s = _fmt_net(it.get("net_inflow"))
+        flow_s = f"{flow_dir}{net_s}" if net_s else str(flow_dir)
+        pe = it.get("pe")
+        ma5 = it.get("support_ma5")
         pool_lines.append(
-            f"- {it.get('symbol')} score={it.get('score')} rank={it.get('rank')} "
-            f"name={it.get('name') or ''} close={it.get('latest_close')}"
+            f"- {it.get('symbol')} {it.get('name') or ''} "
+            f"industry={it.get('industry') or '未知'} "
+            f"score={it.get('score')} rank={it.get('rank')} "
+            f"close={it.get('latest_close')} "
+            f"mcap亿={_mcap_yi(mcap)} "
+            f"pe={pe if pe is not None else '未知'} "
+            f"资金={flow_s} "
+            f"ma5={ma5 if ma5 is not None else '未知'}"
         )
     user = (
         f"【目标进度】收益 {progress.get('current_return_pct')}% / 目标 {progress.get('target_return_pct')}%；"
@@ -172,6 +225,9 @@ async def llm_decide(
         "你是 AlphaFlow 模拟盘策略经理，仅根据候选池与持仓给出当日交易意图。"
         "输出必须符合 JSON schema；每笔买卖必须有可核验的 rationale。"
         "定位研究辅助，禁止收益承诺。"
+        "理由（rationale）只能基于候选池中给出的字段与工具数据；"
+        "禁止凭记忆补充行业、市值、业务等信息；"
+        "池内字段为 null 时不得在理由中断言该字段。"
     )
     try:
         data = await provider.complete_json(

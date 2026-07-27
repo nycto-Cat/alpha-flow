@@ -833,33 +833,94 @@ def run_replay(
 
         need_reweight = days_since_reweight >= reweight_every or not frozen_weights
         if need_reweight:
+            weight_source = "fallback_icir"
             try:
-                w, ics, flips, kept, win_end = reweight_factors(
+                from server.research.factor_weights import load_learned_weights_as_of_sync
+
+                learned = load_learned_weights_as_of_sync(
+                    [str(f["id"]) for f in factors_t],
                     as_of=t,
-                    prev_td=prev_td,
-                    calendar=calendar,
-                    factor_meta=factors_t,
-                    panels=panels,
-                    closes=closes,
-                    window=IC_WINDOW_DAYS,
                 )
-            except LookaheadBiasError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("reweight fail %s: %s", t, exc)
-                w, flips, kept, win_end = {}, {}, [], prev_td
+            except Exception:  # noqa: BLE001
+                learned = {}
+            if learned:
+                # Prefer point-in-time FactorWeight snapshots; keep flips from IC window when possible
+                try:
+                    _w, ics, flips, _kept, win_end = reweight_factors(
+                        as_of=t,
+                        prev_td=prev_td,
+                        calendar=calendar,
+                        factor_meta=factors_t,
+                        panels=panels,
+                        closes=closes,
+                        window=IC_WINDOW_DAYS,
+                    )
+                except LookaheadBiasError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    ics, flips, win_end = {}, {}, prev_td
+                w = {}
+                for f in factors_t:
+                    fid = str(f["id"])
+                    lw = learned.get(fid)
+                    if lw is not None and float(lw.get("final_weight") or 0) > 1e-12:
+                        w[fid] = float(lw["final_weight"])
+                        flips.setdefault(fid, bool(float(f.get("ic") or 0) < 0))
+                # normalize
+                s = sum(abs(v) for v in w.values()) or 1.0
+                w = {k: abs(v) / s for k, v in w.items()}
+                kept = list(w.keys())
+                weight_source = "learned"
+                if not w:
+                    weight_source = "fallback_icir"
+                    try:
+                        w, ics, flips, kept, win_end = reweight_factors(
+                            as_of=t,
+                            prev_td=prev_td,
+                            calendar=calendar,
+                            factor_meta=factors_t,
+                            panels=panels,
+                            closes=closes,
+                            window=IC_WINDOW_DAYS,
+                        )
+                    except LookaheadBiasError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("reweight fail %s: %s", t, exc)
+                        w, flips, kept, win_end = {}, {}, [], prev_td
+            else:
+                try:
+                    w, ics, flips, kept, win_end = reweight_factors(
+                        as_of=t,
+                        prev_td=prev_td,
+                        calendar=calendar,
+                        factor_meta=factors_t,
+                        panels=panels,
+                        closes=closes,
+                        window=IC_WINDOW_DAYS,
+                    )
+                except LookaheadBiasError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("reweight fail %s: %s", t, exc)
+                    w, flips, kept, win_end = {}, {}, [], prev_td
             if w:
                 frozen_weights, frozen_flips, frozen_kept = w, flips, kept
                 days_since_reweight = 0
                 reweight_meta = {
                     "reweighted": True,
-                    "window_end": win_end.isoformat(),
+                    "window_end": win_end.isoformat() if hasattr(win_end, "isoformat") else str(win_end),
                     "n_factors": len(kept),
                     "weights": {k: round(v, 6) for k, v in frozen_weights.items()},
                     "kept_factor_ids": list(kept),
+                    "weight_source": weight_source,
                 }
             else:
-                reweight_meta = {"reweighted": False, "reason": "empty_weights"}
+                reweight_meta = {
+                    "reweighted": False,
+                    "reason": "empty_weights",
+                    "weight_source": weight_source,
+                }
         else:
             reweight_meta = {"reweighted": False}
             # Drop factors no longer eligible

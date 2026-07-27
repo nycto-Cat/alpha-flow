@@ -115,6 +115,14 @@ async def job_card_review(job_id: str, **_kw: Any) -> dict[str, Any]:
     return {**pub, **result}
 
 
+async def job_factor_reweight(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """Recompute factor weights from eval history + prediction review outcomes."""
+    from server.research.factor_weights import run_reweight
+
+    result = await run_reweight(job_id=job_id)
+    return {**result, "job_id": job_id}
+
+
 def _rss_item_ok(row: Any) -> bool:
     return isinstance(row, dict) and row.get("ok") is not False and not row.get("error")
 
@@ -1072,6 +1080,7 @@ HANDLERS: dict[str, Any] = {
     "close_review": job_close_review,
     "intraday_alert": job_intraday_alert,
     "card_review": job_card_review,
+    "factor_reweight": job_factor_reweight,
     "news_ingest": job_news_ingest,
     "freshness_scan": job_freshness_scan,
     "factor_eval": job_factor_eval,
@@ -1129,6 +1138,15 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "risk_officer",
         "handler": "card_review",
         "prompt": "到期卡片回检更新命中率",
+        "push_mode": "job_session",
+    },
+    {
+        "id": "builtin_factor_reweight",
+        "name": "因子权重重估",
+        "cron": "30 18 * * *",
+        "role_id": "quant_researcher",
+        "handler": "factor_reweight",
+        "prompt": "用评估历史与预测回检动态更新因子权重",
         "push_mode": "job_session",
     },
     {

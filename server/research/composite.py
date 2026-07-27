@@ -75,21 +75,48 @@ def enrich_prediction_market_fields(
     *,
     as_of: date | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Batch attach name / last / MA5 support for prediction rows (sync psycopg).
+    """Batch attach name / industry / last / mcap / pe / pb / MA5 for prediction rows.
 
-    - name: stock_snapshots first, then instrument registry
-    - last: stock_snapshots.latest（当前价位）
-    - support_ma5: 截至 as_of（缺省今天）最近 5 根日线收盘均价（5日线作支撑参考）
+    Returns ``{symbol: fields, ..., \"_coverage\": {...}}``. Missing values are null
+    (never fabricated). Industry falls back to ``industry_map`` when snapshot empty.
     """
     from sqlalchemy import select
 
+    from server.market.industry_map import load_industry_map
     from server.storage.db_sync import sync_session
     from server.storage.models import StockDaily, StockSnapshot
+
+    track_fields = ("name", "industry", "latest_close", "total_market_cap", "pe")
+
+    def _opt_float(v: Any) -> float | None:
+        if v is None:
+            return None
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    def _opt_str(v: Any) -> str | None:
+        if v is None:
+            return None
+        s = str(v).strip()
+        if not s or s in ("None", "nan", "-"):
+            return None
+        return s
 
     codes = [_to_a_code(s) for s in symbols if _to_a_code(s)]
     codes = list(dict.fromkeys(c for c in codes if re.fullmatch(r"\d{6}", c)))
     if not codes:
-        return {}
+        return {
+            "_coverage": {
+                "name_n": 0,
+                "industry_n": 0,
+                "close_n": 0,
+                "mcap_n": 0,
+                "pe_n": 0,
+                "total": 0,
+            }
+        }
     ref = as_of or date.today()
     out: dict[str, dict[str, Any]] = {c: {} for c in codes}
 
@@ -100,14 +127,28 @@ def enrich_prediction_market_fields(
         for r in snap_rows:
             code = str(r.symbol)
             bucket = out.setdefault(code, {})
-            if r.name:
-                bucket["name"] = str(r.name).strip()
-            if r.industry:
-                bucket["industry"] = str(r.industry).strip()
+            nm = _opt_str(getattr(r, "name", None))
+            if nm:
+                bucket["name"] = nm
+            ind = _opt_str(getattr(r, "industry", None))
+            if ind:
+                bucket["industry"] = ind
             if r.latest is not None:
                 close = round(float(r.latest), 4)
                 bucket["last"] = close
                 bucket["latest_close"] = close
+            tmc = _opt_float(getattr(r, "total_market_cap", None))
+            if tmc is not None:
+                bucket["total_market_cap"] = tmc
+            cmc = _opt_float(getattr(r, "circ_market_cap", None))
+            if cmc is not None:
+                bucket["circ_market_cap"] = cmc
+            pe_v = _opt_float(getattr(r, "pe", None))
+            if pe_v is not None:
+                bucket["pe"] = pe_v
+            pb_v = _opt_float(getattr(r, "pb", None))
+            if pb_v is not None:
+                bucket["pb"] = pb_v
             bucket["snapshot_time"] = (
                 r.snapshot_time.isoformat() if r.snapshot_time else None
             )
@@ -131,11 +172,14 @@ def enrich_prediction_market_fields(
                 if out[code].get("last") is None:
                     out[code]["last"] = round(vals[0], 4)
                     out[code]["latest_close"] = round(vals[0], 4)
-            # Ensure keys exist even when snapshot row missing (null as-is)
             bucket = out.setdefault(code, {})
             bucket.setdefault("name", None)
             bucket.setdefault("industry", None)
             bucket.setdefault("latest_close", bucket.get("last"))
+            bucket.setdefault("total_market_cap", None)
+            bucket.setdefault("circ_market_cap", None)
+            bucket.setdefault("pe", None)
+            bucket.setdefault("pb", None)
             bucket.setdefault("snapshot_time", None)
 
     # Fill names missing from snapshots via registry (optional; never block enrich)
@@ -151,6 +195,34 @@ def enrich_prediction_market_fields(
         except Exception as exc:  # noqa: BLE001
             logger.info("prediction name registry soft-fail: %s", exc)
 
+    # Industry fallback via industry_map (null if still missing — never invent)
+    try:
+        imap = load_industry_map()
+    except Exception:  # noqa: BLE001
+        imap = {}
+    for code in codes:
+        bucket = out.setdefault(code, {})
+        if not bucket.get("industry"):
+            mapped = imap.get(code) if imap else None
+            if mapped:
+                bucket["industry"] = str(mapped).strip()
+            else:
+                bucket["industry"] = None
+
+    for code in codes:
+        bucket = out[code]
+        missing_list = [k for k in track_fields if bucket.get(k) is None]
+        bucket["fields_missing"] = missing_list
+
+    coverage = {
+        "name_n": sum(1 for c in codes if out[c].get("name")),
+        "industry_n": sum(1 for c in codes if out[c].get("industry")),
+        "close_n": sum(1 for c in codes if out[c].get("latest_close") is not None),
+        "mcap_n": sum(1 for c in codes if out[c].get("total_market_cap") is not None),
+        "pe_n": sum(1 for c in codes if out[c].get("pe") is not None),
+        "total": len(codes),
+    }
+    out["_coverage"] = coverage  # type: ignore[assignment]
     return out
 
 
@@ -165,6 +237,12 @@ def _attach_market_fields(items: list[dict[str, Any]], market: dict[str, dict[st
         it["industry"] = m.get("industry")
         it["latest_close"] = m.get("latest_close") if m.get("latest_close") is not None else m.get("last")
         it["snapshot_time"] = m.get("snapshot_time")
+        it["total_market_cap"] = m.get("total_market_cap")
+        it["market_cap"] = m.get("total_market_cap")
+        it["circ_market_cap"] = m.get("circ_market_cap")
+        it["pe"] = m.get("pe")
+        it["pb"] = m.get("pb")
+        it["fields_missing"] = list(m.get("fields_missing") or [])
         if m.get("last") is not None:
             it["last"] = m["last"]
         if m.get("support_ma5") is not None:
@@ -224,11 +302,16 @@ def drop_redundant_factors(
     return kept
 
 
-def _load_valid_factors_sync(*, limit: int = 30) -> list[dict[str, Any]]:
+def _load_valid_factors_sync(
+    *,
+    limit: int = 30,
+    as_of: date | datetime | None = None,
+) -> list[dict[str, Any]]:
     from sqlalchemy import create_engine, select
     from sqlalchemy.orm import sessionmaker
 
     from server.config import get_settings
+    from server.research.factor_weights import load_learned_weights_as_of_sync
     from server.storage.models import Factor, FactorEvaluation
 
     settings = get_settings()
@@ -254,6 +337,8 @@ def _load_valid_factors_sync(*, limit: int = 30) -> list[dict[str, Any]]:
                     .limit(max(1, min(limit, 50)))
                 )
             ).scalars().all()
+            fids = [f.id for f in rows if f.formula]
+            learned = load_learned_weights_as_of_sync(fids, as_of=as_of) if fids else {}
             for f in rows:
                 if not f.formula:
                     continue
@@ -265,8 +350,15 @@ def _load_valid_factors_sync(*, limit: int = 30) -> list[dict[str, Any]]:
                         .limit(1)
                     )
                 ).scalar_one_or_none()
-                ic = float(ev.ic) if ev else 0.0
-                icir = float(ev.icir) if ev else 0.0
+                ic = float(ev.ic) if ev and ev.ic is not None else 0.0
+                icir = float(ev.icir) if ev and ev.icir is not None else 0.0
+                lw = learned.get(f.id)
+                if lw is not None and float(lw.get("final_weight") or 0) > 1e-12:
+                    weight = float(lw["final_weight"])
+                    weight_source = "learned"
+                else:
+                    weight = abs(icir) if abs(icir) > 1e-9 else 0.0
+                    weight_source = "fallback_icir"
                 out.append(
                     {
                         "id": f.id,
@@ -275,7 +367,8 @@ def _load_valid_factors_sync(*, limit: int = 30) -> list[dict[str, Any]]:
                         "universe": f.universe or "CSI300",
                         "ic": ic,
                         "icir": icir,
-                        "weight": abs(icir) if abs(icir) > 1e-9 else 0.0,
+                        "weight": weight,
+                        "weight_source": weight_source,
                         "flip": ic < 0,
                         "evaluation_id": (str(ev.id)[:12] if ev and ev.id else None),
                     }
@@ -356,28 +449,36 @@ def rank_by_composite(
     top_n: int = TOP_LONG,
     bottom_n: int = TOP_SHORT,
     universe: str = "CSI300",
+    as_of: date | datetime | None = None,
 ) -> dict[str, Any]:
     """Compute composite scores and return top_n / bottom_n with factor contributions."""
-    as_of = date.fromisoformat(date_s[:10]) if date_s else expected_qlib_coverage_date()
-    fresh, reason, cov_last = assert_qlib_fresh_for_prediction(as_of=as_of)
+    if as_of is not None:
+        if isinstance(as_of, datetime):
+            score_day = as_of.date()
+        else:
+            score_day = as_of
+    else:
+        score_day = date.fromisoformat(date_s[:10]) if date_s else expected_qlib_coverage_date()
+    weight_as_of = as_of if as_of is not None else score_day
+    fresh, reason, cov_last = assert_qlib_fresh_for_prediction(as_of=score_day)
     if not fresh:
         return {
             "ok": False,
             "skipped": True,
             "reason": reason,
-            "date": as_of.isoformat(),
+            "date": score_day.isoformat(),
             "coverage_last": cov_last.isoformat() if cov_last else None,
             "long": [],
             "short": [],
         }
 
-    factors = _load_valid_factors_sync(limit=30)
+    factors = _load_valid_factors_sync(limit=30, as_of=weight_as_of)
     if not factors:
         return {
             "ok": False,
             "skipped": True,
             "reason": "无 status=valid 因子，无法复合打分",
-            "date": as_of.isoformat(),
+            "date": score_day.isoformat(),
             "long": [],
             "short": [],
         }
@@ -389,7 +490,7 @@ def rank_by_composite(
             "ok": False,
             "skipped": True,
             "reason": "有效因子 ICIR 均为 0",
-            "date": as_of.isoformat(),
+            "date": score_day.isoformat(),
             "long": [],
             "short": [],
         }
@@ -399,7 +500,7 @@ def rank_by_composite(
     for f in factors:
         uni = universe or f.get("universe") or "CSI300"
         try:
-            raw = _factor_cross_section(f["formula"], uni, as_of)
+            raw = _factor_cross_section(f["formula"], uni, score_day)
         except Exception as exc:  # noqa: BLE001
             logger.warning("composite factor %s load fail: %s", f["id"], exc)
             continue
@@ -412,7 +513,7 @@ def rank_by_composite(
             "ok": False,
             "skipped": True,
             "reason": "所有有效因子当日截面为空",
-            "date": as_of.isoformat(),
+            "date": score_day.isoformat(),
             "long": [],
             "short": [],
         }
@@ -445,6 +546,7 @@ def rank_by_composite(
                     "factor_id": fid,
                     "name": meta["name"],
                     "weight": round(w, 6),
+                    "weight_source": meta.get("weight_source") or "fallback_icir",
                     "ic": meta["ic"],
                     "icir": meta["icir"],
                     "z": round(z, 6),
@@ -488,19 +590,22 @@ def rank_by_composite(
 
     market = enrich_prediction_market_fields(
         [it["symbol"] for it in long_items + short_items],
-        as_of=as_of,
+        as_of=score_day,
     )
+    coverage = market.get("_coverage") if isinstance(market.get("_coverage"), dict) else None
     _attach_market_fields(long_items, market)
     _attach_market_fields(short_items, market)
 
     mean_icir = float(np.mean([abs(meta_by_id[f]["icir"]) for f in kept])) if kept else 0.0
-    target = next_trading_day(as_of)
+    target = next_trading_day(score_day)
+    n_learned = sum(1 for fid in kept if meta_by_id[fid].get("weight_source") == "learned")
     return {
         "ok": True,
-        "skipped": False,
-        "date": as_of.isoformat(),
+        "date": score_day.isoformat(),
         "target_date": target.isoformat(),
         "coverage_last": cov_last.isoformat() if cov_last else None,
+        "universe": universe,
+        "universe_size": len(all_syms),
         "factors_used": [
             {
                 "id": fid,
@@ -508,17 +613,21 @@ def rank_by_composite(
                 "ic": meta_by_id[fid]["ic"],
                 "icir": meta_by_id[fid]["icir"],
                 "weight": weights[fid],
+                "weight_source": meta_by_id[fid].get("weight_source") or "fallback_icir",
                 "flip": meta_by_id[fid]["flip"],
                 "evaluation_id": meta_by_id[fid].get("evaluation_id"),
             }
             for fid in kept
         ],
-        "factors_dropped_corr": dropped,
+        "factors_dropped": dropped,
         "mean_abs_icir": round(mean_icir, 6),
-        "universe_size": len(all_syms),
+        "weight_source": "learned" if n_learned else "fallback_icir",
         "long": long_items,
         "short": short_items,
         "icir_lookback_hint": ICIR_LOOKBACK_HINT,
+        "factors_dropped_corr": dropped,
+        "skipped": False,
+        "coverage": coverage,
     }
 
 

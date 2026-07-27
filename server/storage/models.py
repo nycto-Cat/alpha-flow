@@ -450,6 +450,24 @@ class FactorEvaluation(Base):
     )
 
 
+class FactorWeight(Base):
+    """Append-only factor weight snapshots (learned from evals + prediction review)."""
+
+    __tablename__ = "factor_weights"
+
+    factor_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("factors.id", ondelete="CASCADE"), primary_key=True
+    )
+    computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    base_weight: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    outcome_multiplier: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    final_weight: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    n_evals: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    n_cards: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    hit_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+
+
 class Backtest(Base):
     __tablename__ = "backtests"
 
@@ -518,6 +536,7 @@ Index("ix_proactive_messages_created_at", ProactiveMessage.created_at.desc())
 Index("ix_job_run_logs_created_at", JobRunLog.created_at.desc())
 Index("ix_selection_cases_created_at", SelectionCase.created_at.desc())
 Index("ix_factor_evaluations_created_at", FactorEvaluation.created_at.desc())
+Index("ix_factor_weights_factor_computed", FactorWeight.factor_id, FactorWeight.computed_at.desc())
 Index("ix_backtests_created_at", Backtest.created_at.desc())
 Index("ix_stock_snapshots_snapshot_time", StockSnapshot.snapshot_time.desc())
 Index("ix_stock_daily_trade_date", StockDaily.trade_date.desc())
