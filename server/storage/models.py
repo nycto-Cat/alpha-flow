@@ -671,3 +671,45 @@ class MinuteBarsBackfillProgress(Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
 
+
+class PredictionReplayRun(Base):
+    """One walk-forward T+1 prediction replay (params + summary metrics)."""
+
+    __tablename__ = "prediction_replay_runs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    start_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    end_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    params: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    ab_label: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ab_group_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    summary: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="done")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class PredictionReplayDaily(Base):
+    """Per-day metrics for a prediction replay run."""
+
+    __tablename__ = "prediction_replay_daily"
+    __table_args__ = (
+        UniqueConstraint("run_id", "trade_date", name="uq_prediction_replay_daily_run_date"),
+        Index("ix_prediction_replay_daily_run_date", "run_id", "trade_date"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("prediction_replay_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    trade_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    ic: Mapped[float | None] = mapped_column(Float, nullable=True)
+    top20_ret: Mapped[float | None] = mapped_column(Float, nullable=True)
+    bench_ret: Mapped[float | None] = mapped_column(Float, nullable=True)
+    hit: Mapped[float | None] = mapped_column(Float, nullable=True)  # Top20 正向命中率
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+

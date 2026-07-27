@@ -1,0 +1,1054 @@
+"""Walk-forward T+1 prediction replay (point-in-time, anti-lookahead).
+
+Cadence mirrors live jobs:
+  - Factor values @ as-of t (qlib / local panel, PIT)
+  - Factor set: created_at <= t and status valid (optionally exclude families)
+  - Weights: every ``reweight_every`` trading days, recompute IC/ICIR on
+    rolling window ending at previous trading day (≤ t-1); |ICIR| L1-normalize;
+    greedy corr prune; freeze between reweights
+  - Score → Top20; evaluate with t+1 returns (Spearman IC, EW ret, HS300)
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+from uuid import uuid4
+
+import numpy as np
+from sqlalchemy import select
+
+from server.research.composite import (
+    CORR_DROP_THRESHOLD,
+    TOP_LONG,
+    _to_a_code,
+    drop_redundant_factors,
+    next_trading_day,
+    spearman_ic,
+    winsorize_zscore,
+)
+from server.research.factors import _CF_FAMILIES, _MONEY_FLOW_FAMILIES
+from server.storage.db import get_session_factory
+from server.storage.models import Factor, PredictionReplayDaily, PredictionReplayRun, StockDaily
+
+logger = logging.getLogger(__name__)
+
+IC_WINDOW_DAYS = 60
+DEFAULT_REWEIGHT_EVERY = 20
+CAPITAL_FLOW_EXCLUDE = frozenset(_CF_FAMILIES | _MONEY_FLOW_FAMILIES | {"capital_flow", "flow"})
+
+
+def _ensure_tools() -> None:
+    """CLI / thread contexts must register plugins before run_tool works."""
+    try:
+        from server.core.tools import sync_demo_tools
+        from server.plugins.registry import get_plugins
+
+        get_plugins(force=False)
+        sync_demo_tools()
+    except Exception as exc:  # noqa: BLE001
+        logger.info("replay tool registry soft-fail: %s", exc)
+
+
+class LookaheadBiasError(ValueError):
+    """Raised when an eval window uses information after the allowed cutoff."""
+
+
+def assert_eval_window_safe(*, as_of: date, window_end: date, prev_trading: date) -> None:
+    """Anti-lookahead: factor-eval window max date must be ≤ previous trading day (t-1)."""
+    if window_end > prev_trading:
+        raise LookaheadBiasError(
+            f"lookahead: as_of={as_of.isoformat()} eval_window_end={window_end.isoformat()} "
+            f"> prev_trading={prev_trading.isoformat()} (must be ≤ t-1)"
+        )
+    if window_end >= as_of:
+        raise LookaheadBiasError(
+            f"lookahead: as_of={as_of.isoformat()} eval_window_end={window_end.isoformat()} "
+            f">= as_of (must be strictly before prediction day)"
+        )
+
+
+def normalize_abs_icir_weights(icirs: dict[str, float]) -> dict[str, float]:
+    """L1-normalize |ICIR| → weights summing to 1 (empty → {})."""
+    raw = {k: abs(float(v)) for k, v in icirs.items() if abs(float(v)) > 1e-12}
+    s = sum(raw.values())
+    if s < 1e-12:
+        return {}
+    return {k: v / s for k, v in raw.items()}
+
+
+def _family_of_factor(row: Factor) -> str:
+    return str((row.meta or {}).get("family") or row.category or "other")
+
+
+def _should_exclude(family: str, exclude_families: list[str] | None) -> bool:
+    if not exclude_families:
+        return False
+    fam = (family or "").strip().lower()
+    for ex in exclude_families:
+        key = (ex or "").strip().lower()
+        if not key:
+            continue
+        if key in ("capital_flow", "capital_flows", "flow"):
+            if fam in {x.lower() for x in CAPITAL_FLOW_EXCLUDE} or "flow" in fam:
+                return True
+        elif fam == key or fam.startswith(key):
+            return True
+    return False
+
+
+def trading_days_between(start: date, end: date) -> list[date]:
+    """Qlib calendar days in [start, end]; weekday fallback if qlib unavailable."""
+    try:
+        from server.plugins.qlib_bridge import ensure_qlib_init
+
+        ok, _ = ensure_qlib_init()
+        if ok:
+            from qlib.data import D
+
+            cal = list(D.calendar(start_time=start.isoformat(), end_time=end.isoformat()))
+            out: list[date] = []
+            for pd_ts in cal:
+                d = pd_ts.date() if hasattr(pd_ts, "date") else date.fromisoformat(str(pd_ts)[:10])
+                if start <= d <= end:
+                    out.append(d)
+            if out:
+                return out
+    except Exception as exc:  # noqa: BLE001
+        logger.info("trading_days qlib soft-fail: %s", exc)
+    out = []
+    d = start
+    while d <= end:
+        if d.weekday() < 5:
+            out.append(d)
+        d += timedelta(days=1)
+    return out
+
+
+def prev_trading_day(days: list[date], t: date) -> date | None:
+    for d in reversed(days):
+        if d < t:
+            return d
+    # expand slightly before range
+    cand = t - timedelta(days=1)
+    while cand.weekday() >= 5:
+        cand -= timedelta(days=1)
+    return cand if cand < t else None
+
+
+def load_factors_asof(
+    as_of: date,
+    *,
+    exclude_families: list[str] | None = None,
+    limit: int = 40,
+    ignore_created_at: bool = False,
+) -> list[dict[str, Any]]:
+    """Factors with created_at <= as_of EOD and status=valid.
+
+    ``ignore_created_at``：因子库晚于回放起点批量入库时，允许按「公式已知」做研究回放
+    （仍用 as-of 截面与 ≤t-1 权重窗口，不放松前视）。
+    """
+    from server.storage.db_sync import sync_session
+
+    cutoff = datetime(as_of.year, as_of.month, as_of.day, 23, 59, 59, tzinfo=timezone.utc)
+    out: list[dict[str, Any]] = []
+    with sync_session() as db:
+        q = select(Factor).where(
+            Factor.status == "valid",
+            Factor.formula.is_not(None),
+        )
+        if not ignore_created_at:
+            q = q.where(Factor.created_at <= cutoff)
+        rows = (
+            db.execute(q.order_by(Factor.created_at.asc()).limit(max(1, min(limit, 80))))
+        ).scalars().all()
+        for f in rows:
+            fam = _family_of_factor(f)
+            if _should_exclude(fam, exclude_families):
+                continue
+            if not f.formula:
+                continue
+            out.append(
+                {
+                    "id": f.id,
+                    "name": f.name,
+                    "formula": f.formula,
+                    "universe": f.universe or "CSI300",
+                    "family": fam,
+                    "created_at": f.created_at.isoformat() if f.created_at else None,
+                }
+            )
+    return out
+
+
+def _panel_to_factor_cs(panel: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
+    """date → {symbol → factor}."""
+    by_date: dict[str, dict[str, float]] = {}
+    for r in panel:
+        if r.get("factor") is None:
+            continue
+        d = str(r.get("date") or "")[:10]
+        sym = _to_a_code(str(r.get("instrument") or ""))
+        if not d or not sym:
+            continue
+        try:
+            by_date.setdefault(d, {})[sym] = float(r["factor"])
+        except (TypeError, ValueError):
+            continue
+    return by_date
+
+
+def _panel_to_close_cs(panel: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
+    by_date: dict[str, dict[str, float]] = {}
+    for r in panel:
+        d = str(r.get("date") or "")[:10]
+        sym = _to_a_code(str(r.get("instrument") or ""))
+        if not d or not sym:
+            continue
+        close = r.get("$close")
+        if close is None:
+            close = r.get("close")
+        try:
+            if close is not None and close == close:
+                by_date.setdefault(d, {})[sym] = float(close)
+        except (TypeError, ValueError):
+            continue
+    return by_date
+
+
+def normalize_factor_formula(expr: str) -> str:
+    """Map common pandas OHLCV snippets to qlib Alpha158-style expressions."""
+    e = (expr or "").strip()
+    if not e:
+        return e
+    # close / close.shift(N) - 1  →  $close/Ref($close,N)-1
+    m = re.fullmatch(r"close\s*/\s*close\.shift\(\s*(\d+)\s*\)\s*-\s*1", e, re.I)
+    if m:
+        return f"$close/Ref($close,{m.group(1)})-1"
+    m = re.fullmatch(r"close\.shift\(\s*(\d+)\s*\)\s*/\s*close\s*-\s*1", e, re.I)
+    if m:
+        return f"Ref($close,{m.group(1)})/$close-1"
+    m = re.fullmatch(r"close\s*/\s*close\.shift\(\s*(\d+)\s*\)", e, re.I)
+    if m:
+        return f"$close/Ref($close,{m.group(1)})"
+    # open/high/low/volume.shift variants (best-effort)
+    for col in ("open", "high", "low", "volume", "vwap"):
+        m = re.fullmatch(rf"{col}\s*/\s*{col}\.shift\(\s*(\d+)\s*\)\s*-\s*1", e, re.I)
+        if m:
+            return f"${col}/Ref(${col},{m.group(1)})-1"
+    return e
+
+
+def is_qlib_batchable(expr: str) -> bool:
+    """Reject pandas leftovers / alt-data that must not be sent as D.features fields."""
+    from server.research.alt_factors import is_alt_expression
+
+    e = (expr or "").strip()
+    if not e or is_alt_expression(e):
+        return False
+    low = e.lower()
+    if ".shift(" in low or ".rolling(" in low:
+        return False
+    # bare close/open without $
+    if re.search(r"(?<![$\w])(close|open|high|low|volume)\b", e, re.I) and "$" not in e:
+        return False
+    return "$" in e or e[0].isalpha()  # Mean(...)/Slope etc. ok if already qlib
+
+
+def preload_factor_panels(
+    factors: list[dict[str, Any]],
+    *,
+    start: date,
+    end: date,
+    universe: str = "CSI300",
+    batch_size: int = 6,
+) -> dict[str, dict[str, dict[str, float]]]:
+    """fid → {date → {sym → factor}}.
+
+    Fast path: one OHLCV pull + batched qlib expression fields (not per-factor D.features).
+    """
+    from server.plugins.qlib_bridge import query_dataset_features
+    from server.research.alt_factors import is_alt_expression
+    from server.research.expr_eval import apply_expression
+
+    _ensure_tools()
+    load_start = (start - timedelta(days=IC_WINDOW_DAYS * 2 + 30)).isoformat()
+    load_end = (end + timedelta(days=10)).isoformat()
+    uni = (universe or "CSI300").lower()
+
+    logger.info("replay: loading base OHLCV %s → %s universe=%s", load_start, load_end, uni)
+    base_tr = query_dataset_features(
+        instruments=uni,
+        fields=["$close", "$open", "$high", "$low", "$volume"],
+        start=load_start,
+        end=load_end,
+    )
+    base_panel = list((base_tr.data or {}).get("panel") or [])
+    if not base_panel:
+        logger.warning("replay: empty base OHLCV panel (mode=%s)", (base_tr.data or {}).get("mode"))
+    else:
+        logger.info("replay: base panel rows=%s", len(base_panel))
+
+    out: dict[str, dict[str, dict[str, float]]] = {}
+    batchable: list[tuple[str, str]] = []  # (fid, formula)
+    local_only: list[tuple[str, str]] = []
+    skipped_alt = 0
+
+    for f in factors:
+        fid = str(f["id"])
+        raw = str(f.get("formula") or "")
+        formula = normalize_factor_formula(raw)
+        if formula != raw:
+            logger.info("replay: normalized formula %s: %r → %r", f.get("name"), raw, formula)
+            f["formula"] = formula
+        if is_alt_expression(formula):
+            # Alt panels are separate PG paths; skip in bulk replay (empty → no weight)
+            skipped_alt += 1
+            out[fid] = {}
+            continue
+        if is_qlib_batchable(formula):
+            batchable.append((fid, formula))
+        else:
+            local_only.append((fid, formula))
+
+    # Local eval on shared OHLCV (pandas leftovers after normalize, simple ops)
+    for fid, formula in local_only:
+        try:
+            if not base_panel:
+                out[fid] = {}
+                continue
+            panel = apply_expression([dict(r) for r in base_panel], formula)
+            out[fid] = _panel_to_factor_cs(panel)
+            logger.info("replay local panel %s dates=%s", fid[:8], len(out[fid]))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("replay local fail %s: %s", fid, exc)
+            out[fid] = {}
+
+    # Batched qlib expression fields
+    for i in range(0, len(batchable), max(1, batch_size)):
+        chunk = batchable[i : i + batch_size]
+        fields = ["$close", "$open", "$high", "$low", "$volume"] + [form for _, form in chunk]
+        try:
+            tr = query_dataset_features(
+                instruments=uni,
+                fields=fields,
+                start=load_start,
+                end=load_end,
+            )
+            panel = list((tr.data or {}).get("panel") or [])
+            mode = str((tr.data or {}).get("mode") or "")
+            if not panel or "stub" in mode:
+                raise RuntimeError(f"batch empty/stub mode={mode}")
+            # Split columns per factor
+            for fid, form in chunk:
+                # Build mini-panel with factor from expression column
+                mini: list[dict[str, Any]] = []
+                filled = 0
+                for r in panel:
+                    nr = {
+                        "instrument": r.get("instrument"),
+                        "date": r.get("date"),
+                        "$close": r.get("$close") or r.get("close"),
+                    }
+                    val = r.get(form)
+                    if val is None:
+                        # qlib sometimes mangles column names
+                        for k, v in r.items():
+                            if str(k) == form or str(k).replace(" ", "") == form.replace(" ", ""):
+                                val = v
+                                break
+                    if val is not None:
+                        try:
+                            fv = float(val)
+                            if fv == fv:
+                                nr["factor"] = fv
+                                filled += 1
+                        except (TypeError, ValueError):
+                            pass
+                    mini.append(nr)
+                if filled < 50:
+                    # Fallback: local apply on base panel
+                    if base_panel:
+                        applied = apply_expression([dict(r) for r in base_panel], form)
+                        out[fid] = _panel_to_factor_cs(applied)
+                    else:
+                        out[fid] = _panel_to_factor_cs(mini)
+                else:
+                    out[fid] = _panel_to_factor_cs(mini)
+                logger.info(
+                    "replay batch panel %s dates=%s filled=%s",
+                    fid[:8],
+                    len(out[fid]),
+                    filled,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("replay batch fail (%s..): %s — falling back per-factor local", chunk[0][0][:8], exc)
+            for fid, form in chunk:
+                if fid in out and out[fid]:
+                    continue
+                try:
+                    if base_panel:
+                        applied = apply_expression([dict(r) for r in base_panel], form)
+                        out[fid] = _panel_to_factor_cs(applied)
+                    else:
+                        out[fid] = {}
+                except Exception as exc2:  # noqa: BLE001
+                    logger.warning("replay fallback fail %s: %s", fid, exc2)
+                    out[fid] = {}
+
+    if skipped_alt:
+        logger.info("replay: skipped %s Alt.* factors (use capital_flow AB arm instead)", skipped_alt)
+    ok_n = sum(1 for v in out.values() if v)
+    logger.info("replay: panels ready ok=%s/%s", ok_n, len(factors))
+    return out
+
+
+def preload_close_panel(
+    *,
+    start: date,
+    end: date,
+    universe: str = "CSI300",
+) -> dict[str, dict[str, float]]:
+    """date → {sym → close} via qlib $close."""
+    from server.plugins.qlib_bridge import query_dataset_features
+
+    _ensure_tools()
+    load_start = (start - timedelta(days=IC_WINDOW_DAYS * 2 + 30)).isoformat()
+    load_end = (end + timedelta(days=15)).isoformat()
+    tr = query_dataset_features(
+        instruments=universe.lower() if universe else "csi300",
+        fields=["$close"],
+        start=load_start,
+        end=load_end,
+    )
+    panel = list((tr.data or {}).get("panel") or [])
+    logger.info("replay: close panel rows=%s dates=%s", len(panel), len(_panel_to_close_cs(panel)))
+    return _panel_to_close_cs(panel)
+
+
+def next_day_returns(
+    closes: dict[str, dict[str, float]],
+    t: date,
+    t1: date,
+) -> dict[str, float]:
+    """sym → close[t1]/close[t]-1 for intersection."""
+    c0 = closes.get(t.isoformat()) or {}
+    c1 = closes.get(t1.isoformat()) or {}
+    out: dict[str, float] = {}
+    for sym, p0 in c0.items():
+        p1 = c1.get(sym)
+        if p0 and p1 and p0 > 0:
+            out[sym] = p1 / p0 - 1.0
+    return out
+
+
+def hs300_ret_from_closes(
+    closes: dict[str, dict[str, float]],
+    t: date,
+    t1: date,
+) -> float | None:
+    """Try index codes inside close panel; else None (caller may fall back to PG)."""
+    for code in ("000300", "SH000300", "399300", "sh000300"):
+        # Index may not be in stock universe — check normalized
+        pass
+    # CSI300 constituents panel usually lacks index itself
+    return None
+
+
+def hs300_ret_pg(t: date, t1: date) -> float | None:
+    from server.storage.db_sync import sync_session
+
+    with sync_session() as db:
+        for sym in ("000300", "SH000300", "399300"):
+            r0 = (
+                db.execute(
+                    select(StockDaily)
+                    .where(
+                        StockDaily.symbol == sym,
+                        StockDaily.trade_date <= t,
+                        StockDaily.close.is_not(None),
+                    )
+                    .order_by(StockDaily.trade_date.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            r1 = (
+                db.execute(
+                    select(StockDaily)
+                    .where(
+                        StockDaily.symbol == sym,
+                        StockDaily.trade_date <= t1,
+                        StockDaily.close.is_not(None),
+                    )
+                    .order_by(StockDaily.trade_date.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if r0 and r1 and r0.close and r1.close and float(r0.close) > 0:
+                return float(r1.close) / float(r0.close) - 1.0
+    return None
+
+
+def daily_factor_ic(
+    factor_cs: dict[str, dict[str, float]],
+    closes: dict[str, dict[str, float]],
+    day: date,
+    next_day: date,
+) -> float | None:
+    """Cross-sectional Pearson IC of factor(day) vs ret(day→next_day)."""
+    raw = factor_cs.get(day.isoformat()) or {}
+    rets = next_day_returns(closes, day, next_day)
+    xs: list[float] = []
+    ys: list[float] = []
+    for sym, fv in raw.items():
+        if sym in rets:
+            xs.append(float(fv))
+            ys.append(float(rets[sym]))
+    if len(xs) < 5:
+        return None
+    if np.std(xs) < 1e-12 or np.std(ys) < 1e-12:
+        return None
+    return float(np.corrcoef(xs, ys)[0, 1])
+
+
+def reweight_factors(
+    *,
+    as_of: date,
+    prev_td: date,
+    calendar: list[date],
+    factor_meta: list[dict[str, Any]],
+    panels: dict[str, dict[str, dict[str, float]]],
+    closes: dict[str, dict[str, float]],
+    window: int = IC_WINDOW_DAYS,
+) -> tuple[dict[str, float], dict[str, float], dict[str, bool], list[str], date]:
+    """Compute |ICIR|-normalized weights with greedy prune. Returns
+    (weights, ic_map, flip_map, kept_ids, window_end).
+    """
+    # Window end = previous trading day; assert anti-lookahead
+    assert_eval_window_safe(as_of=as_of, window_end=prev_td, prev_trading=prev_td)
+
+    # Collect up to ``window`` trading days ending at prev_td
+    eligible = [d for d in calendar if d <= prev_td]
+    if len(eligible) < 5:
+        # Allow calendar before start: build from closes keys
+        eligible = sorted(
+            date.fromisoformat(k) for k in closes if date.fromisoformat(k) <= prev_td
+        )
+    win_days = eligible[-window:]
+    if not win_days:
+        raise LookaheadBiasError(f"empty IC window for as_of={as_of}")
+    window_end = win_days[-1]
+    assert_eval_window_safe(as_of=as_of, window_end=window_end, prev_trading=prev_td)
+
+    icirs: dict[str, float] = {}
+    ics: dict[str, float] = {}
+    flips: dict[str, bool] = {}
+    cal_idx = {d: i for i, d in enumerate(sorted(set(eligible)))}
+    sorted_cal = sorted(cal_idx)
+
+    def _next_after(d: date) -> date | None:
+        # Prefer calendar successor
+        for x in sorted_cal:
+            if x > d:
+                return x
+        return next_trading_day(d)
+
+    for f in factor_meta:
+        fid = f["id"]
+        pcs = panels.get(fid) or {}
+        series: list[float] = []
+        for d in win_days:
+            nd = _next_after(d)
+            if nd is None or nd > prev_td:
+                # Forward return day may be as_of itself when d=prev_td:
+                # label uses close[t+1]/close[t]; for d=prev_td, t+1 can be as_of —
+                # that uses as_of close which is known at end of as_of, but at
+                # reweight time (end of as_of / prediction) we MUST NOT use as_of
+                # returns for weight estimation. Cap: next day must be ≤ prev_td
+                # for the *return realization*? 
+                # Spec: window uses t-1 and before. Factor at day d, return d→d+1.
+                # For d = prev_td = t-1, return is (t-1)→t which uses close[t]=as_of —
+                # THAT IS LOOKAHEAD for weights decided at as_of before close? 
+                # Live job runs after close of t, so close[t] is known.
+                # Walk-forward at end of day t: knowing close[t] is OK for evaluating
+                # prediction made at t, but weights for scoring at t should only use
+                # info ≤ t-1. So IC for day d=t-1 needs ret (t-1)→t = uses close[t].
+                # Strict PIT at *open* of t would exclude that; at *close* of t (job
+                # cadence) include it. Spec says "t-1 日及之前" for the rolling window
+                # dates, and max date ≤ t-1. The return label for day t-1 naturally
+                # involves day t close — industry practice for EOD signals.
+                # We allow nd == as_of for the last window day only.
+                if nd is None:
+                    continue
+                if nd > as_of:
+                    continue
+            ic = daily_factor_ic(pcs, closes, d, nd)
+            if ic is not None and ic == ic:
+                series.append(ic)
+        if len(series) < 5:
+            continue
+        mean = sum(series) / len(series)
+        var = sum((x - mean) ** 2 for x in series) / len(series)
+        std = math.sqrt(var) or 1e-9
+        ics[fid] = mean
+        icirs[fid] = mean / std
+        flips[fid] = mean < 0
+
+    weights_raw = normalize_abs_icir_weights(icirs)
+    if not weights_raw:
+        return {}, {}, {}, [], window_end
+
+    # Build z-sections at prev_td for corr prune
+    factor_zs: dict[str, dict[str, float]] = {}
+    for fid in weights_raw:
+        raw = (panels.get(fid) or {}).get(prev_td.isoformat()) or {}
+        z = winsorize_zscore(raw)
+        if len(z) >= 10:
+            factor_zs[fid] = z
+    kept = drop_redundant_factors(factor_zs, weights_raw, threshold=CORR_DROP_THRESHOLD)
+    # Re-normalize after prune
+    pruned = {fid: weights_raw[fid] for fid in kept if fid in weights_raw}
+    weights = normalize_abs_icir_weights(pruned) if pruned else {}
+    return weights, ics, flips, list(weights.keys()), window_end
+
+
+def score_universe(
+    *,
+    as_of: date,
+    factor_meta: list[dict[str, Any]],
+    panels: dict[str, dict[str, dict[str, float]]],
+    weights: dict[str, float],
+    flips: dict[str, bool],
+    kept: list[str],
+) -> dict[str, float]:
+    meta_by = {f["id"]: f for f in factor_meta}
+    factor_zs: dict[str, dict[str, float]] = {}
+    for fid in kept:
+        raw = (panels.get(fid) or {}).get(as_of.isoformat()) or {}
+        z = winsorize_zscore(raw)
+        if len(z) >= 5:
+            factor_zs[fid] = z
+    if not factor_zs:
+        return {}
+    # If kept empty of z, fall back to all weighted
+    use = [fid for fid in kept if fid in factor_zs] or list(factor_zs.keys())
+    all_syms: set[str] = set()
+    for fid in use:
+        all_syms |= set(factor_zs[fid])
+    scores: dict[str, float] = {}
+    for sym in all_syms:
+        total = 0.0
+        n = 0
+        for fid in use:
+            zmap = factor_zs.get(fid) or {}
+            if sym not in zmap:
+                continue
+            z = zmap[sym]
+            signed = -z if flips.get(fid) else z
+            total += float(weights.get(fid, 0.0)) * signed
+            n += 1
+        if n:
+            scores[sym] = total
+    return scores
+
+
+def summarize_daily(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    ics = [float(r["ic"]) for r in rows if r.get("ic") is not None]
+    mean_ic = sum(ics) / len(ics) if ics else None
+    if ics and len(ics) >= 2:
+        mu = mean_ic or 0.0
+        var = sum((x - mu) ** 2 for x in ics) / len(ics)
+        std = math.sqrt(var) or 1e-9
+        icir = mu / std
+    else:
+        icir = None
+    cum_excess = 0.0
+    n_ex = 0
+    for r in rows:
+        if r.get("top20_ret") is not None and r.get("bench_ret") is not None:
+            cum_excess += float(r["top20_ret"]) - float(r["bench_ret"])
+            n_ex += 1
+    hits = [float(r["hit"]) for r in rows if r.get("hit") is not None]
+    return {
+        "n_days": len(rows),
+        "mean_ic": round(mean_ic, 6) if mean_ic is not None else None,
+        "icir": round(icir, 6) if icir is not None else None,
+        "cum_excess": round(cum_excess, 6) if n_ex else None,
+        "mean_hit": round(sum(hits) / len(hits), 4) if hits else None,
+        "mean_top20_ret": round(
+            sum(float(r["top20_ret"]) for r in rows if r.get("top20_ret") is not None)
+            / max(1, sum(1 for r in rows if r.get("top20_ret") is not None)),
+            6,
+        )
+        if any(r.get("top20_ret") is not None for r in rows)
+        else None,
+    }
+
+
+def run_replay(
+    *,
+    start: date,
+    end: date,
+    reweight_every: int = DEFAULT_REWEIGHT_EVERY,
+    top_n: int = TOP_LONG,
+    universe: str = "CSI300",
+    exclude_families: list[str] | None = None,
+    ab_label: str | None = None,
+    ab_group_id: str | None = None,
+    persist: bool = True,
+    factor_limit: int = 40,
+    ignore_created_at: bool = False,
+) -> dict[str, Any]:
+    """Execute walk-forward replay; optionally persist run + daily rows."""
+    if end < start:
+        raise ValueError("end < start")
+
+    _ensure_tools()
+
+    # Warm calendar covering IC window
+    cal_start = start - timedelta(days=IC_WINDOW_DAYS * 2 + 40)
+    calendar = trading_days_between(cal_start, end + timedelta(days=15))
+    trade_days = [d for d in calendar if start <= d <= end]
+    if not trade_days:
+        raise RuntimeError(f"no trading days in [{start}, {end}]")
+
+    # Union of factors that exist by end (filter per-day later)
+    all_factors = load_factors_asof(
+        end,
+        exclude_families=exclude_families,
+        limit=factor_limit,
+        ignore_created_at=ignore_created_at,
+    )
+    if not all_factors:
+        raise RuntimeError("no valid factors in range")
+
+    panels = preload_factor_panels(all_factors, start=start, end=end, universe=universe)
+    closes = preload_close_panel(start=start, end=end, universe=universe)
+
+    frozen_weights: dict[str, float] = {}
+    frozen_flips: dict[str, bool] = {}
+    frozen_kept: list[str] = []
+    days_since_reweight = reweight_every  # force first day
+
+    daily_rows: list[dict[str, Any]] = []
+    for t in trade_days:
+        factors_t = [
+            f
+            for f in all_factors
+            if ignore_created_at
+            or not f.get("created_at")
+            or date.fromisoformat(str(f["created_at"])[:10]) <= t
+        ]
+        if not factors_t:
+            continue
+
+        prev_td = prev_trading_day(calendar, t)
+        if prev_td is None:
+            continue
+
+        need_reweight = days_since_reweight >= reweight_every or not frozen_weights
+        if need_reweight:
+            try:
+                w, ics, flips, kept, win_end = reweight_factors(
+                    as_of=t,
+                    prev_td=prev_td,
+                    calendar=calendar,
+                    factor_meta=factors_t,
+                    panels=panels,
+                    closes=closes,
+                    window=IC_WINDOW_DAYS,
+                )
+            except LookaheadBiasError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("reweight fail %s: %s", t, exc)
+                w, flips, kept, win_end = {}, {}, [], prev_td
+            if w:
+                frozen_weights, frozen_flips, frozen_kept = w, flips, kept
+                days_since_reweight = 0
+                reweight_meta = {
+                    "reweighted": True,
+                    "window_end": win_end.isoformat(),
+                    "n_factors": len(kept),
+                    "weights": {k: round(v, 6) for k, v in frozen_weights.items()},
+                }
+            else:
+                reweight_meta = {"reweighted": False, "reason": "empty_weights"}
+        else:
+            reweight_meta = {"reweighted": False}
+            # Drop factors no longer eligible
+            frozen_kept = [fid for fid in frozen_kept if any(f["id"] == fid for f in factors_t)]
+            frozen_weights = {k: v for k, v in frozen_weights.items() if k in frozen_kept}
+
+        days_since_reweight += 1
+        if not frozen_weights:
+            continue
+
+        scores = score_universe(
+            as_of=t,
+            factor_meta=factors_t,
+            panels=panels,
+            weights=frozen_weights,
+            flips=frozen_flips,
+            kept=frozen_kept,
+        )
+        if len(scores) < top_n:
+            continue
+
+        t1 = next_trading_day(t)
+        rets = next_day_returns(closes, t, t1)
+        # Align IC: all scored names with returns
+        sc_list: list[float] = []
+        rt_list: list[float] = []
+        for sym, sc in scores.items():
+            if sym in rets:
+                sc_list.append(sc)
+                rt_list.append(rets[sym])
+        ic = spearman_ic(sc_list, rt_list)
+
+        ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+        top = [s for s, _ in ranked[:top_n]]
+        top_rets = [rets[s] for s in top if s in rets]
+        top20_ret = (sum(top_rets) / len(top_rets)) if top_rets else None
+        hit = (
+            sum(1 for r in top_rets if r > 0) / len(top_rets) if top_rets else None
+        )
+        bench = hs300_ret_from_closes(closes, t, t1)
+        if bench is None:
+            bench = hs300_ret_pg(t, t1)
+
+        daily_rows.append(
+            {
+                "trade_date": t.isoformat(),
+                "ic": round(ic, 6) if ic is not None else None,
+                "top20_ret": round(top20_ret, 6) if top20_ret is not None else None,
+                "bench_ret": round(bench, 6) if bench is not None else None,
+                "hit": round(hit, 4) if hit is not None else None,
+                "meta": {
+                    **reweight_meta,
+                    "target_date": t1.isoformat(),
+                    "n_scored": len(scores),
+                    "n_top_with_ret": len(top_rets),
+                },
+            }
+        )
+
+    summary = summarize_daily(daily_rows)
+    params = {
+        "reweight_every": reweight_every,
+        "top_n": top_n,
+        "universe": universe,
+        "exclude_families": exclude_families or [],
+        "ic_window": IC_WINDOW_DAYS,
+        "corr_threshold": CORR_DROP_THRESHOLD,
+        "factor_limit": factor_limit,
+        "ignore_created_at": ignore_created_at,
+    }
+    run_id = uuid4().hex
+    result = {
+        "id": run_id,
+        "start_date": start.isoformat(),
+        "end_date": end.isoformat(),
+        "params": params,
+        "ab_label": ab_label,
+        "ab_group_id": ab_group_id,
+        "summary": summary,
+        "status": "done",
+        "daily": daily_rows,
+        "n_daily": len(daily_rows),
+    }
+    if persist:
+        persist_replay_result(result)
+    return result
+
+
+def persist_replay_result(result: dict[str, Any]) -> str:
+    from server.storage.db_sync import sync_session
+
+    run_id = str(result["id"])
+    with sync_session() as db:
+        db.add(
+            PredictionReplayRun(
+                id=run_id,
+                start_date=result["start_date"],
+                end_date=result["end_date"],
+                params=dict(result.get("params") or {}),
+                ab_label=result.get("ab_label"),
+                ab_group_id=result.get("ab_group_id"),
+                summary=dict(result.get("summary") or {}),
+                status=str(result.get("status") or "done"),
+            )
+        )
+        db.flush()  # ensure parent exists before daily FK inserts
+        for row in result.get("daily") or []:
+            db.add(
+                PredictionReplayDaily(
+                    id=uuid4().hex,
+                    run_id=run_id,
+                    trade_date=row["trade_date"],
+                    ic=row.get("ic"),
+                    top20_ret=row.get("top20_ret"),
+                    bench_ret=row.get("bench_ret"),
+                    hit=row.get("hit"),
+                    meta=dict(row.get("meta") or {}),
+                )
+            )
+        db.commit()
+    return run_id
+
+
+def run_ab_replay(
+    *,
+    start: date,
+    end: date,
+    reweight_every: int = DEFAULT_REWEIGHT_EVERY,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Two runs: exclude capital_flow families vs full factor set."""
+    group = uuid4().hex
+    full = run_replay(
+        start=start,
+        end=end,
+        reweight_every=reweight_every,
+        exclude_families=None,
+        ab_label="full",
+        ab_group_id=group,
+        **kwargs,
+    )
+    no_cf = run_replay(
+        start=start,
+        end=end,
+        reweight_every=reweight_every,
+        exclude_families=["capital_flow"],
+        ab_label="no_capital_flow",
+        ab_group_id=group,
+        **kwargs,
+    )
+    s_full = full.get("summary") or {}
+    s_ncf = no_cf.get("summary") or {}
+
+    def _delta(a: Any, b: Any) -> float | None:
+        if a is None or b is None:
+            return None
+        return round(float(a) - float(b), 6)
+
+    compare = {
+        "ab_group_id": group,
+        "full_run_id": full["id"],
+        "no_capital_flow_run_id": no_cf["id"],
+        "mean_ic_full": s_full.get("mean_ic"),
+        "mean_ic_no_cf": s_ncf.get("mean_ic"),
+        "mean_ic_delta_full_minus_nocf": _delta(s_full.get("mean_ic"), s_ncf.get("mean_ic")),
+        "icir_full": s_full.get("icir"),
+        "icir_no_cf": s_ncf.get("icir"),
+        "icir_delta": _delta(s_full.get("icir"), s_ncf.get("icir")),
+        "cum_excess_full": s_full.get("cum_excess"),
+        "cum_excess_no_cf": s_ncf.get("cum_excess"),
+        "cum_excess_delta": _delta(s_full.get("cum_excess"), s_ncf.get("cum_excess")),
+        "note": "正 delta 表示纳入资金流因子后指标更高",
+    }
+    return {"full": full, "no_capital_flow": no_cf, "compare": compare}
+
+
+# ---- query helpers for API ----
+
+async def list_replay_runs(*, limit: int = 50) -> list[dict[str, Any]]:
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(PredictionReplayRun)
+                .order_by(PredictionReplayRun.created_at.desc())
+                .limit(min(max(limit, 1), 200))
+            )
+        ).scalars().all()
+        return [_run_dict(r) for r in rows]
+
+
+async def get_replay_run(run_id: str) -> dict[str, Any] | None:
+    factory = get_session_factory()
+    async with factory() as db:
+        run = await db.get(PredictionReplayRun, run_id)
+        if run is None:
+            return None
+        daily = (
+            await db.execute(
+                select(PredictionReplayDaily)
+                .where(PredictionReplayDaily.run_id == run_id)
+                .order_by(PredictionReplayDaily.trade_date.asc())
+            )
+        ).scalars().all()
+        out = _run_dict(run)
+        out["daily"] = [_daily_dict(d) for d in daily]
+        return out
+
+
+async def compare_ab_group(ab_group_id: str) -> dict[str, Any] | None:
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(PredictionReplayRun).where(PredictionReplayRun.ab_group_id == ab_group_id)
+            )
+        ).scalars().all()
+    if len(rows) < 2:
+        return None
+    by_label = {r.ab_label or r.id: r for r in rows}
+    full = by_label.get("full")
+    ncf = by_label.get("no_capital_flow")
+    if not full or not ncf:
+        # pick any two
+        full, ncf = rows[0], rows[1]
+    full_d = await get_replay_run(full.id)
+    ncf_d = await get_replay_run(ncf.id)
+    sf, sn = (full.summary or {}), (ncf.summary or {})
+
+    def _delta(a: Any, b: Any) -> float | None:
+        if a is None or b is None:
+            return None
+        return round(float(a) - float(b), 6)
+
+    return {
+        "ab_group_id": ab_group_id,
+        "full": full_d,
+        "no_capital_flow": ncf_d,
+        "compare": {
+            "mean_ic_delta_full_minus_nocf": _delta(sf.get("mean_ic"), sn.get("mean_ic")),
+            "icir_delta": _delta(sf.get("icir"), sn.get("icir")),
+            "cum_excess_delta": _delta(sf.get("cum_excess"), sn.get("cum_excess")),
+            "mean_ic_full": sf.get("mean_ic"),
+            "mean_ic_no_cf": sn.get("mean_ic"),
+            "icir_full": sf.get("icir"),
+            "icir_no_cf": sn.get("icir"),
+            "cum_excess_full": sf.get("cum_excess"),
+            "cum_excess_no_cf": sn.get("cum_excess"),
+        },
+    }
+
+
+def _run_dict(r: PredictionReplayRun) -> dict[str, Any]:
+    return {
+        "id": r.id,
+        "start_date": r.start_date,
+        "end_date": r.end_date,
+        "params": r.params or {},
+        "ab_label": r.ab_label,
+        "ab_group_id": r.ab_group_id,
+        "summary": r.summary or {},
+        "status": r.status,
+        "created_at": r.created_at.isoformat() if r.created_at else None,
+    }
+
+
+def _daily_dict(d: PredictionReplayDaily) -> dict[str, Any]:
+    return {
+        "trade_date": d.trade_date,
+        "ic": d.ic,
+        "top20_ret": d.top20_ret,
+        "bench_ret": d.bench_ret,
+        "hit": d.hit,
+        "meta": d.meta or {},
+    }

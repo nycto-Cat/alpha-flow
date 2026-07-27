@@ -188,6 +188,32 @@ def _eval_expr_series(rows: list[dict[str, Any]], expr: str) -> list[float]:
     if m:
         return _binop(_binop(_series(rows, m.group(1)), _ref(_series(rows, m.group(2)), int(m.group(3))), "/"), 1.0, "-")
 
+    # $close/Ref($close,N)-1  (no outer parens — common Alpha158 ROC form)
+    m = re.fullmatch(r"(\$[a-zA-Z_]+)\s*/\s*Ref\(\s*(\$[a-zA-Z_]+)\s*,\s*(\d+)\s*\)\s*-\s*1", e, re.I)
+    if m:
+        return _binop(_binop(_series(rows, m.group(1)), _ref(_series(rows, m.group(2)), int(m.group(3))), "/"), 1.0, "-")
+
+    # ($close-$open)/$open  KMID
+    m = re.fullmatch(
+        r"\(\s*(\$[a-zA-Z_]+)\s*-\s*(\$[a-zA-Z_]+)\s*\)\s*/\s*(\$[a-zA-Z_]+)",
+        e,
+        re.I,
+    )
+    if m:
+        return _binop(_binop(_series(rows, m.group(1)), _series(rows, m.group(2)), "-"), _series(rows, m.group(3)), "/")
+
+    # ($close-$open)/($high-$low+1e-12)  KMID2
+    m = re.fullmatch(
+        r"\(\s*(\$[a-zA-Z_]+)\s*-\s*(\$[a-zA-Z_]+)\s*\)\s*/\s*\(\s*(\$[a-zA-Z_]+)\s*-\s*(\$[a-zA-Z_]+)\s*\+\s*1e-12\s*\)",
+        e,
+        re.I,
+    )
+    if m:
+        num = _binop(_series(rows, m.group(1)), _series(rows, m.group(2)), "-")
+        den = _binop(_series(rows, m.group(3)), _series(rows, m.group(4)), "-")
+        den = [x + 1e-12 if not math.isnan(x) else float("nan") for x in den]
+        return _binop(num, den, "/")
+
     # Delta($close,N)/$close
     m = re.fullmatch(r"Delta\(\s*(\$[a-zA-Z_]+)\s*,\s*(\d+)\s*\)\s*/\s*(\$[a-zA-Z_]+)", e, re.I)
     if m:

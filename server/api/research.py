@@ -288,3 +288,77 @@ async def api_predictions_run(body: PredictionRunBody | None = None) -> dict[str
         "cards": saved,
         "result": result,
     }
+
+# ---- Walk-forward prediction replay ----
+
+
+@router.get("/predictions/replay")
+async def api_predictions_replay_list(limit: int = 50) -> dict[str, Any]:
+    from server.research import prediction_replay as pr
+
+    items = await pr.list_replay_runs(limit=limit)
+    return {"items": items, "count": len(items)}
+
+
+@router.get("/predictions/replay/ab/{ab_group_id}")
+async def api_predictions_replay_ab(ab_group_id: str) -> dict[str, Any]:
+    from server.research import prediction_replay as pr
+
+    row = await pr.compare_ab_group(ab_group_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="ab group not found")
+    return row
+
+
+@router.get("/predictions/replay/{run_id}")
+async def api_predictions_replay_detail(run_id: str) -> dict[str, Any]:
+    from server.research import prediction_replay as pr
+
+    row = await pr.get_replay_run(run_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="replay run not found")
+    return row
+
+
+class ReplayRunBody(BaseModel):
+    start: str
+    end: str
+    ab: bool = False
+    reweight_every: int = 20
+    top_n: int = 20
+    universe: str = "CSI300"
+    ignore_created_at: bool = False
+
+
+@router.post("/predictions/replay")
+async def api_predictions_replay_run(body: ReplayRunBody) -> dict[str, Any]:
+    """Kick off walk-forward replay (may take minutes; runs in thread)."""
+    from datetime import date as date_cls
+
+    from server.research import prediction_replay as pr
+
+    try:
+        start = date_cls.fromisoformat(body.start[:10])
+        end = date_cls.fromisoformat(body.end[:10])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"bad date: {exc}") from exc
+
+    def _run() -> dict[str, Any]:
+        kw = dict(
+            start=start,
+            end=end,
+            reweight_every=max(1, int(body.reweight_every)),
+            top_n=max(1, int(body.top_n)),
+            universe=body.universe or "CSI300",
+            persist=True,
+            ignore_created_at=bool(body.ignore_created_at),
+        )
+        if body.ab:
+            return pr.run_ab_replay(**kw)
+        return pr.run_replay(**kw)
+
+    try:
+        result = await asyncio.to_thread(_run)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"replay failed: {exc}") from exc
+    return {"ok": True, "result": result}

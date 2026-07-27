@@ -1,0 +1,417 @@
+/**
+ * Walk-forward T+1 prediction replay panel (list + charts + A/B compare).
+ */
+import { useCallback, useEffect, useMemo, useState } from "react";
+import ReactECharts from "echarts-for-react";
+import { Badge, Button, Card } from "../../components/ui";
+import { accentAlpha, useThemeTokens } from "../../styles/tokens";
+
+type ReplayRun = {
+  id: string;
+  start_date: string;
+  end_date: string;
+  params?: Record<string, unknown>;
+  ab_label?: string | null;
+  ab_group_id?: string | null;
+  summary?: {
+    n_days?: number;
+    mean_ic?: number | null;
+    icir?: number | null;
+    cum_excess?: number | null;
+    mean_hit?: number | null;
+  };
+  status?: string;
+  created_at?: string | null;
+  daily?: ReplayDaily[];
+};
+
+type ReplayDaily = {
+  trade_date: string;
+  ic?: number | null;
+  top20_ret?: number | null;
+  bench_ret?: number | null;
+  hit?: number | null;
+};
+
+function rollingMean(xs: (number | null | undefined)[], window: number): (number | null)[] {
+  const out: (number | null)[] = [];
+  for (let i = 0; i < xs.length; i++) {
+    const slice = xs.slice(Math.max(0, i + 1 - window), i + 1).filter((v): v is number => v != null);
+    out.push(slice.length ? slice.reduce((a, b) => a + b, 0) / slice.length : null);
+  }
+  return out;
+}
+
+export function PredictionReplayPanel({ onError }: { onError: (e: string | null) => void }) {
+  const { tokens } = useThemeTokens();
+  const [runs, setRuns] = useState<ReplayRun[]>([]);
+  const [selected, setSelected] = useState<ReplayRun | null>(null);
+  const [abCompare, setAbCompare] = useState<any | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [start, setStart] = useState("2025-10-01");
+  const [end, setEnd] = useState("2026-07-24");
+  const [ab, setAb] = useState(true);
+  const [running, setRunning] = useState(false);
+
+  const loadList = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await fetch("/api/predictions/replay?limit=40");
+      if (!res.ok) throw new Error(await res.text());
+      const data = await res.json();
+      setRuns(Array.isArray(data.items) ? data.items : []);
+      onError(null);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  }, [onError]);
+
+  useEffect(() => {
+    void loadList();
+  }, [loadList]);
+
+  const openRun = async (id: string) => {
+    try {
+      const res = await fetch(`/api/predictions/replay/${id}`);
+      if (!res.ok) throw new Error(await res.text());
+      const data = (await res.json()) as ReplayRun;
+      setSelected(data);
+      setAbCompare(null);
+      if (data.ab_group_id) {
+        const abRes = await fetch(`/api/predictions/replay/ab/${data.ab_group_id}`);
+        if (abRes.ok) setAbCompare(await abRes.json());
+      }
+      onError(null);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const kickOff = async () => {
+    setRunning(true);
+    try {
+      const res = await fetch("/api/predictions/replay", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ start, end, ab, reweight_every: 20, ignore_created_at: true }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      await loadList();
+      onError(null);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const daily = selected?.daily || [];
+  const ics = daily.map((d) => d.ic);
+  const icRoll = rollingMean(ics, 20);
+  const hitRoll = rollingMean(
+    daily.map((d) => d.hit),
+    20,
+  );
+  let cum = 0;
+  const excessCum = daily.map((d) => {
+    if (d.top20_ret != null && d.bench_ret != null) {
+      cum += d.top20_ret - d.bench_ret;
+      return cum;
+    }
+    return null;
+  });
+
+  const icOption = useMemo(() => {
+    return {
+      backgroundColor: "transparent",
+      grid: { left: 44, right: 16, top: 28, bottom: 28 },
+      legend: { data: ["每日IC", "20日均值"], textStyle: { color: tokens.text.muted, fontSize: 11 } },
+      tooltip: { trigger: "axis" },
+      xAxis: {
+        type: "category",
+        data: daily.map((d) => d.trade_date),
+        axisLabel: { color: tokens.text.muted, fontSize: 10 },
+      },
+      yAxis: {
+        type: "value",
+        axisLabel: { color: tokens.text.muted },
+        splitLine: { lineStyle: { color: tokens.border.line } },
+      },
+      series: [
+        {
+          name: "每日IC",
+          type: "bar",
+          data: ics,
+          itemStyle: { color: tokens.info },
+        },
+        {
+          name: "20日均值",
+          type: "line",
+          data: icRoll,
+          itemStyle: { color: tokens.accent },
+        },
+      ],
+    };
+  }, [daily, ics, icRoll, tokens]);
+
+  const excessOption = useMemo(() => {
+    return {
+      backgroundColor: "transparent",
+      grid: { left: 44, right: 16, top: 28, bottom: 28 },
+      tooltip: { trigger: "axis" },
+      xAxis: {
+        type: "category",
+        data: daily.map((d) => d.trade_date),
+        axisLabel: { color: tokens.text.muted, fontSize: 10 },
+      },
+      yAxis: {
+        type: "value",
+        axisLabel: {
+          color: tokens.text.muted,
+          formatter: (v: number) => `${(v * 100).toFixed(1)}%`,
+        },
+        splitLine: { lineStyle: { color: tokens.border.line } },
+      },
+      series: [
+        {
+          name: "累计超额(Top20−沪深300)",
+          type: "line",
+          smooth: true,
+          data: excessCum,
+          areaStyle: { color: accentAlpha(tokens, 0.12) },
+          itemStyle: { color: tokens.accent },
+        },
+      ],
+    };
+  }, [daily, excessCum, tokens]);
+
+  const hitOption = useMemo(() => {
+    return {
+      backgroundColor: "transparent",
+      grid: { left: 44, right: 16, top: 28, bottom: 28 },
+      legend: { data: ["当日命中率", "20日滚动"], textStyle: { color: tokens.text.muted, fontSize: 11 } },
+      tooltip: { trigger: "axis" },
+      xAxis: {
+        type: "category",
+        data: daily.map((d) => d.trade_date),
+        axisLabel: { color: tokens.text.muted, fontSize: 10 },
+      },
+      yAxis: {
+        type: "value",
+        min: 0,
+        max: 1,
+        axisLabel: {
+          color: tokens.text.muted,
+          formatter: (v: number) => `${(v * 100).toFixed(0)}%`,
+        },
+        splitLine: { lineStyle: { color: tokens.border.line } },
+      },
+      series: [
+        {
+          name: "当日命中率",
+          type: "bar",
+          data: daily.map((d) => d.hit),
+          itemStyle: { color: tokens.warn },
+        },
+        {
+          name: "20日滚动",
+          type: "line",
+          data: hitRoll,
+          itemStyle: { color: tokens.accent },
+        },
+      ],
+    };
+  }, [daily, hitRoll, tokens]);
+
+  const abDailyOption = useMemo(() => {
+    if (!abCompare?.full?.daily || !abCompare?.no_capital_flow?.daily) return null;
+    const fullD: ReplayDaily[] = abCompare.full.daily;
+    const ncfD: ReplayDaily[] = abCompare.no_capital_flow.daily;
+    const dates = fullD.map((d) => d.trade_date);
+    const roll = (rows: ReplayDaily[]) =>
+      rollingMean(
+        rows.map((d) => d.ic),
+        20,
+      );
+    return {
+      backgroundColor: "transparent",
+      grid: { left: 44, right: 16, top: 28, bottom: 28 },
+      legend: {
+        data: ["全量·IC滚动", "无资金流·IC滚动"],
+        textStyle: { color: tokens.text.muted, fontSize: 11 },
+      },
+      tooltip: { trigger: "axis" },
+      xAxis: {
+        type: "category",
+        data: dates,
+        axisLabel: { color: tokens.text.muted, fontSize: 10 },
+      },
+      yAxis: {
+        type: "value",
+        axisLabel: { color: tokens.text.muted },
+        splitLine: { lineStyle: { color: tokens.border.line } },
+      },
+      series: [
+        { name: "全量·IC滚动", type: "line", data: roll(fullD), itemStyle: { color: tokens.accent } },
+        { name: "无资金流·IC滚动", type: "line", data: roll(ncfD), itemStyle: { color: tokens.warn } },
+      ],
+    };
+  }, [abCompare, tokens]);
+
+  return (
+    <div className="space-y-4">
+      <Card>
+        <div className="flex flex-wrap items-end justify-between gap-3 border-b border-line px-4 py-3">
+          <div>
+            <p className="text-[13px] font-medium text-ink">历史回放（walk-forward）</p>
+            <p className="text-[11px] text-muted">
+              防前视：权重窗口 ≤ t-1 · 每 20 日重估 |ICIR| · A/B 可剔除资金流因子族
+            </p>
+          </div>
+          <div className="flex flex-wrap items-end gap-2">
+            <label className="text-[11px] text-muted">
+              起
+              <input
+                className="ml-1 rounded border border-line bg-base px-2 py-1 font-num text-[12px] text-ink"
+                value={start}
+                onChange={(e) => setStart(e.target.value)}
+              />
+            </label>
+            <label className="text-[11px] text-muted">
+              止
+              <input
+                className="ml-1 rounded border border-line bg-base px-2 py-1 font-num text-[12px] text-ink"
+                value={end}
+                onChange={(e) => setEnd(e.target.value)}
+              />
+            </label>
+            <label className="flex items-center gap-1 text-[11px] text-muted">
+              <input type="checkbox" checked={ab} onChange={(e) => setAb(e.target.checked)} />
+              A/B
+            </label>
+            <Button size="sm" disabled={running} onClick={() => void kickOff()}>
+              {running ? "回放中…" : "启动回放"}
+            </Button>
+            <Button size="sm" variant="secondary" disabled={loading} onClick={() => void loadList()}>
+              刷新
+            </Button>
+          </div>
+        </div>
+
+        {runs.length === 0 ? (
+          <p className="px-4 py-8 text-center text-[12px] text-muted">
+            {loading
+              ? "加载中…"
+              : "暂无回放记录。可用上方按钮，或 uv run python scripts/prediction_replay.py --ab"}
+          </p>
+        ) : (
+          <ul className="max-h-56 divide-y divide-line overflow-auto">
+            {runs.map((r) => (
+              <li key={r.id}>
+                <button
+                  type="button"
+                  className={[
+                    "flex w-full flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-left hover:bg-elevated/50",
+                    selected?.id === r.id ? "bg-elevated/40" : "",
+                  ].join(" ")}
+                  onClick={() => void openRun(r.id)}
+                >
+                  <div className="min-w-0">
+                    <span className="font-num text-[12px] text-ink">
+                      {r.start_date} → {r.end_date}
+                    </span>
+                  {r.ab_label ? <Badge tone="info">{r.ab_label}</Badge> : null}
+                    <p className="mt-0.5 text-[11px] text-muted">
+                      日数 {r.summary?.n_days ?? "—"} · mean IC{" "}
+                      {r.summary?.mean_ic == null ? "—" : Number(r.summary.mean_ic).toFixed(3)} ·
+                      ICIR {r.summary?.icir == null ? "—" : Number(r.summary.icir).toFixed(3)} ·
+                      累计超额{" "}
+                      {r.summary?.cum_excess == null
+                        ? "—"
+                        : `${(Number(r.summary.cum_excess) * 100).toFixed(2)}%`}
+                    </p>
+                  </div>
+                  <span className="font-num text-[10px] text-muted">{r.id.slice(0, 8)}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+
+      {selected ? (
+        <div className="space-y-3">
+          <div className="flex flex-wrap gap-2 text-[12px] text-muted">
+            <span>
+              选中 {selected.start_date}→{selected.end_date}
+            </span>
+            {selected.ab_label ? <Badge tone="info">{selected.ab_label}</Badge> : null}
+            <span>
+              mean IC{" "}
+              <span className="font-num text-ink">
+                {selected.summary?.mean_ic == null ? "—" : Number(selected.summary.mean_ic).toFixed(4)}
+              </span>
+            </span>
+            <span>
+              ICIR{" "}
+              <span className="font-num text-ink">
+                {selected.summary?.icir == null ? "—" : Number(selected.summary.icir).toFixed(4)}
+              </span>
+            </span>
+          </div>
+          <div className="grid gap-3 lg:grid-cols-3">
+            <Card>
+              <div className="border-b border-line px-3 py-2 text-[12px] text-muted">每日 IC + 20日均值</div>
+              {daily.length === 0 ? (
+                <p className="px-3 py-8 text-center text-[12px] text-muted">无日频点</p>
+              ) : (
+                <ReactECharts option={icOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
+              )}
+            </Card>
+            <Card>
+              <div className="border-b border-line px-3 py-2 text-[12px] text-muted">
+                Top20 vs 沪深300 累计超额
+              </div>
+              {daily.length === 0 ? (
+                <p className="px-3 py-8 text-center text-[12px] text-muted">无日频点</p>
+              ) : (
+                <ReactECharts option={excessOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
+              )}
+            </Card>
+            <Card>
+              <div className="border-b border-line px-3 py-2 text-[12px] text-muted">命中率滚动</div>
+              {daily.length === 0 ? (
+                <p className="px-3 py-8 text-center text-[12px] text-muted">无日频点</p>
+              ) : (
+                <ReactECharts option={hitOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
+              )}
+            </Card>
+          </div>
+        </div>
+      ) : null}
+
+      {abCompare?.compare ? (
+        <Card>
+          <div className="border-b border-line px-4 py-2">
+            <p className="text-[13px] font-medium text-ink">A/B 对比（全量 vs 剔除资金流）</p>
+            <p className="mt-1 font-num text-[12px] text-muted">
+              Δmean IC = {abCompare.compare.mean_ic_delta_full_minus_nocf ?? "—"} · ΔICIR ={" "}
+              {abCompare.compare.icir_delta ?? "—"} · Δ累计超额 ={" "}
+              {abCompare.compare.cum_excess_delta == null
+                ? "—"
+                : `${(Number(abCompare.compare.cum_excess_delta) * 100).toFixed(2)}%`}
+              <span className="ml-2 text-[11px]">（正值 = 纳入资金流后更高）</span>
+            </p>
+          </div>
+          {abDailyOption ? (
+            <ReactECharts option={abDailyOption} style={{ height: 240 }} opts={{ renderer: "canvas" }} />
+          ) : (
+            <p className="px-4 py-6 text-[12px] text-muted">缺少配对日频序列</p>
+          )}
+        </Card>
+      ) : null}
+    </div>
+  );
+}

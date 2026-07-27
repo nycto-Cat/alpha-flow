@@ -326,8 +326,24 @@ def _normalize_fields(fields: Any) -> list[str]:
     if not fields:
         return list(DEFAULT_FIELDS)
     if isinstance(fields, str):
-        return [f.strip() for f in fields.split(",") if f.strip()] or list(DEFAULT_FIELDS)
-    return [str(f).strip() for f in fields if str(f).strip()] or list(DEFAULT_FIELDS)
+        raw = [f.strip() for f in fields.split(",") if f.strip()] or list(DEFAULT_FIELDS)
+    else:
+        raw = [str(f).strip() for f in fields if str(f).strip()] or list(DEFAULT_FIELDS)
+    out: list[str] = []
+    for f in raw:
+        # pandas leftovers poison D.features — normalize or drop
+        low = f.lower()
+        if ".shift(" in low:
+            import re
+
+            m = re.fullmatch(r"close\s*/\s*close\.shift\(\s*(\d+)\s*\)\s*-\s*1", f, re.I)
+            if m:
+                f = f"$close/Ref($close,{m.group(1)})-1"
+            else:
+                logger.warning("qlib_bridge: drop non-qlib field %r", f)
+                continue
+        out.append(f)
+    return out or list(DEFAULT_FIELDS)
 
 
 def list_instruments(market: str = "csi300", **_extra: Any) -> ToolResult:

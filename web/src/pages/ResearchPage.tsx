@@ -9,6 +9,7 @@ import { Badge, Banner, Button, Card, Drawer, Table, TBody, TD, TH, THead, TR } 
 import { accentAlpha, useThemeTokens } from "../styles/tokens";
 import { ReEvalDrawer } from "./research/ReEvalDrawer";
 import { RunBacktestDrawer } from "./research/RunBacktestDrawer";
+import { PredictionReplayPanel } from "./research/PredictionReplayPanel";
 
 type TabId = "cases" | "factors" | "backtests" | "predictions" | "supply_chain";
 
@@ -1398,6 +1399,7 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
 
 function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
   const { tokens } = useThemeTokens();
+  const [subTab, setSubTab] = useState<"live" | "replay">("live");
   const [stats, setStats] = useState<any | null>(null);
   const [latest, setLatest] = useState<any | null>(null);
   const [running, setRunning] = useState(false);
@@ -1563,6 +1565,31 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
   const showScoreboardEmpty = chartsEmpty && (diagMessage || (diag?.judged ?? 0) === 0);
 
   return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap gap-1 rounded-[8px] border border-line bg-panel p-1 w-fit">
+        {(
+          [
+            { id: "live" as const, label: "战绩看板" },
+            { id: "replay" as const, label: "历史回放" },
+          ] as const
+        ).map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setSubTab(t.id)}
+            className={[
+              "rounded-[6px] px-3 py-1.5 text-[12px] transition-colors duration-150",
+              subTab === t.id ? "bg-elevated text-accent" : "text-muted hover:text-ink",
+            ].join(" ")}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {subTab === "replay" ? <PredictionReplayPanel onError={onError} /> : null}
+
+      {subTab === "live" ? (
     <div className="space-y-4">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
@@ -1733,6 +1760,8 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
           </div>
         )}
       </Card>
+    </div>
+      ) : null}
     </div>
   );
 }
