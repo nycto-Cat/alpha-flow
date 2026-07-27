@@ -136,6 +136,9 @@ async def api_list_factors(
     status: str | None = None,
     sort: str = "abs_ic",
 ) -> dict[str, Any]:
+    """List factors. ``origin`` accepts a single value or comma-separated multi-value
+    (e.g. ``auto_mined,llm_mined,alt_data``).
+    """
     return await factor_svc.list_factors(
         limit=limit, offset=offset, origin=origin, family=family, status=status, sort=sort
     )

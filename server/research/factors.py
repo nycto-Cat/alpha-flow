@@ -101,6 +101,25 @@ def _display_coverage(
     return "done", _status_label(row.status), None
 
 
+def _origin_filter_values(origin: str | None) -> list[str] | None:
+    """Parse origin query: single value or comma-separated multi-value. None = no filter."""
+    if not origin or origin in ("all", "*", ""):
+        return None
+    vals = [v.strip() for v in str(origin).split(",") if v.strip()]
+    return vals or None
+
+
+def _factor_display_name(*, name: str, origin: str, formula: str | None) -> str:
+    """Alt factors show normalized Alt.Op(N); others keep stored name."""
+    if str(origin) == "alt_data" and formula:
+        from server.research.alt_factors import parse_alt_expression
+
+        parsed = parse_alt_expression(str(formula))
+        if parsed and parsed.get("expression"):
+            return str(parsed["expression"])
+    return name
+
+
 def factor_to_dict(row: Factor, *, latest: FactorEvaluation | None = None) -> dict[str, Any]:
     origin = getattr(row, "origin", None) or (row.meta or {}).get("origin") or "manual"
     meta = dict(row.meta or {})
@@ -111,9 +130,12 @@ def factor_to_dict(row: Factor, *, latest: FactorEvaluation | None = None) -> di
         if cov in ("unevaluated", "pending_data", "eval_failed")
         else _status_label(row.status)
     )
+    name = row.name
+    display_name = _factor_display_name(name=name, origin=str(origin), formula=row.formula)
     return {
         "id": row.id,
-        "name": row.name,
+        "name": name,
+        "display_name": display_name,
         "category": row.category,
         "family": family,
         "family_label": meta.get("family_label")
@@ -325,8 +347,9 @@ async def list_factors(
     factory = get_session_factory()
     async with factory() as db:
         q = select(Factor)
-        if origin and origin not in ("all", "*", ""):
-            q = q.where(Factor.origin == origin)
+        origin_vals = _origin_filter_values(origin)
+        if origin_vals:
+            q = q.where(Factor.origin.in_(origin_vals))
         if status and status not in ("all", "*", ""):
             q = q.where(Factor.status == status)
         if family and family not in ("all", "*", ""):

@@ -427,6 +427,14 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
     setSelected(await res.json());
   };
 
+  const openFactorFromMining = (factorId: string) => {
+    setSub("library");
+    void openFactor(factorId).catch((e: Error) => onError(e.message));
+  };
+
+  const factorLabel = (f: { display_name?: string; name?: string } | null | undefined) =>
+    (f?.display_name || f?.name || "").trim() || "—";
+
   const statusTone = (f: any): "fresh" | "warn" | "muted" | "up" => {
     const cov = String(f?.eval_coverage || "");
     if (cov === "eval_failed") return "up";
@@ -732,14 +740,18 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
               [
                 { id: "all", label: "全部" },
                 { id: "qlib_builtin", label: "qlib内置" },
-                { id: "auto_mined", label: "自动挖掘" },
+                { id: "auto_mined,llm_mined,alt_data", label: "自动挖掘" },
+                { id: "alt_data", label: "另类数据" },
                 { id: "manual", label: "人工" },
               ] as const
             ).map((o) => (
               <button
                 key={o.id}
                 type="button"
-                onClick={() => setOriginFilter(o.id)}
+                onClick={() => {
+                  setOriginFilter(o.id);
+                  setFactorPage(1);
+                }}
                 className={[
                   "rounded-[6px] px-2.5 py-1 text-[11px]",
                   originFilter === o.id ? "bg-elevated text-accent" : "text-muted hover:text-ink",
@@ -765,12 +777,13 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
                 <TH>状态</TH>
                 <TH>原因</TH>
                 <TH>思路</TH>
+                <TH>操作</TH>
               </TR>
             </THead>
             <TBody>
               {logs.length === 0 ? (
                 <TR>
-                  <TD colSpan={5} className="py-8 text-center text-muted">
+                  <TD colSpan={6} className="py-8 text-center text-muted">
                     暂无挖掘记录。等待 22:00 任务或手动触发因子挖掘。
                   </TD>
                 </TR>
@@ -791,6 +804,19 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
                     <TD className="text-[11px] text-muted max-w-[240px]">{l.reason || "—"}</TD>
                     <TD className="text-[11px] text-muted max-w-[200px] truncate" title={l.rationale || ""}>
                       {l.rationale || "—"}
+                    </TD>
+                    <TD>
+                      {l.status === "accepted" && l.factor_id ? (
+                        <button
+                          type="button"
+                          className="text-[11px] text-accent hover:underline"
+                          onClick={() => openFactorFromMining(String(l.factor_id))}
+                        >
+                          查看因子
+                        </button>
+                      ) : (
+                        <span className="text-[11px] text-muted">—</span>
+                      )}
                     </TD>
                   </TR>
                 ))
@@ -844,7 +870,10 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
                       >
                         <div>
                           <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-[14px] text-ink">{f.name}</span>
+                            <span className="text-[14px] text-ink">{factorLabel(f)}</span>
+                            {f.display_name && f.display_name !== f.name ? (
+                              <span className="font-mono text-[11px] text-muted">{f.name}</span>
+                            ) : null}
                             <Badge
                               tone={statusTone(f)}
                               title={f.eval_detail || undefined}
@@ -901,6 +930,12 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
               <p className="py-16 text-center text-[13px] text-muted">选择因子查看挖掘理由与三段评估曲线</p>
             ) : (
               <>
+                {selected.display_name && selected.display_name !== selected.name ? (
+                  <div className="px-1">
+                    <span className="text-[14px] font-semibold text-ink">{selected.display_name}</span>
+                    <span className="ml-2 font-mono text-[11px] text-muted">{selected.name}</span>
+                  </div>
+                ) : null}
                 {(selected.rationale || selected.description || selected.meta?.description) && (
                   <Card className="p-4">
                     <h3 className="text-[13px] font-semibold text-ink">中文解读</h3>
@@ -954,7 +989,9 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
                 ) : null}
                 <Card className="p-4">
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="text-[13px] font-semibold text-ink">{selected.name} · 三段 IC 曲线</h3>
+                    <h3 className="text-[13px] font-semibold text-ink">
+                      {factorLabel(selected)} · 三段 IC 曲线
+                    </h3>
                     <Button size="sm" onClick={() => setReEvalOpen(true)}>
                       重新评估
                     </Button>
@@ -1046,7 +1083,7 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
                 <ReEvalDrawer
                   open={reEvalOpen}
                   factorId={selected.id}
-                  factorName={selected.name}
+                  factorName={factorLabel(selected)}
                   onClose={() => setReEvalOpen(false)}
                   onError={onError}
                   onDone={(factor) => setSelected(factor)}
