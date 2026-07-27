@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Badge, Banner, Button, Drawer } from "../components/ui";
 import { Table, TBody, TD, TH, THead, TR } from "../components/ui/Table";
+import { formatCnDateTime } from "../lib/dataAsOf";
 
 type PushMode = "new_session" | "job_session" | "timeline_only";
 
@@ -248,7 +249,7 @@ export function JobsPage() {
                   <Badge tone="muted">{PUSH_BADGE[j.push_mode] || j.push_mode}</Badge>
                 </TD>
                 <TD className="text-[12px] text-muted">
-                  {j.next_run_at ? String(j.next_run_at).slice(0, 19) : "—"}
+                  {j.next_run_at ? formatCnDateTime(j.next_run_at) : "—"}
                 </TD>
                 <TD>
                   <Badge
@@ -425,7 +426,7 @@ export function JobsPage() {
             <li key={l.id} className="rounded-[6px] border border-line bg-base px-3 py-2">
               <div className="flex justify-between gap-2">
                 <Badge tone={l.status === "blocked" ? "up" : "fresh"}>{l.status}</Badge>
-                <span className="text-muted">{String(l.created_at || "").slice(0, 19)}</span>
+                <span className="text-muted">{formatCnDateTime(l.created_at)}</span>
               </div>
               <p className="mt-1 text-ink">{l.message}</p>
             </li>

@@ -7,6 +7,7 @@ import { Link } from "react-router-dom";
 import ReactECharts from "echarts-for-react";
 import { Badge, Banner, Button, Card, Drawer, Table, TBody, TD, TH, THead, TR } from "../components/ui";
 import { Pagination, readStoredPageSize } from "../components/Pagination";
+import { formatCnDateTime } from "../lib/dataAsOf";
 import { accentAlpha, useThemeTokens } from "../styles/tokens";
 import { ReEvalDrawer } from "./research/ReEvalDrawer";
 import { RunBacktestDrawer } from "./research/RunBacktestDrawer";
@@ -777,7 +778,7 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
                 logs.map((l) => (
                   <TR key={l.id}>
                     <TD className="font-mono text-[11px] whitespace-nowrap">
-                      {(l.created_at || "").slice(0, 19)}
+                      {formatCnDateTime(l.created_at)}
                     </TD>
                     <TD className="font-mono text-[11px] max-w-[220px] truncate" title={l.expression}>
                       {l.expression}
@@ -810,86 +811,92 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
           ) : null}
         </Card>
       ) : (
-        <div className="grid gap-4 lg:grid-cols-[1fr_1.2fr]">
-          <div className="space-y-4 max-h-[70vh] overflow-y-auto pr-1">
-            {familyGroups.length === 0 ? (
-              <p className="py-12 text-center text-[13px] text-muted">
-                暂无因子。可执行 scripts/seed_alpha158.py 导入 Alpha158。
-              </p>
-            ) : (
-              familyGroups.map((g) => (
-                <div key={g.key} className="space-y-2">
-                  <div className="flex items-center justify-between px-1">
-                    <h4 className="text-[12px] font-semibold text-ink">
-                      {g.label}
-                      <span className="ml-2 font-normal text-muted">
-                        有效 {g.valid} / 衰减 {g.decayed} / {g.items.length}
-                      </span>
-                    </h4>
-                  </div>
-                  {g.items.map((f: any) => (
-                    <button
-                      key={f.id}
-                      type="button"
-                      onClick={() => void openFactor(f.id).catch((e: Error) => onError(e.message))}
-                      className={[
-                        "flex w-full items-center justify-between gap-3 rounded-[8px] border px-4 py-3 text-left transition-colors",
-                        selected?.id === f.id
-                          ? "border-accent-dim bg-elevated"
-                          : "border-line bg-panel hover:border-accent-dim",
-                      ].join(" ")}
-                    >
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-[14px] text-ink">{f.name}</span>
-                          <Badge
-                            tone={statusTone(f)}
-                            title={f.eval_detail || undefined}
-                          >
-                            {f.display_status_label || f.status_label || f.status}
-                          </Badge>
-                          <Badge tone={originTone(f.origin || "manual")}>
-                            {f.origin_label || f.origin}
-                          </Badge>
-                          {f.beats_benchmark ? <Badge tone="fresh">超越基准</Badge> : null}
-                        </div>
-                        <p className="mt-1 text-[12px] text-muted truncate max-w-[320px]">
-                          {f.formula || f.expression || "—"}
-                        </p>
-                        {f.eval_detail &&
-                        (f.eval_coverage === "pending_data" || f.eval_coverage === "eval_failed") ? (
-                          <p
-                            className={[
-                              "mt-1 text-[11px] truncate max-w-[320px]",
-                              f.eval_coverage === "eval_failed" ? "text-up" : "text-warn",
-                            ].join(" ")}
-                          >
-                            {f.eval_detail}
+        <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)] lg:items-start">
+          {/* 左列：因子列表 + 分页（同列，避免 Pagination 被 grid 挤到右栏） */}
+          <div className="flex min-h-0 flex-col gap-2 lg:sticky lg:top-0 lg:max-h-[calc(100vh-11rem)]">
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
+              {familyGroups.length === 0 ? (
+                <p className="py-12 text-center text-[13px] text-muted">
+                  暂无因子。可执行 scripts/seed_alpha158.py 导入 Alpha158。
+                </p>
+              ) : (
+                familyGroups.map((g) => (
+                  <div key={g.key} className="space-y-2">
+                    <div className="flex items-center justify-between px-1">
+                      <h4 className="text-[12px] font-semibold text-ink">
+                        {g.label}
+                        <span className="ml-2 font-normal text-muted">
+                          有效 {g.valid} / 衰减 {g.decayed} / {g.items.length}
+                        </span>
+                      </h4>
+                    </div>
+                    {g.items.map((f: any) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => void openFactor(f.id).catch((e: Error) => onError(e.message))}
+                        className={[
+                          "flex w-full items-center justify-between gap-3 rounded-[8px] border px-4 py-3 text-left transition-colors",
+                          selected?.id === f.id
+                            ? "border-accent-dim bg-elevated"
+                            : "border-line bg-panel hover:border-accent-dim",
+                        ].join(" ")}
+                      >
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[14px] text-ink">{f.name}</span>
+                            <Badge
+                              tone={statusTone(f)}
+                              title={f.eval_detail || undefined}
+                            >
+                              {f.display_status_label || f.status_label || f.status}
+                            </Badge>
+                            <Badge tone={originTone(f.origin || "manual")}>
+                              {f.origin_label || f.origin}
+                            </Badge>
+                            {f.beats_benchmark ? <Badge tone="fresh">超越基准</Badge> : null}
+                          </div>
+                          <p className="mt-1 text-[12px] text-muted truncate max-w-[320px]">
+                            {f.formula || f.expression || "—"}
                           </p>
-                        ) : null}
-                      </div>
-                      <div className="text-right font-mono text-[12px] text-muted">
-                        <div>|IC| {f.latest_abs_ic ?? "—"}</div>
-                        <div>ICIR {f.latest_icir ?? "—"}</div>
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              ))
-            )}
+                          {f.eval_detail &&
+                          (f.eval_coverage === "pending_data" || f.eval_coverage === "eval_failed") ? (
+                            <p
+                              className={[
+                                "mt-1 text-[11px] truncate max-w-[320px]",
+                                f.eval_coverage === "eval_failed" ? "text-up" : "text-warn",
+                              ].join(" ")}
+                            >
+                              {f.eval_detail}
+                            </p>
+                          ) : null}
+                        </div>
+                        <div className="text-right font-mono text-[12px] text-muted">
+                          <div>|IC| {f.latest_abs_ic ?? "—"}</div>
+                          <div>ICIR {f.latest_icir ?? "—"}</div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                ))
+              )}
+            </div>
+            <div className="shrink-0 border-t border-line bg-base pt-1">
+              <Pagination
+                total={factorTotal}
+                page={factorPage}
+                pageSize={factorPageSize}
+                onPageChange={setFactorPage}
+                onPageSizeChange={(n) => {
+                  setFactorPageSize(n);
+                  setFactorPage(1);
+                }}
+              />
+            </div>
           </div>
-          <Pagination
-            total={factorTotal}
-            page={factorPage}
-            pageSize={factorPageSize}
-            onPageChange={setFactorPage}
-            onPageSizeChange={(n) => {
-              setFactorPageSize(n);
-              setFactorPage(1);
-            }}
-          />
 
-          <div className="space-y-4">
+          {/* 右列：选中因子详情，独立滚动，与左列同高 */}
+          <div className="min-h-0 space-y-4 lg:max-h-[calc(100vh-11rem)] lg:overflow-y-auto pr-1">
             {!selected ? (
               <p className="py-16 text-center text-[13px] text-muted">选择因子查看挖掘理由与三段评估曲线</p>
             ) : (
