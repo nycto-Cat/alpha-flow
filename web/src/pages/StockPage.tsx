@@ -298,12 +298,80 @@ function OrderBook({
 const PERIODS: { id: string; label: string }[] = [
   { id: "minute", label: "分时" },
   { id: "minute5d", label: "五日" },
+  { id: "m30", label: "30分" },
+  { id: "m60", label: "60分" },
   { id: "day", label: "日K" },
   { id: "week", label: "周K" },
   { id: "month", label: "月K" },
   { id: "quarter", label: "季K" },
   { id: "year", label: "年K" },
 ];
+
+function todayYmd(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function daysAgoYmd(n: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() - n);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function rollingMa(closes: number[], n: number): (number | null)[] {
+  return closes.map((_, i) => {
+    if (i + 1 < n) return null;
+    let s = 0;
+    for (let j = i + 1 - n; j <= i; j++) s += closes[j];
+    return s / n;
+  });
+}
+
+type HistMinuteBar = {
+  date: string;
+  time?: string | null;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  amount?: number | null;
+  avg?: number | null;
+};
+
+function mapStoredBars(
+  raw: Array<{
+    ts: string;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+    amount?: number | null;
+  }>,
+): HistMinuteBar[] {
+  return raw.map((b) => {
+    const ts = String(b.ts || "");
+    const date = ts.length >= 19 ? ts.slice(0, 19) : ts;
+    const time = ts.length >= 16 ? ts.slice(11, 16) : null;
+    return {
+      date,
+      time,
+      open: Number(b.open),
+      high: Number(b.high),
+      low: Number(b.low),
+      close: Number(b.close),
+      volume: Number(b.volume),
+      amount: b.amount == null ? null : Number(b.amount),
+    };
+  });
+}
 
 export function StockPage() {
   const { symbol: raw = "" } = useParams();
@@ -317,6 +385,23 @@ export function StockPage() {
   const [klinePeriod, setKlinePeriod] = useState("day");
   const [inWatchlist, setInWatchlist] = useState(false);
   const [watchBusy, setWatchBusy] = useState(false);
+  const [minuteDate, setMinuteDate] = useState(todayYmd);
+  const [mRangeStart, setMRangeStart] = useState(() => daysAgoYmd(7));
+  const [mRangeEnd, setMRangeEnd] = useState(todayYmd);
+  const [histBars, setHistBars] = useState<HistMinuteBar[]>([]);
+  const [histMeta, setHistMeta] = useState<{
+    count: number;
+    sources: string[];
+    periods_covered_days?: number;
+  } | null>(null);
+  const [histLoading, setHistLoading] = useState(false);
+  const [coverage, setCoverage] = useState<{
+    periods?: Record<
+      string,
+      { count: number; min_date?: string | null; max_date?: string | null }
+    >;
+    note_5m?: string;
+  } | null>(null);
 
   const bareCode = (ov?.symbol || symbol).replace(/\D/g, "").slice(-6).padStart(6, "0");
 
@@ -370,6 +455,8 @@ export function StockPage() {
 
   const loadKline = useCallback(async () => {
     if (!symbol) return;
+    if (klinePeriod === "m30" || klinePeriod === "m60") return;
+    if (klinePeriod === "minute" && minuteDate !== todayYmd()) return;
     try {
       const qs = new URLSearchParams({
         kline_source: klineSource,
@@ -393,7 +480,62 @@ export function StockPage() {
     } catch {
       /* soft-fail: keep previous chart */
     }
-  }, [symbol, klineSource, klinePeriod]);
+  }, [symbol, klineSource, klinePeriod, minuteDate]);
+
+  const loadCoverage = useCallback(async () => {
+    const code = (symbol || "").replace(/\D/g, "").slice(-6);
+    if (!code) return;
+    try {
+      const res = await fetch(`/api/stocks/${encodeURIComponent(code)}/minute-bars/coverage`);
+      if (!res.ok) return;
+      setCoverage(await res.json());
+    } catch {
+      /* ignore */
+    }
+  }, [symbol]);
+
+  const loadHistMinuteBars = useCallback(async () => {
+    const code = (symbol || "").replace(/\D/g, "").slice(-6).padStart(6, "0");
+    if (!code) return;
+    const isM30 = klinePeriod === "m30";
+    const isM60 = klinePeriod === "m60";
+    const isHist5 = klinePeriod === "minute" && minuteDate !== todayYmd();
+    if (!isM30 && !isM60 && !isHist5) {
+      setHistBars([]);
+      setHistMeta(null);
+      return;
+    }
+    const period = isM30 ? "30" : isM60 ? "60" : "5";
+    const start = isHist5 ? minuteDate : mRangeStart;
+    const end = isHist5 ? minuteDate : mRangeEnd;
+    setHistLoading(true);
+    try {
+      const qs = new URLSearchParams({
+        period,
+        start,
+        end,
+        limit: isHist5 ? "500" : "5000",
+      });
+      const res = await fetch(
+        `/api/stocks/${encodeURIComponent(code)}/minute-bars?${qs.toString()}`,
+      );
+      if (!res.ok) throw new Error(await res.text());
+      const data = await res.json();
+      const raw = Array.isArray(data.bars) ? data.bars : [];
+      setHistBars(mapStoredBars(raw));
+      setHistMeta({
+        count: Number(data.meta?.count ?? raw.length),
+        sources: Array.isArray(data.meta?.sources) ? data.meta.sources : [],
+        periods_covered_days: data.meta?.periods_covered_days,
+      });
+    } catch (e) {
+      setHistBars([]);
+      setHistMeta({ count: 0, sources: [] });
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setHistLoading(false);
+    }
+  }, [symbol, klinePeriod, minuteDate, mRangeStart, mRangeEnd]);
 
   const klineSkipFirst = useRef(true);
   useEffect(() => {
@@ -410,6 +552,14 @@ export function StockPage() {
   useEffect(() => {
     void loadWatchStatus();
   }, [loadWatchStatus]);
+
+  useEffect(() => {
+    void loadCoverage();
+  }, [loadCoverage]);
+
+  useEffect(() => {
+    void loadHistMinuteBars();
+  }, [loadHistMinuteBars]);
 
   const q = (ov?.quote?.data || {}) as Record<string, unknown>;
   const fields = (q.fields || {}) as Record<string, FieldMeta>;
@@ -485,7 +635,7 @@ export function StockPage() {
     return `${fmt(v, digits)}${suffix}`;
   };
 
-  const bars = ((ov?.kline?.data as { bars?: Array<Record<string, number | string>> })?.bars ||
+  const liveBars = ((ov?.kline?.data as { bars?: Array<Record<string, number | string>> })?.bars ||
     []) as Array<{
     date: string;
     open: number;
@@ -505,7 +655,12 @@ export function StockPage() {
       }
     | undefined;
   const series = ov?.indicators?.series || ov?.kline?.indicators;
-  const isMinute = klinePeriod === "minute" || klinePeriod === "minute5d";
+  const isLiveMinuteTab = klinePeriod === "minute" || klinePeriod === "minute5d";
+  const isHistMinuteDay = klinePeriod === "minute" && minuteDate !== todayYmd();
+  const isStoredCandle = klinePeriod === "m30" || klinePeriod === "m60";
+  const isMinute = isLiveMinuteTab;
+  const useHist = isHistMinuteDay || isStoredCandle;
+  const bars = useHist ? histBars : liveBars;
   const dataPeriod = String(
     (ov?.kline?.data as { period?: string } | undefined)?.period ||
       (ov?.kline as { period?: string } | undefined)?.period ||
@@ -513,17 +668,36 @@ export function StockPage() {
   ).toLowerCase();
   const minuteDataReady =
     isMinute &&
+    !isHistMinuteDay &&
     dataPeriod === klinePeriod &&
-    ((ov?.kline?.source || "").includes("minute") || bars.some((b) => String(b.date).includes(":")));
+    ((ov?.kline?.source || "").includes("minute") || liveBars.some((b) => String(b.date).includes(":")));
   const minutePrevClose =
     (typeof kdata?.prev_close === "number" ? kdata.prev_close : null) ??
     (typeof q.prev_close === "number" ? (q.prev_close as number) : null);
 
+  const histMa5 = useMemo(
+    () => (isStoredCandle ? rollingMa(histBars.map((b) => b.close), 5) : []),
+    [isStoredCandle, histBars],
+  );
+  const histMa10 = useMemo(
+    () => (isStoredCandle ? rollingMa(histBars.map((b) => b.close), 10) : []),
+    [isStoredCandle, histBars],
+  );
+  const histMa20 = useMemo(
+    () => (isStoredCandle ? rollingMa(histBars.map((b) => b.close), 20) : []),
+    [isStoredCandle, histBars],
+  );
+
   const candleOption = useMemo(() => {
-    if (isMinute) return null;
-    const dates = bars.map((b) => b.date);
-    const ohlc = bars.map((b) => [b.open, b.close, b.low, b.high]);
-    const vols = bars.map((b) => b.volume);
+    if (isMinute && !isStoredCandle) return null;
+    if (isStoredCandle && histBars.length === 0) return null;
+    const src = isStoredCandle ? histBars : liveBars;
+    const dates = src.map((b) => b.date);
+    const ohlc = src.map((b) => [b.open, b.close, b.low, b.high]);
+    const vols = src.map((b) => b.volume);
+    const ma5 = isStoredCandle ? histMa5 : kdata?.ma5 || [];
+    const ma10 = isStoredCandle ? histMa10 : kdata?.ma10 || [];
+    const ma20 = isStoredCandle ? histMa20 : kdata?.ma20 || [];
     return {
       backgroundColor: "transparent",
       animation: false,
@@ -574,7 +748,7 @@ export function StockPage() {
         },
       ],
       dataZoom: [
-        { type: "inside", xAxisIndex: [0, 1], start: 60, end: 100 },
+        { type: "inside", xAxisIndex: [0, 1], start: isStoredCandle ? 0 : 60, end: 100 },
         {
           type: "slider",
           xAxisIndex: [0, 1],
@@ -599,21 +773,21 @@ export function StockPage() {
         {
           name: "MA5",
           type: "line",
-          data: kdata?.ma5 || [],
+          data: ma5,
           showSymbol: false,
           lineStyle: { width: 1, color: tokens.accent },
         },
         {
           name: "MA10",
           type: "line",
-          data: kdata?.ma10 || [],
+          data: ma10,
           showSymbol: false,
           lineStyle: { width: 1, color: tokens.info },
         },
         {
           name: "MA20",
           type: "line",
-          data: kdata?.ma20 || [],
+          data: ma20,
           showSymbol: false,
           lineStyle: { width: 1, color: tokens.warn },
         },
@@ -625,7 +799,7 @@ export function StockPage() {
           data: vols,
           itemStyle: {
             color: (p: { dataIndex: number }) => {
-              const b = bars[p.dataIndex];
+              const b = src[p.dataIndex];
               if (!b) return tokens.border.line;
               return b.close >= b.open ? tokens.up : tokens.down;
             },
@@ -633,7 +807,18 @@ export function StockPage() {
         },
       ],
     };
-  }, [bars, kdata, tokens, themeId, isMinute]);
+  }, [
+    isMinute,
+    isStoredCandle,
+    histBars,
+    liveBars,
+    histMa5,
+    histMa10,
+    histMa20,
+    kdata,
+    tokens,
+    themeId,
+  ]);
 
   const macdOption = useMemo(() => {
     const m = series?.macd;
@@ -1024,15 +1209,21 @@ export function StockPage() {
 
       <div className="grid gap-4 xl:grid-cols-[1fr_320px]">
         <div className="space-y-4">
-          {/* K-line */}
+          {/* K-line / minute */}
           <Card className="hover:border-line">
             <CardHeader
               title={
-                isMinute
+                isMinute || isHistMinuteDay
                   ? `${PERIODS.find((p) => p.id === klinePeriod)?.label || "分时"}`
                   : `${PERIODS.find((p) => p.id === klinePeriod)?.label || "K线"} · MA5/10/20`
               }
-              subtitle={ov?.kline?.source || "query_kline"}
+              subtitle={
+                useHist
+                  ? histMeta?.sources?.length
+                    ? `落库 · ${(histMeta.sources || []).join("/")}`
+                    : "stock_minute_bars"
+                  : ov?.kline?.source || "query_kline"
+              }
               action={
                 <div className="flex flex-wrap items-center gap-1.5">
                   <div className="flex overflow-hidden rounded-[6px] border border-line text-[11px]">
@@ -1055,7 +1246,42 @@ export function StockPage() {
                       </button>
                     ))}
                   </div>
-                  {!isMinute ? (
+                  {klinePeriod === "minute" ? (
+                    <label className="flex items-center gap-1 text-[11px] text-muted">
+                      日期
+                      <input
+                        type="date"
+                        className="rounded border border-line bg-base px-1.5 py-0.5 font-num text-[12px] text-ink"
+                        value={minuteDate}
+                        max={todayYmd()}
+                        onChange={(e) => setMinuteDate(e.target.value || todayYmd())}
+                      />
+                    </label>
+                  ) : null}
+                  {isStoredCandle ? (
+                    <>
+                      <label className="flex items-center gap-1 text-[11px] text-muted">
+                        起
+                        <input
+                          type="date"
+                          className="rounded border border-line bg-base px-1.5 py-0.5 font-num text-[12px] text-ink"
+                          value={mRangeStart}
+                          onChange={(e) => setMRangeStart(e.target.value || daysAgoYmd(7))}
+                        />
+                      </label>
+                      <label className="flex items-center gap-1 text-[11px] text-muted">
+                        止
+                        <input
+                          type="date"
+                          className="rounded border border-line bg-base px-1.5 py-0.5 font-num text-[12px] text-ink"
+                          value={mRangeEnd}
+                          max={todayYmd()}
+                          onChange={(e) => setMRangeEnd(e.target.value || todayYmd())}
+                        />
+                      </label>
+                    </>
+                  ) : null}
+                  {!isMinute && !isStoredCandle && !isHistMinuteDay ? (
                     <div className="flex overflow-hidden rounded-[6px] border border-line text-[11px]">
                       <button
                         type="button"
@@ -1080,12 +1306,66 @@ export function StockPage() {
                       </button>
                     </div>
                   ) : null}
-                  <SourceBadge source={ov?.kline?.source} />
-                  <Badge tone="muted">{formatDataAsOf(ov?.kline?.data_asof)}</Badge>
+                  {useHist ? (
+                    <Badge tone={histMeta && histMeta.count > 0 ? "fresh" : "muted"}>
+                      {histMeta && histMeta.count > 0
+                        ? `落库 · ${(histMeta.sources || [])
+                            .map((s) =>
+                              s.includes("tx") || s.includes("tencent")
+                                ? "腾讯"
+                                : s.includes("ths")
+                                  ? "同花顺"
+                                  : s.includes("em")
+                                    ? "东财"
+                                    : s,
+                            )
+                            .join("/") || "DB"}`
+                        : "落库"}
+                    </Badge>
+                  ) : isMinute ? (
+                    <Badge tone="info">实时</Badge>
+                  ) : (
+                    <SourceBadge source={ov?.kline?.source} />
+                  )}
+                  {!useHist ? (
+                    <Badge tone="muted">{formatDataAsOf(ov?.kline?.data_asof)}</Badge>
+                  ) : null}
                 </div>
               }
             />
-            {isMinute && !minuteDataReady ? (
+            {coverage?.periods ? (
+              <p className="border-b border-line px-4 py-1.5 text-[11px] text-muted">
+                分钟线落库覆盖：5分钟
+                {coverage.periods["5"]?.min_date
+                  ? ` 自 ${String(coverage.periods["5"].min_date).slice(5)} 起`
+                  : " 暂无"}
+                {" · "}
+                30分钟
+                {coverage.periods["30"]?.min_date && coverage.periods["30"]?.max_date
+                  ? ` ${String(coverage.periods["30"].min_date).slice(5)} ~ ${String(coverage.periods["30"].max_date).slice(5)}`
+                  : " 暂无"}
+                {coverage.periods["60"]?.count
+                  ? ` · 60分钟 ${String(coverage.periods["60"].min_date || "").slice(5)} ~ ${String(coverage.periods["60"].max_date || "").slice(5)}`
+                  : ""}
+              </p>
+            ) : null}
+            {useHist && histLoading ? (
+              <EmptyBlock hint="落库分钟线加载中…" />
+            ) : useHist && (!histMeta || histMeta.count === 0) ? (
+              <EmptyBlock
+                hint={
+                  klinePeriod === "m30" || klinePeriod === "m60"
+                    ? `该时段分钟线未落库（落库自 2026-07-27 起积累，30 分钟历史已回填至 ${
+                        coverage?.periods?.["30"]?.max_date ||
+                        coverage?.periods?.["30"]?.min_date ||
+                        "—"
+                      }）`
+                    : `该时段分钟线未落库（落库自 2026-07-27 起积累，30 分钟历史已回填至 ${
+                        coverage?.periods?.["30"]?.max_date || "—"
+                      }）`
+                }
+              />
+            ) : isMinute && !isHistMinuteDay && !minuteDataReady ? (
               <EmptyBlock
                 hint={
                   loading
@@ -1109,14 +1389,14 @@ export function StockPage() {
                       : "K 线暂无数据"
                 }
               />
-            ) : isMinute ? (
+            ) : isMinute || isHistMinuteDay ? (
               <div className="px-2 pb-2">
                 <MinuteChart
                   bars={bars}
                   prevClose={minutePrevClose}
                   mode={klinePeriod === "minute5d" ? "minute5d" : "minute"}
                   height={360}
-                  dataAsOf={ov?.kline?.data_asof}
+                  dataAsOf={useHist ? histBars[histBars.length - 1]?.date : ov?.kline?.data_asof}
                 />
               </div>
             ) : (
@@ -1127,7 +1407,7 @@ export function StockPage() {
           </Card>
 
           {/* Indicators — daily+ only */}
-          {!isMinute ? (
+          {!isMinute && !isStoredCandle && !isHistMinuteDay ? (
           <>
           <div className="grid gap-4 lg:grid-cols-3">
             <IndCard

@@ -117,6 +117,29 @@ async def api_refresh_stocks(archive: bool = Query(False)) -> dict[str, Any]:
     return {**status, **kicked}
 
 
+@router.get("/stocks/{symbol}/minute-bars")
+async def api_stock_minute_bars(
+    symbol: str,
+    period: str = Query(..., description="5|30|60"),
+    start: str | None = Query(None, description="YYYY-MM-DD or ISO datetime"),
+    end: str | None = Query(None, description="YYYY-MM-DD or ISO datetime"),
+    limit: int = Query(1000, ge=1, le=5000),
+) -> dict[str, Any]:
+    """Historical minute bars from stock_minute_bars (empty bars when no data)."""
+    from server.market import minute_bars as mb
+
+    return await mb.query_minute_bars(
+        symbol, period=period, start=start, end=end, limit=limit
+    )
+
+
+@router.get("/stocks/{symbol}/minute-bars/coverage")
+async def api_stock_minute_bars_coverage(symbol: str) -> dict[str, Any]:
+    from server.market import minute_bars as mb
+
+    return await mb.minute_bars_coverage(symbol)
+
+
 @router.get("/stocks/{symbol}/overview")
 async def api_stock_overview(
     symbol: str,

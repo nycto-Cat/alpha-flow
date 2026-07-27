@@ -647,3 +647,163 @@ async def load_done_symbols(period: str) -> set[str]:
             )
         ).scalars().all()
     return {normalize_symbol(s) for s in rows}
+
+
+def _parse_bound(s: str | None, *, end_of_day: bool = False) -> datetime | None:
+    """Parse YYYY-MM-DD or ISO datetime → naive CN wall-clock datetime."""
+    if not s:
+        return None
+    text = str(s).strip()
+    try:
+        if len(text) >= 19 and "T" in text[:20]:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(CN_TZ).replace(tzinfo=None)
+            return dt
+        if len(text) >= 19 and text[10] == " ":
+            return datetime.fromisoformat(text[:19])
+        d = date.fromisoformat(text[:10])
+        if end_of_day:
+            return datetime(d.year, d.month, d.day, 23, 59, 59)
+        return datetime(d.year, d.month, d.day, 0, 0, 0)
+    except ValueError:
+        return None
+
+
+def _default_window_days(n: int = 5) -> tuple[datetime, datetime]:
+    """Last N weekdays ending today (CN)."""
+    end_d = datetime.now(CN_TZ).date()
+    days: list[date] = []
+    d = end_d
+    while len(days) < n:
+        if d.weekday() < 5:
+            days.append(d)
+        d -= timedelta(days=1)
+    start_d = min(days) if days else end_d
+    return (
+        datetime(start_d.year, start_d.month, start_d.day, 0, 0, 0),
+        datetime(end_d.year, end_d.month, end_d.day, 23, 59, 59),
+    )
+
+
+async def query_minute_bars(
+    symbol: str,
+    *,
+    period: str,
+    start: str | None = None,
+    end: str | None = None,
+    limit: int = 1000,
+) -> dict[str, Any]:
+    """Query stock_minute_bars; empty bars + count=0 when no rows (never raises)."""
+    sym = normalize_symbol(symbol)
+    per = str(period).strip()
+    if per not in PERIODS:
+        return {
+            "bars": [],
+            "meta": {
+                "count": 0,
+                "start": None,
+                "end": None,
+                "periods_covered_days": 0,
+                "sources": [],
+                "symbol": sym,
+                "period": per,
+                "error": f"period must be one of {sorted(PERIODS)}",
+            },
+        }
+    lim = max(1, min(int(limit or 1000), 5000))
+    start_dt = _parse_bound(start, end_of_day=False)
+    end_dt = _parse_bound(end, end_of_day=True)
+    if start_dt is None and end_dt is None:
+        start_dt, end_dt = _default_window_days(5)
+    elif start_dt is None and end_dt is not None:
+        start_dt = end_dt - timedelta(days=7)
+    elif end_dt is None and start_dt is not None:
+        end_dt = start_dt.replace(hour=23, minute=59, second=59)
+
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(StockMinuteBar)
+                .where(
+                    StockMinuteBar.symbol == sym,
+                    StockMinuteBar.period == per,
+                    StockMinuteBar.ts >= start_dt,
+                    StockMinuteBar.ts <= end_dt,
+                )
+                .order_by(StockMinuteBar.ts.asc())
+                .limit(lim)
+            )
+        ).scalars().all()
+
+    bars: list[dict[str, Any]] = []
+    sources: set[str] = set()
+    days: set[str] = set()
+    for r in rows:
+        ts = r.ts
+        if isinstance(ts, datetime):
+            ts_s = ts.strftime("%Y-%m-%d %H:%M:%S")
+            days.add(ts.strftime("%Y-%m-%d"))
+        else:
+            ts_s = str(ts)
+        if r.source:
+            sources.add(str(r.source))
+        bars.append(
+            {
+                "ts": ts_s,
+                "open": float(r.open),
+                "high": float(r.high),
+                "low": float(r.low),
+                "close": float(r.close),
+                "volume": float(r.volume),
+                "amount": float(r.amount) if r.amount is not None else None,
+                "source": r.source or "",
+            }
+        )
+
+    return {
+        "bars": bars,
+        "meta": {
+            "count": len(bars),
+            "start": start_dt.isoformat(sep=" ") if start_dt else None,
+            "end": end_dt.isoformat(sep=" ") if end_dt else None,
+            "periods_covered_days": len(days),
+            "sources": sorted(sources),
+            "symbol": sym,
+            "period": per,
+            "limit": lim,
+        },
+    }
+
+
+async def minute_bars_coverage(symbol: str) -> dict[str, Any]:
+    """Per-period min/max ts + counts for UI coverage line."""
+    sym = normalize_symbol(symbol)
+    factory = get_session_factory()
+    out: dict[str, Any] = {"symbol": sym, "periods": {}}
+    async with factory() as db:
+        for per in ("5", "30", "60"):
+            row = (
+                await db.execute(
+                    select(
+                        func.count(),
+                        func.min(StockMinuteBar.ts),
+                        func.max(StockMinuteBar.ts),
+                    ).where(
+                        StockMinuteBar.symbol == sym,
+                        StockMinuteBar.period == per,
+                    )
+                )
+            ).one()
+            cnt, mn, mx = int(row[0] or 0), row[1], row[2]
+            out["periods"][per] = {
+                "count": cnt,
+                "min_ts": mn.strftime("%Y-%m-%d %H:%M:%S") if isinstance(mn, datetime) else None,
+                "max_ts": mx.strftime("%Y-%m-%d %H:%M:%S") if isinstance(mx, datetime) else None,
+                "min_date": mn.strftime("%Y-%m-%d") if isinstance(mn, datetime) else None,
+                "max_date": mx.strftime("%Y-%m-%d") if isinstance(mx, datetime) else None,
+            }
+    # Global 5m accumulate hint (job start)
+    out["note_5m"] = "落库自 2026-07-27 起积累"
+    return out
