@@ -414,9 +414,15 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
     setSelected(await res.json());
   };
 
-  const statusTone = (s: string): "fresh" | "warn" | "muted" => {
+  const statusTone = (f: any): "fresh" | "warn" | "muted" | "up" => {
+    const cov = String(f?.eval_coverage || "");
+    if (cov === "eval_failed") return "up";
+    if (cov === "pending_data") return "warn";
+    if (cov === "unevaluated") return "muted";
+    const s = String(f?.status || "");
     if (s === "valid") return "fresh";
     if (s === "decayed") return "warn";
+    if (s === "failed") return "up";
     return "muted";
   };
 
@@ -634,6 +640,41 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
                 有效 {overview.valid}（builtin {overview.builtin_valid}/{overview.builtin_total} · mined{" "}
                 {overview.mined_valid}/{overview.mined_total}）· 合计 {overview.total}
               </p>
+              {overview.coverage ? (
+                <div className="mt-3 space-y-1.5">
+                  <p className="text-[12px] text-ink">
+                    评估队列 · 总因子 {overview.coverage.total} · 已评估 {overview.coverage.evaluated} · 待数据{" "}
+                    {overview.coverage.pending_data} · 失败 {overview.coverage.failed}
+                    {overview.coverage.eta_trading_days != null ? (
+                      <>
+                        {" "}
+                        · 按当前速度预计 {overview.coverage.eta_trading_days} 个交易日全覆盖
+                      </>
+                    ) : null}
+                  </p>
+                  <div className="h-1.5 w-full max-w-xl overflow-hidden rounded bg-elevated">
+                    <div
+                      className="h-full rounded bg-accent/70 transition-all"
+                      style={{
+                        width: `${
+                          overview.coverage.total
+                            ? Math.min(
+                                100,
+                                Math.round(
+                                  (Number(overview.coverage.evaluated) / Number(overview.coverage.total)) *
+                                    100
+                                )
+                              )
+                            : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
+                  <p className="text-[11px] text-muted">
+                    未评估 {overview.coverage.unevaluated}（灰）· 待数据附原因 · 评估失败可点开重试
+                  </p>
+                </div>
+              ) : null}
             </div>
             <div className="flex flex-wrap gap-2">
               {(overview.top5 || []).map((t: any, i: number) => (
@@ -789,7 +830,12 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
                       <div>
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-[14px] text-ink">{f.name}</span>
-                          <Badge tone={statusTone(f.status)}>{f.status_label || f.status}</Badge>
+                          <Badge
+                            tone={statusTone(f)}
+                            title={f.eval_detail || undefined}
+                          >
+                            {f.display_status_label || f.status_label || f.status}
+                          </Badge>
                           <Badge tone={originTone(f.origin || "manual")}>
                             {f.origin_label || f.origin}
                           </Badge>
@@ -798,6 +844,17 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
                         <p className="mt-1 text-[12px] text-muted truncate max-w-[320px]">
                           {f.formula || f.expression || "—"}
                         </p>
+                        {f.eval_detail &&
+                        (f.eval_coverage === "pending_data" || f.eval_coverage === "eval_failed") ? (
+                          <p
+                            className={[
+                              "mt-1 text-[11px] truncate max-w-[320px]",
+                              f.eval_coverage === "eval_failed" ? "text-up" : "text-warn",
+                            ].join(" ")}
+                          >
+                            {f.eval_detail}
+                          </p>
+                        ) : null}
                       </div>
                       <div className="text-right font-mono text-[12px] text-muted">
                         <div>|IC| {f.latest_abs_ic ?? "—"}</div>
@@ -837,6 +894,33 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
                   <Card className="p-4">
                     <h3 className="text-[13px] font-semibold text-ink">qlib 表达式</h3>
                     <p className="mt-2 font-mono text-[11px] text-ink break-all">{selected.formula}</p>
+                  </Card>
+                ) : null}
+                {selected.eval_coverage === "eval_failed" || selected.eval_coverage === "pending_data" ? (
+                  <Card className="p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-[13px] font-semibold text-ink">
+                          {selected.eval_coverage === "eval_failed" ? "评估失败" : "待数据"}
+                        </h3>
+                        <p
+                          className={[
+                            "mt-1 text-[12px]",
+                            selected.eval_coverage === "eval_failed" ? "text-up" : "text-warn",
+                          ].join(" ")}
+                        >
+                          {selected.eval_detail ||
+                            (selected.eval_coverage === "eval_failed"
+                              ? "评估运行失败"
+                              : "依赖数据未就绪")}
+                        </p>
+                      </div>
+                      {selected.eval_coverage === "eval_failed" ? (
+                        <Button size="sm" onClick={() => setReEvalOpen(true)}>
+                          重试评估
+                        </Button>
+                      ) : null}
+                    </div>
                   </Card>
                 ) : null}
                 <Card className="p-4">

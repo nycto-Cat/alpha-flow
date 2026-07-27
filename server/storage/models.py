@@ -422,8 +422,9 @@ class FactorEvaluation(Base):
     )
     start_date: Mapped[str] = mapped_column(String(16), nullable=False)
     end_date: Mapped[str] = mapped_column(String(16), nullable=False)
-    ic: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
-    icir: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    # Nullable: failed runs store ic/icir=NULL with meta.status='failed'
+    ic: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
+    icir: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
     ic_win_rate: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     layer_annual: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
     long_short_sharpe: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)

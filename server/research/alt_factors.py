@@ -500,6 +500,7 @@ async def ensure_alt_factors_seeded() -> dict[str, Any]:
 
     created = 0
     for fam, meta in ALT_FAMILIES.items():
+        pending = fam in _CF_FAMILIES or fam == "money_flow"
         for n in meta["windows"]:
             expr = f"Alt.{meta['op']}({n})"
             name = f"alt_{fam}_{n}"
@@ -509,6 +510,7 @@ async def ensure_alt_factors_seeded() -> dict[str, Any]:
                 formula=expr,
                 universe="CSI300",
                 origin=ORIGIN_ALT,
+                status=factor_svc.STATUS_PENDING_DATA if pending else None,
                 meta={
                     "origin": ORIGIN_ALT,
                     "rationale": meta["hypothesis"],
@@ -520,6 +522,17 @@ async def ensure_alt_factors_seeded() -> dict[str, Any]:
                     "family_label": meta["label"],
                     "reverse": bool(meta.get("reverse")),
                     "expected_sign": meta.get("expected_sign"),
+                    **(
+                        {
+                            "pending_reason": (
+                                "缺 capital_flows 数据"
+                                if fam in _CF_FAMILIES
+                                else "money_flow 源接口不可达"
+                            )
+                        }
+                        if pending
+                        else {}
+                    ),
                 },
             )
             created += 1

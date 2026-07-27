@@ -282,9 +282,15 @@ async def job_factor_eval(job_id: str, **_kw: Any) -> dict[str, Any]:
     result = await run_factor_eval_job()
     n = int(result.get("evaluations_written") or 0)
     win = result.get("window") or {}
+    promote = result.get("promote") or {}
+    pending_lines = result.get("pending_data_summary") or []
+    pending_txt = ("；".join(pending_lines[:6]) if pending_lines else "无")
     body = (
-        f"【因子评估】本批处理 {result.get('processed')} 个因子，"
+        f"【因子评估】本批处理 {result.get('processed')} 个因子"
+        f"（其中从未评估 {result.get('never_evaluated_selected', 0)}），"
         f"写入 {n} 条 factor_evaluation（按 family 分批，batch={result.get('batch_size')}）。"
+        f"待数据转正 {promote.get('promoted', 0)} 个。"
+        f"仍待数据：{pending_txt}。"
         f"评估窗口 {result.get('start_date')}→{result.get('end_date')}"
         f"（来源={win.get('source', 'pg_settings')}）。"
         f"链路：qlib 表达式 → 三段 IC/ICIR/分层。"
