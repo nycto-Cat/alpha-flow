@@ -56,9 +56,13 @@ PLAN_JSON_HINT = """只输出 JSON：
 资金流/选股类意图（无明确个股代码时）：
 - 禁止先对单只默认股票调用 query_capital_flow/query_quote；
 - 必须首选全市场工具：capital_flow_rank（资金流入排行）、rank_by_composite（因子打分排行）、screen_stocks（字段筛选）；
-- 复合条件（资金流入+因子上涨）应拆两步：capital_flow_rank 取流入候选 + rank_by_composite 因子排序，取交集输出。
+- 复合选股（资金流入+因子上涨）标准流程：
+  1. capital_flow_rank(scope=stock, days=5, top_n=50) 取资金流入个股榜——禁止用 query_capital_flow 单票查询代替排行；
+  2. rank_by_composite(top_n=50) 取因子打分榜；
+  3. 两榜按 symbol 取交集，交集内按因子分排序输出，并标注各股资金净流入与口径。
 引用资金流数据必须保留工具返回的口径标注（真实|量价估算）。禁止仅用 query_quote 回答资金流向类问题。
 用户给出的股价/市值/PE 硬约束必须写入工具参数做 SQL 过滤，禁止只靠模型脑内过滤。
+选股列表最多输出 10 条、每条单行（含代码/名称/行业/价格/得分/净流入/口径）。
 示例中的代码仅为格式演示，arguments.symbol 必须取用户问题中的实际标的；无明确标的时禁止虚构代码填充。
 无明确个股代码时，禁止默认只查任一固定股票。
 """ + TOOL_NAME_HARD_RULE
@@ -621,7 +625,7 @@ def _capital_flow_default_plan(task: str) -> list[OrchStep] | None:
     ) or bool(intent and intent.get("need_rank"))
     # 「资金流入 + 选股/股价约束」→ stock-scope rank（禁止默认单票 query_*）
     if stock_pick and flow_hint:
-        args: dict[str, Any] = {"scope": "stock", "days": days, "top_n": 20}
+        args: dict[str, Any] = {"scope": "stock", "days": days, "top_n": 50}
         for k in ("price_min", "price_max", "market_cap_min", "market_cap_max", "pe_max"):
             if k in constraints:
                 args[k] = constraints[k]
@@ -654,10 +658,21 @@ def _capital_flow_default_plan(task: str) -> list[OrchStep] | None:
                 "多因子复合打分排行",
                 "data_analyst",
                 "rank_by_composite",
-                {"top_n": 30},
+                {"top_n": 50},
             )
         )
         sid += 1
+        if sid <= 6:
+            steps.append(
+                OrchStep(
+                    sid,
+                    "两榜按 symbol 取交集（按因子分排序，标注净流入与口径）",
+                    "strategy_manager",
+                    None,
+                    {},
+                )
+            )
+            sid += 1
     if intent and intent.get("need_rotation"):
         steps.append(
             OrchStep(
@@ -1369,7 +1384,35 @@ async def run_orchestrator(
                         provider, role, task, step, result, abort_event
                     )
             else:
-                summary_text = f"{role.name}完成步骤「{step.title}」（无工具）。"
+                # Deterministic intersection for composite CF ∩ factor plans
+                if "交集" in (step.title or ""):
+                    inter = _build_flow_composite_intersection(tool_results)
+                    tool_results.append(inter)
+                    call_id = f"{role.id}-{step.id}-{uuid4().hex[:8]}"
+                    yield se.tool_call_event(
+                        sid,
+                        role=role.id,
+                        call_id=call_id,
+                        name="intersect_flow_composite",
+                        arguments={},
+                    )
+                    yield se.tool_result_event(
+                        sid,
+                        role=role.id,
+                        call_id=call_id,
+                        name="intersect_flow_composite",
+                        summary=inter.summary,
+                        source=inter.source,
+                        data_asof=(
+                            inter.data_asof.isoformat()
+                            if inter.data_asof
+                            else datetime.now(timezone.utc).isoformat()
+                        ),
+                        ok=is_successful_tool_result(inter),
+                    )
+                    summary_text = inter.summary
+                else:
+                    summary_text = f"{role.name}完成步骤「{step.title}」（无工具）。"
 
             if summary_text:
                 async for ev in _stream_text(sid, role.id, summary_text + "\n"):
@@ -1732,12 +1775,15 @@ async def _compose_draft(
                         f"用户任务：{task}\n\n专家摘要：\n{experts}\n\n工具摘要：\n{tool_blob}\n\n"
                         "请汇总研究结论。数字必须来自工具摘要；禁止荐股违规措辞；"
                         "研究辅助定位。"
+                        "选股列表最多 10 条、每条单行（代码/名称/行业/价格/因子得分/净流入/口径）；"
+                        "因子得分为 z 量纲小数，禁止改写成 0-100 伪评分。"
+                        "若有资金流入∩因子打分交集结果，优先据此输出。"
                         + extra
                     ),
                 },
             ],
             temperature=0.2,
-            max_tokens=1200,
+            max_tokens=2048,
             prefer_content=False,
         )
         draft = text.strip()
@@ -1809,7 +1855,7 @@ async def _rewrite_draft(
                 },
             ],
             temperature=0.1,
-            max_tokens=1200,
+            max_tokens=2048,
             prefer_content=False,
         )
         out = text.strip() or previous
@@ -1822,6 +1868,91 @@ async def _rewrite_draft(
                 # Strip bare 32-hex tokens so rewrite can recover without LLM
                 out = re.sub(r"\b[0-9a-fA-F]{32}\b", "", out)
     return out
+
+
+def _build_flow_composite_intersection(tool_results: list[ToolResult]) -> ToolResult:
+    """Intersect capital_flow_rank(stock) ∩ rank_by_composite by symbol; sort by factor score."""
+    flow_map: dict[str, dict[str, Any]] = {}
+    score_map: dict[str, dict[str, Any]] = {}
+    flow_asof = None
+    for tr in tool_results:
+        data = tr.data if isinstance(tr.data, dict) else {}
+        src = str(tr.source or "")
+        if "capital_flow_rank" in src or data.get("scope") == "stock":
+            items = data.get("top") or data.get("items") or []
+            if isinstance(items, list) and items and "net_inflow" in (items[0] or {}):
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    sym = str(it.get("scope_key") or it.get("symbol") or "").strip()
+                    if re.fullmatch(r"\d{6}", sym):
+                        flow_map[sym] = it
+                flow_asof = tr.data_asof or flow_asof
+        if "rank_by_composite" in src or (data.get("long") is not None and "factors_used" in data):
+            for it in list(data.get("long") or []) + list(data.get("short") or []):
+                if not isinstance(it, dict):
+                    continue
+                sym = str(it.get("symbol") or "").strip()
+                m = re.search(r"(\d{6})", sym)
+                if m:
+                    score_map[m.group(1)] = it
+
+    common = sorted(
+        set(flow_map) & set(score_map),
+        key=lambda s: float(score_map[s].get("score") or 0),
+        reverse=True,
+    )
+    rows: list[dict[str, Any]] = []
+    for sym in common[:50]:
+        f = flow_map[sym]
+        c = score_map[sym]
+        net = float(f.get("net_inflow") or 0)
+        rows.append(
+            {
+                "symbol": sym,
+                "name": c.get("name") or f.get("name"),
+                "industry": c.get("industry"),
+                "latest_close": c.get("latest_close") if c.get("latest_close") is not None else c.get("last"),
+                "snapshot_time": c.get("snapshot_time"),
+                "score": c.get("score"),
+                "rank": c.get("rank"),
+                "net_inflow": net,
+                "net_inflow_yi": round(net / 1e8, 4),
+                "method_label": f.get("method_label"),
+                "has_estimate": f.get("has_estimate"),
+                "side": c.get("side") or "long",
+            }
+        )
+    head = "、".join(
+        f"{r['symbol']}({r.get('name') or ''},分={r.get('score')},净流入={r.get('net_inflow_yi')}亿/{r.get('method_label') or '—'})"
+        for r in rows[:5]
+    )
+    note = (
+        f"资金流入∩因子打分交集 {len(rows)} 只"
+        + (f"；前五：{head}" if head else "；无交集")
+        + "。按因子分降序；得分均为 z 量纲，勿改写成 0-100。"
+    )
+    if not flow_map:
+        note = "资金流榜为空或缺失，无法做交集；请检查 capital_flows 采集/回填。" + (
+            f" 因子榜仍有 {len(score_map)} 只可单独参考。" if score_map else ""
+        )
+    elif not score_map:
+        note = "因子打分榜为空或已跳过，无法做交集；请检查 qlib/有效因子。" + (
+            f" 资金流入榜仍有 {len(flow_map)} 只可单独参考。" if flow_map else ""
+        )
+    return ToolResult(
+        data={
+            "ok": True,
+            "kind": "flow_composite_intersection",
+            "count": len(rows),
+            "items": rows,
+            "flow_count": len(flow_map),
+            "composite_count": len(score_map),
+        },
+        summary=note,
+        source="alphaflow.intersect.flow_composite",
+        data_asof=flow_asof or datetime.now(timezone.utc),
+    )
 
 
 def _deterministic_draft(task: str, tool_results: list[ToolResult]) -> str:

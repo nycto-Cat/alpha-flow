@@ -150,18 +150,21 @@ class TestCapitalFlowStockPlan(unittest.TestCase):
 
     def test_composite_starts_with_rank_then_factor(self) -> None:
         from server.core.orchestrator import (
-            OrchStep,
             _default_plan,
             _plan_covers_capital_flow,
             _plan_has_default_single_stock,
         )
 
         plan = _default_plan(self.TASK)
-        self.assertGreaterEqual(len(plan), 2)
+        self.assertGreaterEqual(len(plan), 3)
         self.assertEqual(plan[0].tool, "capital_flow_rank")
         self.assertEqual(plan[0].arguments.get("scope"), "stock")
+        self.assertEqual(plan[0].arguments.get("top_n"), 50)
         self.assertEqual(plan[1].tool, "rank_by_composite")
-        tools = {s.tool for s in plan}
+        self.assertEqual(plan[1].arguments.get("top_n"), 50)
+        self.assertIsNone(plan[2].tool)
+        self.assertIn("交集", plan[2].title)
+        tools = {s.tool for s in plan if s.tool}
         self.assertNotIn("query_quote", tools)
         self.assertNotIn("query_capital_flow", tools)
         self.assertFalse(_plan_has_default_single_stock(plan, self.TASK))

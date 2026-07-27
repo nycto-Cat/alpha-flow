@@ -542,9 +542,11 @@ def check_numbers(
     settings = get_settings()
     if not settings.number_check_enabled:
         return []
-    allowed = allowed_number_set(tool_results, task_text=task_text)
     issues: list[GateIssue] = []
-    for raw in extract_numbers(text):
+    issues.extend(check_labeled_numbers(text, tool_results))
+    allowed = allowed_number_set(tool_results, task_text=task_text)
+    masked = _mask_labeled_number_spans(text)
+    for raw in extract_numbers(masked):
         variants = {
             raw,
             raw.replace(",", ""),
@@ -565,6 +567,98 @@ def check_numbers(
                 )
             )
     return issues
+
+
+# Labeled numeric claims → must match specific ToolResult.data fields (not any number).
+_LABELED_FIELD_SPECS: list[tuple[re.Pattern[str], tuple[str, ...], str]] = [
+    (
+        re.compile(r"(?:综合|因子)?(?:得分|评分)\s*[:：]?\s*([-+]?\d+(?:\.\d+)?)"),
+        ("score",),
+        "得分数值与工具返回的 score 字段不符，疑似张冠李戴",
+    ),
+    (
+        re.compile(r"(?:最新价|现价|价格|股价)\s*[:：]?\s*([-+]?\d+(?:\.\d+)?)"),
+        ("latest_close", "last", "latest"),
+        "价格数值与工具返回的最新价字段不符，疑似张冠李戴",
+    ),
+    (
+        re.compile(r"(?:总)?市值\s*[:：]?\s*([-+]?\d+(?:\.\d+)?)\s*亿?"),
+        ("total_market_cap_yi", "total_market_cap"),
+        "市值数值与工具返回的市值字段不符，疑似张冠李戴",
+    ),
+    (
+        re.compile(r"(?:PE|pe|市盈率)\s*[:：]?\s*([-+]?\d+(?:\.\d+)?)"),
+        ("pe",),
+        "PE 数值与工具返回的 pe 字段不符，疑似张冠李戴",
+    ),
+]
+
+
+def _collect_field_floats(
+    tool_results: list[ToolResult],
+    field_names: tuple[str, ...],
+) -> list[float]:
+    names = set(field_names)
+    found: list[float] = []
+
+    def walk(obj: Any, *, depth: int = 0) -> None:
+        if depth > 8:
+            return
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k in names and isinstance(v, int | float) and not isinstance(v, bool):
+                    found.append(float(v))
+                    # Also accept 亿 when storing yuan for market cap
+                    if k == "total_market_cap" and abs(float(v)) >= 1e6:
+                        found.append(round(float(v) / 1e8, 4))
+                else:
+                    walk(v, depth=depth + 1)
+        elif isinstance(obj, list | tuple):
+            for x in list(obj)[:80]:
+                walk(x, depth=depth + 1)
+
+    for tr in tool_results:
+        walk(tr.data)
+    return found
+
+
+def _approx_in(value: float, candidates: list[float], *, tol: float = 0.01) -> bool:
+    return any(abs(value - c) <= tol for c in candidates)
+
+
+def check_labeled_numbers(text: str, tool_results: list[ToolResult]) -> list[GateIssue]:
+    """Field-level check: labeled claims must match the corresponding tool field."""
+    issues: list[GateIssue] = []
+    seen: set[tuple[str, str]] = set()
+    for pat, fields, msg in _LABELED_FIELD_SPECS:
+        allowed = _collect_field_floats(tool_results, fields)
+        for m in pat.finditer(text or ""):
+            raw = m.group(1)
+            key = (fields[0], raw)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                val = float(raw)
+            except ValueError:
+                continue
+            if not allowed or not _approx_in(val, allowed, tol=0.01):
+                issues.append(
+                    GateIssue(
+                        code="number_check",
+                        message=f"{msg}（声明 `{raw}`，字段 {fields[0]}）",
+                        severity="veto",
+                    )
+                )
+    return issues
+
+
+def _mask_labeled_number_spans(text: str) -> str:
+    """Remove labeled numeric spans so generic number_check does not double-count them."""
+    t = text or ""
+    for pat, _fields, _msg in _LABELED_FIELD_SPECS:
+        t = pat.sub(" ", t)
+    return t
 
 
 def check_freshness(

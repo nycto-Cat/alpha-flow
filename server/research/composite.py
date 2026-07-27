@@ -102,8 +102,15 @@ def enrich_prediction_market_fields(
             bucket = out.setdefault(code, {})
             if r.name:
                 bucket["name"] = str(r.name).strip()
+            if r.industry:
+                bucket["industry"] = str(r.industry).strip()
             if r.latest is not None:
-                bucket["last"] = round(float(r.latest), 4)
+                close = round(float(r.latest), 4)
+                bucket["last"] = close
+                bucket["latest_close"] = close
+            bucket["snapshot_time"] = (
+                r.snapshot_time.isoformat() if r.snapshot_time else None
+            )
 
         for code in codes:
             closes = (
@@ -123,6 +130,13 @@ def enrich_prediction_market_fields(
                 out[code]["support_ma5"] = round(sum(vals) / len(vals), 4)
                 if out[code].get("last") is None:
                     out[code]["last"] = round(vals[0], 4)
+                    out[code]["latest_close"] = round(vals[0], 4)
+            # Ensure keys exist even when snapshot row missing (null as-is)
+            bucket = out.setdefault(code, {})
+            bucket.setdefault("name", None)
+            bucket.setdefault("industry", None)
+            bucket.setdefault("latest_close", bucket.get("last"))
+            bucket.setdefault("snapshot_time", None)
 
     # Fill names missing from snapshots via registry (optional; never block enrich)
     missing = [c for c in codes if not (out.get(c) or {}).get("name")]
@@ -146,8 +160,11 @@ def _attach_market_fields(items: list[dict[str, Any]], market: dict[str, dict[st
         if code:
             it["symbol"] = code
         m = market.get(code) or {}
-        if m.get("name"):
-            it["name"] = m["name"]
+        # Always expose snapshot-joined fields (null when missing)
+        it["name"] = m.get("name")
+        it["industry"] = m.get("industry")
+        it["latest_close"] = m.get("latest_close") if m.get("latest_close") is not None else m.get("last")
+        it["snapshot_time"] = m.get("snapshot_time")
         if m.get("last") is not None:
             it["last"] = m["last"]
         if m.get("support_ma5") is not None:
