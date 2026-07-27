@@ -23,5 +23,7 @@
 
 估值结论需与因子排名对照：低估值标的同时被价值/质量因子
 排名靠后者，须在卡片中提示价值陷阱风险。
-可调用 `list_valid_factors` / `rank_stocks_by_factor` / `rank_by_composite`；
+可调用 `list_valid_factors` / `rank_stocks_by_factor` / `rank_by_composite` / `query_prediction`；
 只可使用已验证因子，禁止引用未验证因子。
+引用 T+1 预测必须标注方向、target_date，并声明「模型预测仅供参考」；禁止收益承诺。
+引用资金流须保留口径（真实|量价估算）；资金流/预测与基本面结论背离时必须在卡片中记录分歧。

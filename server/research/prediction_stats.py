@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -48,7 +49,6 @@ async def _hs300_ret(db: Any, d0: date, d1: date) -> float | None:
 
 
 async def latest_predictions(*, limit: int = 40) -> dict[str, Any]:
-    import asyncio
     import logging
 
     from server.research.composite import _to_a_code, enrich_prediction_market_fields
@@ -134,6 +134,203 @@ async def latest_predictions(*, limit: int = 40) -> dict[str, Any]:
         "target_date": target,
         "count": len(items),
         "disclaimer": "模型预测仅供参考，不构成投资建议。",
+    }
+
+
+def _review_label(rr: dict[str, Any] | None) -> str:
+    if not rr:
+        return "待回检"
+    hit = rr.get("hit")
+    if hit is True:
+        return "命中"
+    if hit is False:
+        return "未中"
+    return "待回检"
+
+
+def _side_label(side: Any, view: Any = None) -> str:
+    s = str(side or "").lower()
+    if s == "long" or str(view or "") == "看多":
+        return "看多"
+    if s == "short" or str(view or "") == "看空":
+        return "看空"
+    return str(view or side or "")
+
+
+async def prediction_for_symbol(
+    symbol: str | None = None,
+    *,
+    days: int = 10,
+) -> dict[str, Any]:
+    """Latest T+1 prediction + recent track record for one symbol.
+
+    Reuses analysis_cards meta.kind=t1_prediction (same pool as latest_predictions).
+    Without symbol, returns the latest prediction board (no per-symbol track record).
+    """
+    from server.research.composite import _to_a_code, enrich_prediction_market_fields
+
+    days = max(1, min(int(days or 10), 60))
+    disclaimer = "模型预测仅供参考，不代表收益承诺。"
+    code = _to_a_code(str(symbol or "").strip()) if symbol else ""
+    if symbol and not code:
+        return {
+            "ok": False,
+            "error": "invalid_symbol",
+            "symbol": symbol,
+            "latest": None,
+            "history": [],
+            "hit_rate": None,
+            "count": 0,
+            "disclaimer": disclaimer,
+        }
+
+    if not code:
+        board = await latest_predictions(limit=40)
+        return {
+            "ok": True,
+            "symbol": None,
+            "latest": None,
+            "board": board,
+            "history": [],
+            "hit_rate": None,
+            "judged": 0,
+            "hits": 0,
+            "count": int(board.get("count") or 0),
+            "prediction_date": board.get("prediction_date"),
+            "target_date": board.get("target_date"),
+            "message": "未指定 symbol，已返回最新交易日预测榜；单票战绩请传 symbol。",
+            "disclaimer": disclaimer,
+        }
+
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(select(AnalysisCard).order_by(AnalysisCard.created_at.desc()).limit(3000))
+        ).scalars().all()
+
+    pred_rows = [
+        r
+        for r in rows
+        if (r.meta or {}).get("kind") == PRED_KIND
+        and _to_a_code(str(r.symbol or "")) == code
+    ]
+
+    if not pred_rows:
+        return {
+            "ok": True,
+            "symbol": code,
+            "latest": None,
+            "history": [],
+            "hit_rate": None,
+            "judged": 0,
+            "hits": 0,
+            "count": 0,
+            "message": f"标的 {code} 暂无 T+1 预测卡片",
+            "disclaimer": disclaimer,
+        }
+
+    # Prefer last `days` distinct prediction dates
+    by_day: dict[str, list[Any]] = {}
+    for r in pred_rows:
+        key = str((r.meta or {}).get("prediction_date") or "")[:10]
+        if key:
+            by_day.setdefault(key, []).append(r)
+    keep_days = sorted(by_day.keys())[-days:]
+    history: list[dict[str, Any]] = []
+    for day in reversed(keep_days):
+        for r in by_day[day]:
+            meta = dict(r.meta or {})
+            rr = r.review_result if isinstance(r.review_result, dict) else None
+            side = meta.get("side")
+            view = r.view
+            history.append(
+                {
+                    "id": r.id,
+                    "symbol": code,
+                    "prediction_date": meta.get("prediction_date"),
+                    "target_date": meta.get("target_date"),
+                    "side": side,
+                    "side_label": _side_label(side, view),
+                    "view": view,
+                    "score": meta.get("score"),
+                    "rank": meta.get("rank"),
+                    "hit": rr.get("hit") if rr else None,
+                    "verdict": rr.get("verdict") if rr else None,
+                    "result_label": _review_label(rr),
+                    "confidence": r.confidence,
+                }
+            )
+
+    latest_day = max(
+        (_to_date((r.meta or {}).get("prediction_date")) or r.created_at.date() for r in pred_rows),
+        default=None,
+    )
+    latest_card = None
+    for r in pred_rows:
+        pd = _to_date((r.meta or {}).get("prediction_date"))
+        if latest_day and pd == latest_day:
+            latest_card = r
+            break
+    if latest_card is None:
+        latest_card = pred_rows[0]
+
+    meta = dict(latest_card.meta or {})
+    contribs = meta.get("contributions") or []
+    side = meta.get("side")
+    view = latest_card.view
+    latest = {
+        "id": latest_card.id,
+        "symbol": code,
+        "name": meta.get("name"),
+        "prediction_date": meta.get("prediction_date"),
+        "target_date": meta.get("target_date"),
+        "side": side,
+        "side_label": _side_label(side, view),
+        "view": view,
+        "score": meta.get("score"),
+        "rank": meta.get("rank"),
+        "confidence": latest_card.confidence,
+        "confidence_note": meta.get("confidence_note"),
+        "factor_count": len(contribs) if isinstance(contribs, list) and contribs else None,
+        "mean_abs_icir": meta.get("mean_abs_icir"),
+        "contributions": contribs,
+        "last": meta.get("last"),
+        "support_ma5": meta.get("support_ma5"),
+    }
+
+    try:
+        as_of = _to_date(latest.get("prediction_date"))
+
+        def _enrich() -> dict[str, dict[str, Any]]:
+            return enrich_prediction_market_fields([code], as_of=as_of)
+
+        market = await asyncio.to_thread(_enrich)
+        m = market.get(code) or {}
+        if m.get("name"):
+            latest["name"] = m["name"]
+        if m.get("last") is not None:
+            latest["last"] = m["last"]
+        if m.get("support_ma5") is not None:
+            latest["support_ma5"] = m["support_ma5"]
+    except Exception:  # noqa: BLE001
+        pass
+
+    judged = [h for h in history if h.get("hit") in (True, False)]
+    hits = sum(1 for h in judged if h.get("hit") is True)
+    hit_rate = (hits / len(judged)) if judged else None
+
+    return {
+        "ok": True,
+        "symbol": code,
+        "latest": latest,
+        "history": history,
+        "hit_rate": round(hit_rate, 4) if hit_rate is not None else None,
+        "judged": len(judged),
+        "hits": hits,
+        "count": len(history),
+        "prediction_date": latest.get("prediction_date"),
+        "target_date": latest.get("target_date"),
+        "disclaimer": disclaimer,
     }
 
 

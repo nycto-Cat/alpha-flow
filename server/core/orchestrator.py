@@ -58,11 +58,17 @@ PLAN_JSON_HINT = """只输出 JSON：
 - 必须首选全市场工具：capital_flow_rank（资金流入排行）、rank_by_composite（因子打分排行）、screen_stocks（字段筛选）；
 - 复合选股（资金流入+因子上涨）标准流程：
   1. capital_flow_rank(scope=stock, days=5, top_n=50) 取资金流入个股榜——禁止用 query_capital_flow 单票查询代替排行；
-  2. rank_by_composite(top_n=50) 取因子打分榜；
-  3. 两榜按 symbol 取交集，交集内按因子分排序输出，并标注各股资金净流入与口径。
+  2. rank_by_composite(top_n=50, date=与资金流同一交易日) 取因子打分榜；
+  3. intersect_rankings（同参数）服务端求交——禁止在文本中推断交集数量；缺明细只能写「无法计算（缺少X明细）」。
+  两榜 end/date 必须同一交易日，否则计划校验打回。
+集合运算（交集/并集/差集）禁止在文本中推断，必须调用 intersect_rankings。
+禁止建议用户「再次调用」某工具；缺数据由系统 goal-coverage 自动重规划/补跑。
 引用资金流数据必须保留工具返回的口径标注（真实|量价估算）。禁止仅用 query_quote 回答资金流向类问题。
 用户给出的股价/市值/PE 硬约束必须写入工具参数做 SQL 过滤，禁止只靠模型脑内过滤。
-选股列表最多输出 10 条、每条单行（含代码/名称/行业/价格/得分/净流入/口径）。
+选股列表最多输出 10 条、每条单行（含代码/名称/行业/价格/得分/净流入/口径）；引用两榜时必须标注各自截至日期。
+个股深度分析（「分析一下 XXX / 深度分析某代码」）必须包含：
+  query_capital_flow(scope=stock, key=代码, days=10) 与 query_prediction(symbol=代码)；
+  最终结论须说明资金流与模型预测相对技术面/基本面是共振还是背离。
 示例中的代码仅为格式演示，arguments.symbol 必须取用户问题中的实际标的；无明确标的时禁止虚构代码填充。
 无明确个股代码时，禁止默认只查任一固定股票。
 """ + TOOL_NAME_HARD_RULE
@@ -411,6 +417,7 @@ def _plan_covers_index_theme(steps: list[OrchStep], task: str) -> bool:
 _CF_TOOLS = frozenset(
     {
         "capital_flow_rank",
+        "intersect_rankings",
         "market_capital_trend",
         "capital_rotation",
         "query_capital_flow",
@@ -604,6 +611,8 @@ def _plan_covers_capital_flow(steps: list[OrchStep], task: str) -> bool:
             return False
         if factor_pick and intent and "rank_by_composite" not in tools and "rank_stocks_by_factor" not in tools:
             return False
+        if factor_pick and intent and "intersect_rankings" not in tools:
+            return False
     return True
 
 
@@ -650,7 +659,7 @@ def _capital_flow_default_plan(task: str) -> list[OrchStep] | None:
             )
         )
         sid += 1
-    # 复合：资金流入候选 ∩ 因子排序
+    # 复合：资金流入候选 ∩ 因子排序（代码层 intersect_rankings）
     if stock_pick and factor_pick and sid <= 6:
         steps.append(
             OrchStep(
@@ -663,13 +672,22 @@ def _capital_flow_default_plan(task: str) -> list[OrchStep] | None:
         )
         sid += 1
         if sid <= 6:
+            inter_args: dict[str, Any] = {
+                "flow_scope": "stock",
+                "flow_days": days,
+                "flow_top_n": 50,
+                "composite_top_n": 50,
+            }
+            for k in ("price_min", "price_max", "market_cap_min", "market_cap_max", "pe_max"):
+                if k in constraints:
+                    inter_args[k] = constraints[k]
             steps.append(
                 OrchStep(
                     sid,
-                    "两榜按 symbol 取交集（按因子分排序，标注净流入与口径）",
-                    "strategy_manager",
-                    None,
-                    {},
+                    "intersect_rankings 求交（禁止文本臆断）",
+                    "data_analyst",
+                    "intersect_rankings",
+                    inter_args,
                 )
             )
             sid += 1
@@ -1100,6 +1118,20 @@ def _default_plan(task: str) -> list[OrchStep]:
         OrchStep(1, "拉取实时行情", "data_analyst", "query_quote", {"symbol": symbol}),
         OrchStep(2, "MACD 技术指标", "technical_analyst", "calc_macd", {"symbol": symbol}),
         OrchStep(3, "财务快照", "fundamental_researcher", "query_financials", {"symbol": symbol}),
+        OrchStep(
+            4,
+            "资金流入流出近况",
+            "data_analyst",
+            "query_capital_flow",
+            {"scope": "stock", "key": symbol, "days": 10},
+        ),
+        OrchStep(
+            5,
+            "T+1 模型预测",
+            "data_analyst",
+            "query_prediction",
+            {"symbol": symbol, "days": 10},
+        ),
     ]
 
 
@@ -1384,35 +1416,7 @@ async def run_orchestrator(
                         provider, role, task, step, result, abort_event
                     )
             else:
-                # Deterministic intersection for composite CF ∩ factor plans
-                if "交集" in (step.title or ""):
-                    inter = _build_flow_composite_intersection(tool_results)
-                    tool_results.append(inter)
-                    call_id = f"{role.id}-{step.id}-{uuid4().hex[:8]}"
-                    yield se.tool_call_event(
-                        sid,
-                        role=role.id,
-                        call_id=call_id,
-                        name="intersect_flow_composite",
-                        arguments={},
-                    )
-                    yield se.tool_result_event(
-                        sid,
-                        role=role.id,
-                        call_id=call_id,
-                        name="intersect_flow_composite",
-                        summary=inter.summary,
-                        source=inter.source,
-                        data_asof=(
-                            inter.data_asof.isoformat()
-                            if inter.data_asof
-                            else datetime.now(timezone.utc).isoformat()
-                        ),
-                        ok=is_successful_tool_result(inter),
-                    )
-                    summary_text = inter.summary
-                else:
-                    summary_text = f"{role.name}完成步骤「{step.title}」（无工具）。"
+                summary_text = f"{role.name}完成步骤「{step.title}」（无工具）。"
 
             if summary_text:
                 async for ev in _stream_text(sid, role.id, summary_text + "\n"):
@@ -1421,6 +1425,63 @@ async def run_orchestrator(
                     yield ev
             expert_summaries.append({"role": role.id, "name": role.name, "summary": summary_text})
             yield se.role_end(sid, role.id)
+
+        # ---- Goal coverage: auto-run intersect_rankings once if composite pick gap ----
+        if (
+            _is_stock_pick_without_symbol(task)
+            and _has_factor_pick_intent(task)
+            and ("资金" in task or "流入" in task)
+        ):
+            has_inter = any(
+                "intersect_rankings" in str(tr.source or "")
+                and isinstance(tr.data, dict)
+                and tr.data.get("kind") == "flow_composite_intersection"
+                for tr in tool_results
+            )
+            if not has_inter:
+                cons = extract_user_constraints(task)
+                days = _parse_capital_flow_days(task)
+                inter_args: dict[str, Any] = {
+                    "flow_scope": "stock",
+                    "flow_days": days,
+                    "flow_top_n": 50,
+                    "composite_top_n": 50,
+                }
+                for k in ("price_min", "price_max", "market_cap_min", "market_cap_max", "pe_max"):
+                    if k in cons:
+                        inter_args[k] = cons[k]
+                # Prefer flow data_asof from prior capital_flow_rank for date alignment
+                for tr in tool_results:
+                    if "capital_flow_rank" in str(tr.source or "") and isinstance(tr.data, dict):
+                        asof = tr.data.get("data_asof") or tr.data.get("end")
+                        if asof:
+                            inter_args["composite_date"] = str(asof)[:10]
+                        break
+                yield se.role_start(sid, sm.id, role_name=sm.name)
+                tip = "（goal-coverage：自动补跑 intersect_rankings，无需用户再次调用）\n"
+                async for ev in _stream_text(sid, sm.id, tip, phase="plan"):
+                    yield ev
+                call_id = f"{sm.id}-coverage-{uuid4().hex[:8]}"
+                yield se.tool_call_event(
+                    sid,
+                    role=sm.id,
+                    call_id=call_id,
+                    name="intersect_rankings",
+                    arguments=inter_args,
+                )
+                coverage_tr = await asyncio.to_thread(run_tool, "intersect_rankings", inter_args)
+                tool_results.append(coverage_tr)
+                yield se.tool_result_event(
+                    sid,
+                    role=sm.id,
+                    call_id=call_id,
+                    name="intersect_rankings",
+                    summary=coverage_tr.summary,
+                    source=coverage_tr.source,
+                    data_asof=coverage_tr.data_asof.isoformat(),
+                    ok=is_successful_tool_result(coverage_tr),
+                )
+                yield se.role_end(sid, sm.id)
 
         # ---- Zero-data circuit breaker: no successful tools → abort before draft ----
         data_steps = [s for s in steps if s.tool]
@@ -1777,7 +1838,11 @@ async def _compose_draft(
                         "研究辅助定位。"
                         "选股列表最多 10 条、每条单行（代码/名称/行业/价格/因子得分/净流入/口径）；"
                         "因子得分为 z 量纲小数，禁止改写成 0-100 伪评分。"
-                        "若有资金流入∩因子打分交集结果，优先据此输出。"
+                        "集合运算必须引用 intersect_rankings 结果；若返回无法计算（缺少X明细），"
+                        "禁止写交集数量（含 0 只）。"
+                        "引用资金流/因子两榜时必须标注各自截至日期。"
+                        "禁止建议用户再次调用任何工具；缺数据只陈述事实与采集/回填建议。"
+                        "若有 intersect_rankings 结果，优先据此输出。"
                         + extra
                     ),
                 },
@@ -1871,87 +1936,37 @@ async def _rewrite_draft(
 
 
 def _build_flow_composite_intersection(tool_results: list[ToolResult]) -> ToolResult:
-    """Intersect capital_flow_rank(stock) ∩ rank_by_composite by symbol; sort by factor score."""
-    flow_map: dict[str, dict[str, Any]] = {}
-    score_map: dict[str, dict[str, Any]] = {}
+    """Legacy helper: build intersection from already-fetched tool results."""
+    from server.research import rank_intersect as ri
+
+    flow_data: dict[str, Any] | None = None
+    comp_data: dict[str, Any] | None = None
     flow_asof = None
     for tr in tool_results:
         data = tr.data if isinstance(tr.data, dict) else {}
         src = str(tr.source or "")
-        if "capital_flow_rank" in src or data.get("scope") == "stock":
+        if "capital_flow_rank" in src or (
+            data.get("scope") == "stock" and (data.get("top") or data.get("items"))
+        ):
             items = data.get("top") or data.get("items") or []
             if isinstance(items, list) and items and "net_inflow" in (items[0] or {}):
-                for it in items:
-                    if not isinstance(it, dict):
-                        continue
-                    sym = str(it.get("scope_key") or it.get("symbol") or "").strip()
-                    if re.fullmatch(r"\d{6}", sym):
-                        flow_map[sym] = it
-                flow_asof = tr.data_asof or flow_asof
-        if "rank_by_composite" in src or (data.get("long") is not None and "factors_used" in data):
-            for it in list(data.get("long") or []) + list(data.get("short") or []):
-                if not isinstance(it, dict):
-                    continue
-                sym = str(it.get("symbol") or "").strip()
-                m = re.search(r"(\d{6})", sym)
-                if m:
-                    score_map[m.group(1)] = it
-
-    common = sorted(
-        set(flow_map) & set(score_map),
-        key=lambda s: float(score_map[s].get("score") or 0),
-        reverse=True,
+                flow_data = data
+                flow_asof = data.get("data_asof") or data.get("end")
+        if "rank_by_composite" in src or (
+            data.get("long") is not None and "factors_used" in data
+        ):
+            comp_data = data
+    payload = ri.compute_flow_composite_intersection(
+        flow_data,
+        comp_data,
+        flow_asof=str(flow_asof) if flow_asof else None,
+        composite_asof=str((comp_data or {}).get("date") or "") or None,
     )
-    rows: list[dict[str, Any]] = []
-    for sym in common[:50]:
-        f = flow_map[sym]
-        c = score_map[sym]
-        net = float(f.get("net_inflow") or 0)
-        rows.append(
-            {
-                "symbol": sym,
-                "name": c.get("name") or f.get("name"),
-                "industry": c.get("industry"),
-                "latest_close": c.get("latest_close") if c.get("latest_close") is not None else c.get("last"),
-                "snapshot_time": c.get("snapshot_time"),
-                "score": c.get("score"),
-                "rank": c.get("rank"),
-                "net_inflow": net,
-                "net_inflow_yi": round(net / 1e8, 4),
-                "method_label": f.get("method_label"),
-                "has_estimate": f.get("has_estimate"),
-                "side": c.get("side") or "long",
-            }
-        )
-    head = "、".join(
-        f"{r['symbol']}({r.get('name') or ''},分={r.get('score')},净流入={r.get('net_inflow_yi')}亿/{r.get('method_label') or '—'})"
-        for r in rows[:5]
-    )
-    note = (
-        f"资金流入∩因子打分交集 {len(rows)} 只"
-        + (f"；前五：{head}" if head else "；无交集")
-        + "。按因子分降序；得分均为 z 量纲，勿改写成 0-100。"
-    )
-    if not flow_map:
-        note = "资金流榜为空或缺失，无法做交集；请检查 capital_flows 采集/回填。" + (
-            f" 因子榜仍有 {len(score_map)} 只可单独参考。" if score_map else ""
-        )
-    elif not score_map:
-        note = "因子打分榜为空或已跳过，无法做交集；请检查 qlib/有效因子。" + (
-            f" 资金流入榜仍有 {len(flow_map)} 只可单独参考。" if flow_map else ""
-        )
     return ToolResult(
-        data={
-            "ok": True,
-            "kind": "flow_composite_intersection",
-            "count": len(rows),
-            "items": rows,
-            "flow_count": len(flow_map),
-            "composite_count": len(score_map),
-        },
-        summary=note,
+        data=payload,
+        summary=ri.summarize_intersection(payload),
         source="alphaflow.intersect.flow_composite",
-        data_asof=flow_asof or datetime.now(timezone.utc),
+        data_asof=datetime.now(timezone.utc),
     )
 
 

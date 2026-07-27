@@ -7,7 +7,6 @@ from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 from server.core.guardrails import check_labeled_numbers, check_numbers
-from server.core.orchestrator import _build_flow_composite_intersection
 from server.core.tools import ToolResult
 
 
@@ -62,7 +61,9 @@ class TestLabeledScoreCheck(unittest.TestCase):
 
 class TestFlowCompositeIntersection(unittest.TestCase):
     def test_intersect_sorted_by_score(self) -> None:
-        flow = _tr(
+        from server.research.rank_intersect import compute_flow_composite_intersection
+
+        data = compute_flow_composite_intersection(
             {
                 "ok": True,
                 "scope": "stock",
@@ -72,9 +73,6 @@ class TestFlowCompositeIntersection(unittest.TestCase):
                     {"scope_key": "600003", "net_inflow": 3e8, "method_label": "真实"},
                 ],
             },
-            source="plugin.capital_flow.capital_flow_rank",
-        )
-        comp = _tr(
             {
                 "ok": True,
                 "factors_used": [{"id": "f1"}],
@@ -94,10 +92,9 @@ class TestFlowCompositeIntersection(unittest.TestCase):
                         "latest_close": 6.2,
                     },
                 ],
-            }
+            },
         )
-        out = _build_flow_composite_intersection([flow, comp])
-        items = out.data["items"]
+        items = data["items"]
         self.assertEqual([x["symbol"] for x in items], ["600002", "600001"])
         self.assertEqual(items[0]["score"], 3.5)
         self.assertIn("量价估算", items[0]["method_label"])

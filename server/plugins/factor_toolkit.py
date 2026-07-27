@@ -579,6 +579,78 @@ def _bucket_hit_stats(cards: list[Any]) -> dict[str, Any]:
     }
 
 
+def _run_async(async_fn: Any, *args: Any, **kwargs: Any) -> Any:
+    from server.core.loopref import run_coro_on_main
+
+    return run_coro_on_main(
+        lambda: async_fn(*args, **kwargs),
+        timeout=120,
+        label="factor_toolkit",
+    )
+
+
+def query_prediction(
+    symbol: str | None = None,
+    days: int = 10,
+    **_extra: Any,
+) -> ToolResult:
+    """单票 T+1 预测：最新方向/分数/置信度 + 近 days 天战绩命中率。"""
+    from server.research.prediction_stats import prediction_for_symbol
+
+    global _LAST_SUCCESS, _LAST_ASOF
+
+    sym = str(symbol or _extra.get("code") or "").strip() or None
+    days_n = max(1, min(int(days or _extra.get("lookback_days") or 10), 60))
+    try:
+        data = _run_async(prediction_for_symbol, sym, days=days_n)
+    except Exception as exc:  # noqa: BLE001
+        return ToolResult(
+            data={
+                "ok": False,
+                "error": str(exc),
+                "symbol": sym,
+                "latest": None,
+                "history": [],
+                "disclaimer": "模型预测仅供参考，不代表收益承诺。",
+            },
+            summary=f"T+1 预测查询失败：{exc}；模型预测仅供参考，不代表收益承诺。",
+            source="plugin.factor_toolkit.query_prediction",
+            data_asof=_now(),
+            granularity="daily",
+        )
+
+    _LAST_SUCCESS = _now()
+    _LAST_ASOF = _LAST_SUCCESS
+    latest = data.get("latest") if isinstance(data, dict) else None
+    disclaimer = "模型预测仅供参考，不代表收益承诺。"
+    if not latest:
+        msg = (data or {}).get("message") or "暂无 T+1 预测"
+        return ToolResult(
+            data=data,
+            summary=f"{msg}。{disclaimer}",
+            source="plugin.factor_toolkit.query_prediction",
+            data_asof=_LAST_ASOF,
+            granularity="daily",
+        )
+
+    side_label = latest.get("side_label") or latest.get("view") or latest.get("side") or "?"
+    hit_rate = data.get("hit_rate")
+    hit_txt = f"{hit_rate * 100:.0f}%" if isinstance(hit_rate, (int, float)) else "n/a"
+    summary = (
+        f"{latest.get('symbol')} T+1 {side_label} score={latest.get('score')} "
+        f"rank={latest.get('rank')} →{latest.get('target_date')}；"
+        f"近{days_n}日命中率 {hit_txt}（{data.get('hits')}/{data.get('judged')}）；"
+        f"{disclaimer}"
+    )
+    return ToolResult(
+        data=data,
+        summary=summary,
+        source="plugin.factor_toolkit.query_prediction",
+        data_asof=_LAST_ASOF,
+        granularity="daily",
+    )
+
+
 def factor_usage_stats(
     factor: str | None = None,
     days: int = 90,
@@ -844,6 +916,29 @@ class FactorToolkitPlugin(AlphaFlowPlugin):
                     "required": [],
                 },
             ),
+            Tool(
+                name="query_prediction",
+                description=(
+                    "查询个股 T+1 多因子预测：最新方向(看多/看空)、score(z)、rank、"
+                    "confidence、因子数、mean_abs_icir；以及近 days 天预测战绩与命中率。"
+                    "模型预测仅供参考，不代表收益承诺。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "symbol": {
+                            "type": "string",
+                            "description": "股票代码（可选；省略返回最新预测榜）",
+                        },
+                        "days": {
+                            "type": "integer",
+                            "default": 10,
+                            "description": "战绩回看天数，默认 10",
+                        },
+                    },
+                    "required": [],
+                },
+            ),
         ]
 
     def handlers(self) -> dict[str, ToolHandler]:
@@ -859,6 +954,7 @@ class FactorToolkitPlugin(AlphaFlowPlugin):
             "list_valid_factors": list_valid_factors,
             "rank_by_composite": rank_by_composite,
             "factor_usage_stats": factor_usage_stats,
+            "query_prediction": query_prediction,
         }
 
     def healthcheck(self) -> bool:

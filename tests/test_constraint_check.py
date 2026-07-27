@@ -162,8 +162,7 @@ class TestCapitalFlowStockPlan(unittest.TestCase):
         self.assertEqual(plan[0].arguments.get("top_n"), 50)
         self.assertEqual(plan[1].tool, "rank_by_composite")
         self.assertEqual(plan[1].arguments.get("top_n"), 50)
-        self.assertIsNone(plan[2].tool)
-        self.assertIn("交集", plan[2].title)
+        self.assertEqual(plan[2].tool, "intersect_rankings")
         tools = {s.tool for s in plan if s.tool}
         self.assertNotIn("query_quote", tools)
         self.assertNotIn("query_capital_flow", tools)

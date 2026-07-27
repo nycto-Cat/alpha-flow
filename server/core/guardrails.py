@@ -770,6 +770,131 @@ def check_factor_citation(
     ]
 
 
+def check_plausibility(text: str, tool_results: list[ToolResult]) -> list[GateIssue]:
+    """Metric sanity: ICIR magnitude + net-inflow vs market-cap ratio."""
+    issues: list[GateIssue] = []
+    t = text or ""
+
+    # ICIR / |ICIR| claims
+    for m in re.finditer(
+        r"(?:\|?\s*ICIR\s*\|?|ICIR)\s*[=:：]?\s*([-+]?\d+(?:\.\d+)?)",
+        t,
+        flags=re.IGNORECASE,
+    ):
+        try:
+            val = abs(float(m.group(1)))
+        except ValueError:
+            continue
+        if val > 20:
+            issues.append(
+                GateIssue(
+                    code="plausibility",
+                    message=f"ICIR 声明值 {m.group(1)} 超出 [0,20]，疑似贴错标签",
+                    severity="veto",
+                )
+            )
+        elif val > 5:
+            issues.append(
+                GateIssue(
+                    code="plausibility",
+                    message="ICIR 数值异常，请核实量纲与来源",
+                    severity="warn",
+                )
+            )
+
+    # Net inflow vs market cap from tool rows (and text claims when symbol present)
+    mcap_by_sym: dict[str, float] = {}
+    inflow_by_sym: dict[str, float] = {}
+
+    def walk(obj: Any, *, depth: int = 0) -> None:
+        if depth > 8:
+            return
+        if isinstance(obj, dict):
+            sym = str(obj.get("symbol") or obj.get("scope_key") or "")
+            m = re.search(r"(\d{6})", sym)
+            code = m.group(1) if m else ""
+            tmv = obj.get("total_market_cap")
+            if tmv is None and obj.get("total_market_cap_yi") is not None:
+                try:
+                    tmv = float(obj["total_market_cap_yi"]) * 1e8
+                except (TypeError, ValueError):
+                    tmv = None
+            if code and tmv is not None:
+                try:
+                    mcap_by_sym[code] = float(tmv)
+                except (TypeError, ValueError):
+                    pass
+            net = obj.get("net_inflow")
+            if code and net is not None:
+                try:
+                    inflow_by_sym[code] = float(net)
+                except (TypeError, ValueError):
+                    pass
+            for v in obj.values():
+                walk(v, depth=depth + 1)
+        elif isinstance(obj, list | tuple):
+            for x in list(obj)[:80]:
+                walk(x, depth=depth + 1)
+
+    for tr in tool_results:
+        walk(tr.data)
+
+    for sym, net in inflow_by_sym.items():
+        mcap = mcap_by_sym.get(sym)
+        if not mcap or mcap <= 0:
+            continue
+        ratio = abs(net) / mcap
+        if ratio > 0.30:
+            pct = ratio * 100
+            issues.append(
+                GateIssue(
+                    code="plausibility",
+                    message=(
+                        f"估算净流入占市值比例异常（{pct:.0f}%），"
+                        "估算口径在放量上涨日会放大，请谨慎引用"
+                    ),
+                    severity="warn",
+                )
+            )
+
+    # Text claims: 「净流入 X 亿」near a 6-digit code, compare to snapshot mcap if known
+    for m in re.finditer(
+        r"(\d{6})[^。\n]{0,40}?净流入\s*([-+]?\d+(?:\.\d+)?)\s*亿",
+        t,
+    ):
+        sym = m.group(1)
+        try:
+            net = float(m.group(2)) * 1e8
+        except ValueError:
+            continue
+        mcap = mcap_by_sym.get(sym)
+        if not mcap or mcap <= 0:
+            continue
+        ratio = abs(net) / mcap
+        if ratio > 0.30:
+            pct = ratio * 100
+            issues.append(
+                GateIssue(
+                    code="plausibility",
+                    message=(
+                        f"估算净流入占市值比例异常（{pct:.0f}%），"
+                        "估算口径在放量上涨日会放大，请谨慎引用"
+                    ),
+                    severity="warn",
+                )
+            )
+
+    # de-dupe by message
+    seen: set[str] = set()
+    uniq: list[GateIssue] = []
+    for i in issues:
+        if i.message in seen:
+            continue
+        seen.add(i.message)
+        uniq.append(i)
+    return uniq
+
+
 def check_banned_phrases(text: str) -> tuple[list[GateIssue], str]:
     sanitized = text
     issues: list[GateIssue] = []
@@ -860,6 +985,7 @@ async def run_risk_gate(
     )
     issues.extend(cite_issues)
     issues.extend(await check_constraints(text, task_text=task_text))
+    issues.extend(check_plausibility(text, tool_results))
     wording_issues, sanitized = check_banned_phrases(text)
     issues.extend(wording_issues)
 
@@ -907,6 +1033,12 @@ async def run_risk_gate(
     elif stale_issues:
         reasons = "；".join(i.message for i in stale_issues)
         sanitized = f"⚠️ 数据可能过期\n{reasons}\n\n" + sanitized
+
+    # Plausibility warns: top-of-answer badge (non-blocking)
+    plaus_warns = [i for i in issues if i.code == "plausibility" and i.severity == "warn"]
+    if plaus_warns:
+        reasons = "；".join(i.message for i in plaus_warns[:3])
+        sanitized = f"⚠️ 指标合理性提示\n{reasons}\n\n" + sanitized
 
     return GateResult(
         decision="pass",

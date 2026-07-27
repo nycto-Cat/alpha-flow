@@ -29,7 +29,7 @@ class PlanToolIssue:
     step_id: int
     role: str
     tool: str
-    kind: Literal["missing", "unauthorized"]
+    kind: Literal["missing", "unauthorized", "date_mismatch"]
     message: str
 
 
@@ -157,22 +157,89 @@ def validate_plan_tools(steps: list[Any]) -> list[PlanToolIssue]:
                     message=f"角色 {role.name} 无权调用工具 {tool}",
                 )
             )
+    issues.extend(validate_composite_flow_dates(steps))
     return issues
+
+
+def validate_composite_flow_dates(steps: list[Any]) -> list[PlanToolIssue]:
+    """Composite pick: capital_flow_rank end/date vs rank_by_composite date must match."""
+    flow_step = None
+    comp_step = None
+    for step in steps:
+        tool = getattr(step, "tool", None)
+        if tool == "capital_flow_rank":
+            flow_step = step
+        elif tool == "rank_by_composite":
+            comp_step = step
+    if not flow_step or not comp_step:
+        return []
+
+    flow_args = getattr(flow_step, "arguments", None) or {}
+    comp_args = getattr(comp_step, "arguments", None) or {}
+    flow_date = (
+        flow_args.get("end")
+        or flow_args.get("end_date")
+        or flow_args.get("date")
+        or flow_args.get("as_of")
+    )
+    comp_date = comp_args.get("date") or comp_args.get("date_s") or comp_args.get("as_of")
+
+    # Both omitted → runtime intersect_rankings aligns; OK
+    if not flow_date and not comp_date:
+        return []
+    # Only one side dated → reject (force unify)
+    if bool(flow_date) != bool(comp_date):
+        return [
+            PlanToolIssue(
+                step_id=int(getattr(comp_step, "id", 0) or 0),
+                role=str(getattr(comp_step, "role", "data_analyst")),
+                tool="rank_by_composite",
+                kind="date_mismatch",
+                message=(
+                    "复合选股计划中资金流排行与因子打分的截至日必须同时指定或同时省略；"
+                    "请统一为同一交易日（建议最近共同交易日），"
+                    "或省略 date/end 交给 intersect_rankings 自动对齐。"
+                ),
+            )
+        ]
+    fd = str(flow_date)[:10]
+    cd = str(comp_date)[:10]
+    if fd != cd:
+        return [
+            PlanToolIssue(
+                step_id=int(getattr(comp_step, "id", 0) or 0),
+                role=str(getattr(comp_step, "role", "data_analyst")),
+                tool="rank_by_composite",
+                kind="date_mismatch",
+                message=(
+                    f"复合选股时间口径不一致：资金流 end/date={fd}，"
+                    f"rank_by_composite date={cd}；请统一为同一交易日"
+                    "（建议最近共同交易日）。"
+                ),
+            )
+        ]
+    return []
 
 
 def build_replan_feedback(issues: list[PlanToolIssue]) -> str:
     """User-message appendix for one replan attempt."""
-    parts = [
-        "【规划校验失败 — 必须重新规划】",
-        "上一步计划中存在非法工具，必须从下列清单选择：",
-    ]
-    seen_roles: set[str] = set()
-    for iss in issues:
-        parts.append(f"- 步骤{iss.step_id}：{iss.message}")
-        if iss.role not in seen_roles:
-            parts.append(format_legal_tools_feedback(iss.role))
-            seen_roles.add(iss.role)
-    parts.append(TOOL_NAME_HARD_RULE)
+    date_issues = [i for i in issues if i.kind == "date_mismatch"]
+    other = [i for i in issues if i.kind != "date_mismatch"]
+    parts: list[str] = []
+    if date_issues:
+        parts.append("【规划校验失败 — 时间口径不一致，必须重新规划】")
+        for iss in date_issues:
+            parts.append(f"- 步骤{iss.step_id}：{iss.message}")
+    if other:
+        parts.append("【规划校验失败 — 必须重新规划】")
+        parts.append("上一步计划中存在非法工具，必须从下列清单选择：")
+        seen_roles: set[str] = set()
+        for iss in other:
+            parts.append(f"- 步骤{iss.step_id}：{iss.message}")
+            if iss.role not in seen_roles:
+                parts.append(format_legal_tools_feedback(iss.role))
+                seen_roles.add(iss.role)
+        parts.append(TOOL_NAME_HARD_RULE)
     parts.append('只输出 JSON：{"steps":[...]}')
     return "\n".join(parts)
 

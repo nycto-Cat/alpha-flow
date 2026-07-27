@@ -76,6 +76,92 @@ def _opt_float(v: Any) -> float | None:
         return None
 
 
+def intersect_rankings(
+    flow_scope: str = "stock",
+    flow_days: int = 5,
+    flow_top_n: int = 50,
+    price_min: float | None = None,
+    price_max: float | None = None,
+    market_cap_min: float | None = None,
+    market_cap_max: float | None = None,
+    pe_max: float | None = None,
+    composite_top_n: int = 50,
+    composite_date: str | None = None,
+    composite_universe: str = "CSI300",
+    **_extra: Any,
+) -> ToolResult:
+    """Fetch flow + composite rankings server-side and intersect by symbol."""
+    from server.market import capital_flow as cf
+    from server.research import rank_intersect as ri
+    from server.research.composite import rank_by_composite as _rank
+
+    global _LAST_SUCCESS, _LAST_ASOF
+
+    price_min = _opt_float(price_min if price_min is not None else _extra.get("price_min"))
+    price_max = _opt_float(price_max if price_max is not None else _extra.get("price_max"))
+    market_cap_min = _opt_float(
+        market_cap_min if market_cap_min is not None else _extra.get("market_cap_min")
+    )
+    market_cap_max = _opt_float(
+        market_cap_max if market_cap_max is not None else _extra.get("market_cap_max")
+    )
+    pe_max = _opt_float(pe_max if pe_max is not None else _extra.get("pe_max"))
+    date_s = composite_date or _extra.get("date") or _extra.get("date_s")
+    if date_s in ("latest", "now", ""):
+        date_s = None
+
+    flow_data = _run_async(
+        cf.rank_flow,
+        scope=flow_scope or "stock",
+        days=int(flow_days or 5),
+        top_n=int(flow_top_n or 50),
+        price_min=price_min,
+        price_max=price_max,
+        market_cap_min=market_cap_min,
+        market_cap_max=market_cap_max,
+        pe_max=pe_max,
+    )
+    # Align composite date to flow end / data_asof when caller omitted date
+    aligned = date_s or flow_data.get("data_asof") or flow_data.get("end")
+    try:
+        comp_data = _rank(
+            date_s=str(aligned) if aligned else None,
+            top_n=int(composite_top_n or 50),
+            bottom_n=10,
+            universe=str(composite_universe or "CSI300"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        comp_data = {"ok": False, "skipped": True, "reason": str(exc), "long": [], "short": []}
+
+    data = ri.compute_flow_composite_intersection(
+        flow_data if isinstance(flow_data, dict) else {},
+        comp_data if isinstance(comp_data, dict) else {},
+        flow_asof=str(flow_data.get("data_asof") or flow_data.get("end") or "") or None,
+        composite_asof=str(comp_data.get("date") or aligned or "") or None,
+    )
+    data["flow"] = {
+        "data_asof": flow_data.get("data_asof"),
+        "end": flow_data.get("end"),
+        "count": len(flow_data.get("top") or flow_data.get("items") or []),
+        "filters_applied": flow_data.get("filters_applied") or {},
+    }
+    data["composite"] = {
+        "date": comp_data.get("date"),
+        "skipped": comp_data.get("skipped"),
+        "reason": comp_data.get("reason"),
+        "count": len(comp_data.get("long") or []),
+    }
+    _LAST_SUCCESS = _now()
+    _LAST_ASOF = _asof_dt(str(data.get("flow_asof") or "") or None)
+    return ToolResult(
+        data=data,
+        summary=ri.summarize_intersection(data),
+        source="plugin.capital_flow.intersect_rankings",
+        data_asof=_LAST_ASOF,
+        granularity="daily",
+    )
+
+
 def capital_flow_rank(
     scope: str = "industry",
     days: int = 1,
@@ -313,6 +399,34 @@ class CapitalFlowPlugin(AlphaFlowPlugin):
                 },
             ),
             Tool(
+                name="intersect_rankings",
+                description=(
+                    "服务端计算资金流入排行 ∩ 因子复合打分排行（按 symbol）。"
+                    "禁止在文本中臆断交集数量；缺明细时返回无法计算。"
+                    "内部对齐两榜截至日（复合 date 默认=资金流 data_asof）。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "flow_scope": {"type": "string", "description": "默认 stock"},
+                        "flow_days": {"type": "integer", "description": "1|3|5|10，默认5"},
+                        "flow_top_n": {"type": "integer", "description": "默认50"},
+                        "price_min": {"type": "number"},
+                        "price_max": {"type": "number"},
+                        "market_cap_min": {"type": "number"},
+                        "market_cap_max": {"type": "number"},
+                        "pe_max": {"type": "number"},
+                        "composite_top_n": {"type": "integer", "description": "默认50"},
+                        "composite_date": {
+                            "type": "string",
+                            "description": "YYYY-MM-DD；省略则用资金流 data_asof",
+                        },
+                        "composite_universe": {"type": "string", "description": "默认 CSI300"},
+                    },
+                    "required": [],
+                },
+            ),
+            Tool(
                 name="market_capital_trend",
                 description="场内外水位序列、成交额趋势、场外推断标签（入场|离场|观望）。",
                 parameters={
@@ -369,6 +483,7 @@ class CapitalFlowPlugin(AlphaFlowPlugin):
         return {
             "query_capital_flow": query_capital_flow,
             "capital_flow_rank": capital_flow_rank,
+            "intersect_rankings": intersect_rankings,
             "market_capital_trend": market_capital_trend,
             "capital_rotation": capital_rotation,
             "query_flow_divergence": query_flow_divergence,
