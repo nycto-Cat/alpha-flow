@@ -803,6 +803,38 @@ async def job_minute_bars(job_id: str, **_kw: Any) -> dict[str, Any]:
     return {**pub, **result}
 
 
+async def job_supply_chain_extract(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """Daily supply-chain LLM extract for watchlist/positions/hot boards (cap 50)."""
+    from server.knowledge import supply_chain_extract as sc
+
+    try:
+        result = await sc.run_supply_chain_job(limit=50)
+    except Exception as exc:  # noqa: BLE001
+        err = f"{type(exc).__name__}: {exc}"
+        await append_run_log(job_id, status="error", message=err[:4000], detail={"error": err})
+        return await publish_proactive(
+            job_id=job_id,
+            title="供应链抽取失败",
+            body=f"【供应链抽取失败】{err}",
+            role_id="fundamental_researcher",
+            push_mode="timeline_only",
+        )
+
+    body = (
+        f"【供应链抽取】处理 {result.get('universe')} 家，"
+        f"新写入 {result.get('written')} 条事实（official/互动易自动确认，研报估算进 pending）。"
+        f"图谱已同步 confirmed 的 SUPPLIES_TO 边。"
+    )
+    pub = await publish_proactive(
+        job_id=job_id,
+        title="供应链抽取",
+        body=body,
+        role_id="fundamental_researcher",
+        push_mode="timeline_only",
+    )
+    return {**pub, **result}
+
+
 async def job_announcement_ingest(job_id: str, **_kw: Any) -> dict[str, Any]:
     """Daily 17:30 — query announcements for watchlist+positions; ingest PDFs; push majors."""
     from server.knowledge.connectors import announcement as ann_conn
@@ -980,6 +1012,7 @@ HANDLERS: dict[str, Any] = {
     "close_snapshot": job_close_snapshot,
     "capital_flow": job_capital_flow,
     "minute_bars": job_minute_bars,
+    "supply_chain_extract": job_supply_chain_extract,
     "data_reconcile": job_data_reconcile,
     "valuation_backfill": job_valuation_backfill,
     "custom": job_custom,
@@ -1138,6 +1171,15 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "handler": "minute_bars",
         "prompt": "全市场当日 5/30 分钟线 upsert（腾讯主源，东财降级）；月初清理 5m 超 6 个月",
         "push_mode": "job_session",
+    },
+    {
+        "id": "builtin_supply_chain_extract",
+        "name": "供应链抽取",
+        "cron": "10 18 * * mon-fri",
+        "role_id": "fundamental_researcher",
+        "handler": "supply_chain_extract",
+        "prompt": "自选+持仓+热门板块（≤50）LLM 抽取供应链事实；无证据丢弃；confirmed 写 Neo4j SUPPLIES_TO",
+        "push_mode": "timeline_only",
     },
     {
         "id": "builtin_data_reconcile",

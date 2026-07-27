@@ -14,6 +14,7 @@ import {
   DemoDataBanner,
 } from "../components/ui";
 import { CapitalFlowMiniCard } from "../components/CapitalFlowMiniCard";
+import { SupplyChainCard } from "./stock/SupplyChainCard";
 import { formatDataAsOf } from "../lib/dataAsOf";
 import { accentAlpha, useThemeTokens } from "../styles/tokens";
 
@@ -75,6 +76,13 @@ type Overview = {
   news: Block;
   announcements?: Block;
   disclosure_schedule?: Block;
+  supply_chain?: {
+    ok?: boolean;
+    error?: string | null;
+    items?: Array<Record<string, unknown>>;
+    source?: string;
+    data_asof?: string;
+  };
 };
 
 function Prov({
@@ -1005,6 +1013,15 @@ export function StockPage() {
 
       {bareCode ? <CapitalFlowMiniCard symbol={bareCode} /> : null}
 
+      <SupplyChainCard
+        items={(ov?.supply_chain?.items || []) as never}
+        error={
+          ov?.supply_chain?.ok === false
+            ? String(ov.supply_chain.error || "供应链加载失败")
+            : null
+        }
+      />
+
       <div className="grid gap-4 xl:grid-cols-[1fr_320px]">
         <div className="space-y-4">
           {/* K-line */}
@@ -1275,7 +1292,7 @@ export function StockPage() {
           </Card>
 
           <Card className="hover:border-line">
-            <CardHeader title="图谱关联" subtitle="仅行业 / 供应链边（BELONGS_TO·SUPPLIES）" />
+            <CardHeader title="图谱关联" subtitle="仅行业 / 供应链边（BELONGS_TO·SUPPLIES·SUPPLIES_TO）" />
             {nodes.length === 0 ? (
               <EmptyBlock hint={ov?.graph?.unavailable_hint || "图谱暂无关联实体"} />
             ) : (

@@ -604,6 +604,38 @@ class CapitalFlow(Base):
     )
 
 
+class CompanySupplyChain(Base):
+    """Supplier/customer facts with mandatory evidence_text (anti-hallucination)."""
+
+    __tablename__ = "company_supply_chain"
+    __table_args__ = (
+        Index("ix_company_supply_chain_symbol_status", "symbol", "status"),
+        Index("ix_company_supply_chain_counterparty", "counterparty"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(16), nullable=False)
+    direction: Mapped[str] = mapped_column(String(8), nullable=False)  # supply|consume
+    counterparty: Mapped[str] = mapped_column(String(64), nullable=False)
+    counterparty_symbol: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    relation_type: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    share_of_counterparty: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    share_of_revenue: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    business_desc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    period: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    quality: Mapped[str] = mapped_column(String(16), nullable=False, default="research_est")
+    evidence_text: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    confidence: Mapped[float] = mapped_column(Float, nullable=False, default=0.6)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
 class StockMinuteBar(Base):
     """Intraday OHLC bars: period in {'5','30','60'}; volume in 手, amount in 元."""
 

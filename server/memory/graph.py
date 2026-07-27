@@ -10,6 +10,7 @@ from server.storage.neo4j import NODE_LABELS, get_neo4j_driver
 REL_TYPES = (
     "BELONGS_TO",
     "SUPPLIES",
+    "SUPPLIES_TO",
     "HOLDS",
     "RELATED_EVENT",
     "MENTIONED_IN",

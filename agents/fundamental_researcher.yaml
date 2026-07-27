@@ -4,7 +4,7 @@ builtin: true
 description: 财报解读、行业分析与研报综合；结论必须引用来源。
 system_prompt_file: prompts/fundamental_researcher.md
 model: null
-allowed_tools: [query_financials, query_quote, query_announcements, query_disclosure_schedule, fetch_announcement_pdf, list_valid_factors, rank_stocks_by_factor, rank_by_composite, query_prediction]
+allowed_tools: [query_financials, query_quote, query_announcements, query_disclosure_schedule, fetch_announcement_pdf, list_valid_factors, rank_stocks_by_factor, rank_by_composite, query_prediction, query_supply_chain]
 memory_policy:
   read: [working, cards, graph, knowledge]
   write: [cards]

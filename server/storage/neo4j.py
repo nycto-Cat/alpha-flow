@@ -11,7 +11,7 @@ from server.config import Settings
 _driver: Driver | None = None
 
 # Node labels that need uniqueness on name (plan 4.4)
-NODE_LABELS = ("Company", "Industry", "Person", "Event", "Concept")
+NODE_LABELS = ("Company", "Industry", "Person", "Event", "Concept", "ExternalCo")
 
 
 def get_neo4j_driver(settings: Settings | None = None) -> Driver:

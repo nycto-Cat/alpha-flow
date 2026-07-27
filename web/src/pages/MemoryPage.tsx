@@ -117,13 +117,14 @@ function GraphTab({ onError }: { onError: (e: string | null) => void }) {
   }, [load, onError]);
 
   const option = useMemo(() => {
-    const cats = ["Company", "Industry", "Person", "Event", "Concept"];
+    const cats = ["Company", "Industry", "Person", "Event", "Concept", "ExternalCo"];
     const labelColor: Record<string, string> = {
       Company: tokens.accent,
       Industry: tokens.down,
       Person: tokens.info,
       Event: tokens.warn,
       Concept: tokens.text.muted,
+      ExternalCo: tokens.warn,
     };
     return {
       backgroundColor: "transparent",
@@ -234,7 +235,7 @@ function GraphTab({ onError }: { onError: (e: string | null) => void }) {
             className="mt-1 w-full rounded-[6px] border border-line bg-base px-2 py-1.5 text-ink"
             value={rel}
             onChange={(e) => setRel(e.target.value)}
-            placeholder="BELONGS_TO,MENTIONED_IN"
+            placeholder="BELONGS_TO,SUPPLIES_TO,MENTIONED_IN"
           />
         </label>
         <Button onClick={() => void load().catch((e: Error) => onError(e.message))}>刷新图谱</Button>

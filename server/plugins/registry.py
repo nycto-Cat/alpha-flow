@@ -23,6 +23,7 @@ from server.plugins.stubs import (
 from server.plugins.announcement_crawler import AnnouncementCrawlerPlugin
 from server.plugins.classification import ClassificationPlugin
 from server.plugins.capital_flow_plugin import CapitalFlowPlugin
+from server.plugins.supply_chain_plugin import SupplyChainPlugin
 from server.plugins.tech_indicators import TechIndicatorsPlugin
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,7 @@ def _build_plugins() -> list[AlphaFlowPlugin]:
         AnnouncementCrawlerPlugin(),
         ClassificationPlugin(),
         CapitalFlowPlugin(),
+        SupplyChainPlugin(),
         RssNewsPlugin(),
         MarketSentimentPlugin(),
         TechIndicatorsPlugin(),

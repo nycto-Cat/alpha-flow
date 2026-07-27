@@ -780,7 +780,7 @@ async def build_overview(
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("ensure_stock_graph soft-fail: %s", exc)
-        structural_rels = ["BELONGS_TO", "SUPPLIES", "HOLDS"]
+        structural_rels = ["BELONGS_TO", "SUPPLIES", "SUPPLIES_TO", "HOLDS"]
         try:
             nb = kg.neighborhood(f"公司_{sym}", rel_filter=structural_rels, limit=40)
             nodes = list(nb.get("nodes") or [])
@@ -791,13 +791,27 @@ async def build_overview(
         except Exception as exc:  # noqa: BLE001
             return [], [], str(exc)
 
-    (card_items, cards_err), (case_items, cases_err), classification, graph_pack = (
-        await asyncio.gather(
-            _cards(),
-            _cases(),
-            _classification(),
-            asyncio.to_thread(_graph_sync),
-        )
+    async def _supply_chain() -> tuple[list[dict[str, Any]], str | None]:
+        try:
+            from server.knowledge import supply_chain_extract as sc
+
+            items = await sc.list_facts(symbol=sym, direction="both", limit=80)
+            return items, None
+        except Exception as exc:  # noqa: BLE001
+            return [], str(exc)
+
+    (
+        (card_items, cards_err),
+        (case_items, cases_err),
+        classification,
+        graph_pack,
+        (sc_items, sc_err),
+    ) = await asyncio.gather(
+        _cards(),
+        _cases(),
+        _classification(),
+        asyncio.to_thread(_graph_sync),
+        _supply_chain(),
     )
     graph_nodes, graph_edges, graph_err = graph_pack
 
@@ -864,7 +878,7 @@ async def build_overview(
             "nodes": graph_nodes,
             "edges": graph_edges,
             "source": "neo4j.neighborhood",
-            "rel_filter": ["BELONGS_TO", "SUPPLIES", "HOLDS"],
+            "rel_filter": ["BELONGS_TO", "SUPPLIES", "SUPPLIES_TO", "HOLDS"],
             "industry": industry,
             "data_asof": datetime.now(timezone.utc).isoformat(),
             "unavailable_hint": (
@@ -876,6 +890,13 @@ async def build_overview(
                     else "图谱暂无该标的行业/供应链关联（非全库随机节点）"
                 )
             ),
+        },
+        "supply_chain": {
+            "ok": sc_err is None,
+            "error": sc_err,
+            "items": sc_items,
+            "source": "company_supply_chain",
+            "data_asof": datetime.now(timezone.utc).isoformat(),
         },
         "news": {
             **news,

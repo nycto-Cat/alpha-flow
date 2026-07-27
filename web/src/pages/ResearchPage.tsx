@@ -10,13 +10,14 @@ import { accentAlpha, useThemeTokens } from "../styles/tokens";
 import { ReEvalDrawer } from "./research/ReEvalDrawer";
 import { RunBacktestDrawer } from "./research/RunBacktestDrawer";
 
-type TabId = "cases" | "factors" | "backtests" | "predictions";
+type TabId = "cases" | "factors" | "backtests" | "predictions" | "supply_chain";
 
 const TABS: { id: TabId; label: string }[] = [
   { id: "cases", label: "选股案例" },
   { id: "factors", label: "因子库" },
   { id: "backtests", label: "回测中心" },
   { id: "predictions", label: "预测战绩" },
+  { id: "supply_chain", label: "供应链确认" },
 ];
 
 type Completeness = {
@@ -106,6 +107,7 @@ export function ResearchPage({
         {tab === "factors" ? <FactorsTab onError={setError} /> : null}
         {tab === "backtests" ? <BacktestsTab onError={setError} /> : null}
         {tab === "predictions" ? <PredictionsTab onError={setError} /> : null}
+        {tab === "supply_chain" ? <SupplyChainPendingTab onError={setError} /> : null}
       </div>
     </div>
   );
@@ -1729,6 +1731,143 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
               </TBody>
             </Table>
           </div>
+        )}
+      </Card>
+    </div>
+  );
+}
+
+type SupplyChainPendingItem = {
+  id: string;
+  symbol: string;
+  direction: string;
+  counterparty: string;
+  counterparty_symbol?: string | null;
+  relation_type?: string;
+  share_of_counterparty?: string | null;
+  share_of_revenue?: string | null;
+  business_desc?: string | null;
+  period?: string | null;
+  quality?: string;
+  quality_label?: string;
+  evidence_text?: string;
+  source?: string;
+  confidence?: number;
+};
+
+function SupplyChainPendingTab({ onError }: { onError: (e: string | null) => void }) {
+  const [items, setItems] = useState<SupplyChainPendingItem[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await fetch("/api/supply-chain/pending?limit=100");
+      if (!res.ok) throw new Error(await res.text());
+      const data = await res.json();
+      setItems(Array.isArray(data.items) ? data.items : []);
+      onError(null);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  }, [onError]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const setStatus = async (id: string, status: "confirmed" | "rejected") => {
+    setBusyId(id);
+    try {
+      const res = await fetch(`/api/supply-chain/${id}/status`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      setItems((prev) => prev.filter((x) => x.id !== id));
+      onError(null);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <Card>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2">
+          <div>
+            <p className="text-[13px] font-medium text-ink">供应链待确认</p>
+            <p className="text-[11px] text-muted">
+              research_est 进队列；确认后写入 Neo4j SUPPLIES_TO
+            </p>
+          </div>
+          <Button variant="secondary" onClick={() => void load()} disabled={loading}>
+            {loading ? "加载中…" : "刷新"}
+          </Button>
+        </div>
+        {items.length === 0 ? (
+          <p className="px-4 py-8 text-center text-[12px] text-muted">
+            {loading ? "加载中…" : "暂无 pending 事实"}
+          </p>
+        ) : (
+          <ul className="divide-y divide-line">
+            {items.map((it) => (
+              <li key={it.id} className="px-4 py-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Link className="font-num text-[13px] text-accent" to={`/stock/${it.symbol}`}>
+                        {it.symbol}
+                      </Link>
+                      <Badge tone="warn">{it.quality_label || it.quality || "研报估算"}</Badge>
+                      <span className="text-[12px] text-ink">
+                        {it.direction === "consume" ? "采购自" : "供应给"} {it.counterparty}
+                        {it.counterparty_symbol ? (
+                          <span className="ml-1 font-num text-muted">{it.counterparty_symbol}</span>
+                        ) : null}
+                      </span>
+                      <span className="text-[11px] text-muted">{it.relation_type || ""}</span>
+                      {it.period ? <span className="text-[11px] text-muted">{it.period}</span> : null}
+                    </div>
+                    <p className="mt-1 text-[11px] text-muted">
+                      占对方 {it.share_of_counterparty || "—"} · 占营收 {it.share_of_revenue || "—"}
+                      {it.business_desc ? ` · ${it.business_desc}` : ""}
+                    </p>
+                    <div className="mt-2 rounded border border-line bg-base px-3 py-2">
+                      <p className="text-[10px] text-muted">证据原文</p>
+                      <p className="mt-1 whitespace-pre-wrap text-[12px] text-ink">
+                        {it.evidence_text || "—"}
+                      </p>
+                      {it.source ? (
+                        <p className="mt-1 break-all text-[10px] text-muted">来源：{it.source}</p>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 gap-2">
+                    <Button
+                      disabled={busyId === it.id}
+                      onClick={() => void setStatus(it.id, "confirmed")}
+                    >
+                      确认
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      disabled={busyId === it.id}
+                      onClick={() => void setStatus(it.id, "rejected")}
+                    >
+                      驳回
+                    </Button>
+                  </div>
+                </div>
+              </li>
+            ))}
+          </ul>
         )}
       </Card>
     </div>
