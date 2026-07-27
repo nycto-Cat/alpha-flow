@@ -1,5 +1,7 @@
 """Migrate manual paper trades from paper_default → paper_user and rebuild ledgers.
 
+Also imports legacy working_positions into paper_user as buy fills (commission/tax = 0).
+
 Usage:
   uv run python scripts/migrate_paper_user.py          # dry-run + confirm
   uv run python scripts/migrate_paper_user.py --yes    # apply without prompt
@@ -10,20 +12,29 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import delete, or_, select, update
+from sqlalchemy.orm.attributes import flag_modified
 
 from server.storage.db import get_session_factory
-from server.storage.models import TradeAccount, TradeAccountDaily, TradePosition, TradeRecord
+from server.storage.models import (
+    TradeAccount,
+    TradeAccountDaily,
+    TradePosition,
+    TradeRecord,
+    WorkingPosition,
+)
 from server.trading import engine as te
 
 MIGRATION_DATE = date.today().isoformat()
+LEGACY_NOTE_PREFIX = "legacy_working_position：旧持仓账本导入（未含费用）"
 
 
-def _replay_records(records: list[TradeRecord], initial_cash: float) -> tuple[float, dict[str, dict[str, float]]]:
+def _replay_records(records: list[Any], initial_cash: float) -> tuple[float, dict[str, dict[str, float]]]:
     """Rebuild cash + positions from fills (same avg-cost rules as place_order)."""
     cash = float(initial_cash)
     positions: dict[str, dict[str, float]] = {}
@@ -70,6 +81,117 @@ async def _load_manual_ids(db) -> list[str]:
         )
     ).scalars().all()
     return [r.id for r in rows]
+
+
+def _as_aware(dt: datetime | None) -> datetime:
+    if dt is None:
+        return datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _legacy_note(old_notes: str | None) -> str:
+    notes = (old_notes or "").strip()
+    if notes:
+        return f"{LEGACY_NOTE_PREFIX}；{notes}"
+    return LEGACY_NOTE_PREFIX
+
+
+async def _paper_user_symbols(db, *, extra_symbols: set[str] | None = None) -> set[str]:
+    rows = (
+        await db.execute(
+            select(TradeRecord.symbol).where(TradeRecord.account_id == te.USER_ACCOUNT_ID).distinct()
+        )
+    ).all()
+    out = {str(r[0]) for r in rows if r[0]}
+    if extra_symbols:
+        out |= extra_symbols
+    return out
+
+
+async def _plan_working_import(
+    db, *, occupied_symbols: set[str]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Plan legacy working_positions → paper_user buy fills. Returns (plans, skip_msgs)."""
+    rows = (await db.execute(select(WorkingPosition))).scalars().all()
+    plans: list[dict[str, Any]] = []
+    skips: list[str] = []
+    for row in rows:
+        qty = float(row.quantity or 0)
+        if qty <= 0:
+            skips.append(f"跳过 qty<=0: id={row.id} symbol={row.symbol} qty={qty}")
+            continue
+        meta = dict(row.meta or {})
+        if meta.get("migrated_to_paper") is True:
+            skips.append(f"跳过已迁移: id={row.id} symbol={row.symbol}")
+            continue
+        sym = str(row.symbol or "").strip()
+        if not sym:
+            skips.append(f"跳过无 symbol: id={row.id}")
+            continue
+        if sym in occupied_symbols:
+            msg = (
+                f"警告：跳过旧账本导入（paper_user 已有同 symbol 成交，防双算）: "
+                f"id={row.id} symbol={sym} qty={qty} cost={row.cost}"
+            )
+            skips.append(msg)
+            print(msg)
+            continue
+        cost = float(row.cost or 0)
+        amount = cost * qty
+        trade_time = _as_aware(row.updated_at)
+        trade_day = te.cn_trade_date(trade_time)
+        plans.append(
+            {
+                "source": row,
+                "symbol": sym,
+                "quantity": qty,
+                "cost": cost,
+                "amount": amount,
+                "trade_time": trade_time,
+                "trade_date": trade_day,
+                "note": _legacy_note(row.notes),
+            }
+        )
+        occupied_symbols.add(sym)
+    return plans, skips
+
+
+async def _apply_working_import(db, plans: list[dict[str, Any]]) -> int:
+    imported = 0
+    for p in plans:
+        row: WorkingPosition = p["source"]
+        db.add(
+            TradeRecord(
+                id=uuid4().hex,
+                account_id=te.USER_ACCOUNT_ID,
+                symbol=p["symbol"],
+                side="buy",
+                price=p["cost"],
+                quantity=p["quantity"],
+                amount=p["amount"],
+                commission=0.0,
+                tax=0.0,
+                trade_time=p["trade_time"],
+                trade_date=p["trade_date"],
+                card_id=None,
+                note=p["note"],
+                meta={
+                    "imported_from": "working_positions",
+                    "source_row_id": row.id,
+                },
+            )
+        )
+        meta = dict(row.meta or {})
+        meta["migrated_to_paper"] = True
+        meta["migration_date"] = MIGRATION_DATE
+        row.meta = meta
+        flag_modified(row, "meta")
+        imported += 1
+    if plans:
+        await db.flush()
+    return imported
 
 
 async def _rebuild_account(db, account_id: str) -> dict[str, Any]:
@@ -147,7 +269,27 @@ async def migrate(*, yes: bool = False) -> int:
                     f"note={r.note!r} card_id={r.card_id}"
                 )
 
-        # Preview rebuild after hypothetical move
+        # Symbols that will occupy paper_user after manual move (for dedupe preview)
+        move_rows = []
+        if manual_ids:
+            move_rows = (
+                await db.execute(select(TradeRecord).where(TradeRecord.id.in_(manual_ids)))
+            ).scalars().all()
+        move_symbols = {str(r.symbol) for r in move_rows if r.symbol}
+        occupied = await _paper_user_symbols(db, extra_symbols=move_symbols)
+        legacy_plans, legacy_skips = await _plan_working_import(db, occupied_symbols=set(occupied))
+        print(f"旧账本 working_positions 待导入: {len(legacy_plans)}")
+        for p in legacy_plans:
+            print(
+                f"  导入计划 {p['symbol']} ×{p['quantity']} @{p['cost']:.4f} "
+                f"金额={p['amount']:.2f} date={p['trade_date']}"
+            )
+        if legacy_skips:
+            print(f"旧账本跳过 {len(legacy_skips)} 行:")
+            for msg in legacy_skips:
+                print(f"  {msg}")
+
+        # Preview rebuild after hypothetical move + legacy import
         agent_recs = (
             await db.execute(
                 select(TradeRecord)
@@ -165,14 +307,30 @@ async def migrate(*, yes: bool = False) -> int:
         move_set = set(manual_ids)
         preview_agent = [r for r in agent_recs if r.id not in move_set]
         preview_user = list(user_recs) + [r for r in agent_recs if r.id in move_set]
-        preview_user.sort(key=lambda r: (r.trade_time, r.id))
+        # Synthetic fill objects for legacy preview (only fields used by replay)
+        for p in legacy_plans:
+            preview_user.append(
+                SimpleNamespace(
+                    id="preview",
+                    side="buy",
+                    symbol=p["symbol"],
+                    quantity=p["quantity"],
+                    price=p["cost"],
+                    amount=p["amount"],
+                    commission=0.0,
+                    tax=0.0,
+                    trade_time=p["trade_time"],
+                )
+            )
+        preview_user.sort(key=lambda r: (r.trade_time, getattr(r, "id", "")))
         a_cash, a_pos = _replay_records(preview_agent, float(default.initial_cash))
         u_cash, u_pos = _replay_records(preview_user, float(user.initial_cash))
         print(
             f"重建预览 paper_default: cash={a_cash:.2f} positions={len(a_pos)} trades={len(preview_agent)}"
         )
         print(
-            f"重建预览 paper_user:    cash={u_cash:.2f} positions={len(u_pos)} trades={len(preview_user)}"
+            f"重建预览 paper_user:    cash={u_cash:.2f} positions={len(u_pos)} "
+            f"trades={len(preview_user)} (含旧账本导入 {len(legacy_plans)})"
         )
 
         if not yes:
@@ -192,6 +350,17 @@ async def migrate(*, yes: bool = False) -> int:
             print(f"已划转 {moved} 条成交 → paper_user")
         else:
             print("无待划转手工成交（幂等跳过划账）")
+
+        # Import legacy working_positions after manual move, before rebuild
+        occupied_after = await _paper_user_symbols(db)
+        legacy_plans_apply, legacy_skips_apply = await _plan_working_import(
+            db, occupied_symbols=set(occupied_after)
+        )
+        for msg in legacy_skips_apply:
+            if msg.startswith("警告："):
+                print(msg)
+        imported = await _apply_working_import(db, legacy_plans_apply)
+        print(f"旧账本已导入 {imported} 条买入成交 → paper_user")
 
         agent_summary = await _rebuild_account(db, te.DEFAULT_ACCOUNT_ID)
         user_summary = await _rebuild_account(db, te.USER_ACCOUNT_ID)
