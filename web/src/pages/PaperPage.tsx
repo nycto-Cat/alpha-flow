@@ -147,6 +147,15 @@ function fmtPct(n: number | null | undefined): string {
   return `${(n * 100).toFixed(2)}%`;
 }
 
+/** Axis/tooltip: keep enough digits when return is tiny (e.g. 0.02%). */
+function fmtAxisPct(v: number): string {
+  if (v == null || Number.isNaN(v)) return "—";
+  const pct = v * 100;
+  const abs = Math.abs(pct);
+  const digits = abs > 0 && abs < 0.05 ? 3 : abs < 1 ? 2 : 1;
+  return `${pct.toFixed(digits)}%`;
+}
+
 function pnlTone(n: number | null | undefined): string {
   if (n == null) return "text-muted";
   return n >= 0 ? "text-up" : "text-down";
@@ -390,15 +399,28 @@ export function PaperPage() {
     const dates = Array.from(dateSet).sort();
     const agentMap = Object.fromEntries(agent.map((e) => [e.trade_date, e]));
     const mechMap = Object.fromEntries(mech.map((e) => [e.trade_date, e]));
+    const seriesVals = [
+      ...dates.map((d) => agentMap[d]?.cumulative_return),
+      ...dates.map((d) => mechMap[d]?.cumulative_return),
+      ...dates.map((d) => agentMap[d]?.hs300_return ?? mechMap[d]?.hs300_return),
+    ].filter((v): v is number => typeof v === "number" && !Number.isNaN(v));
+    const lo = seriesVals.length ? Math.min(0, ...seriesVals) : 0;
+    const hi = seriesVals.length ? Math.max(0, ...seriesVals) : 0;
+    const pad = Math.max((hi - lo) * 0.15, 0.0005); // ≥0.05% so tiny gains still have room
     return {
       backgroundColor: theme.backgroundColor,
       color: theme.color,
-      tooltip: { trigger: "axis", ...theme.tooltip },
+      tooltip: {
+        trigger: "axis",
+        ...theme.tooltip,
+        valueFormatter: (val: unknown) =>
+          val == null || val === "" ? "—" : fmtAxisPct(Number(val)),
+      },
       legend: {
         data: ["Agent", "机械基准", "沪深300"],
         textStyle: theme.legend?.textStyle,
       },
-      grid: { left: 48, right: 24, top: 36, bottom: 28 },
+      grid: { left: 56, right: 24, top: 36, bottom: 28 },
       xAxis: {
         type: "category",
         data: dates,
@@ -406,9 +428,12 @@ export function PaperPage() {
       },
       yAxis: {
         type: "value",
+        scale: true,
+        min: lo - pad,
+        max: hi + pad,
         axisLabel: {
           color: "#8A8378",
-          formatter: (v: number) => `${(v * 100).toFixed(1)}%`,
+          formatter: (v: number) => fmtAxisPct(v),
         },
         splitLine: { lineStyle: { color: "#2E2A23" } },
       },
@@ -417,14 +442,14 @@ export function PaperPage() {
           name: "Agent",
           type: "line",
           data: dates.map((d) => agentMap[d]?.cumulative_return ?? null),
-          showSymbol: false,
+          showSymbol: dates.length <= 2,
           lineStyle: { width: 2 },
         },
         {
           name: "机械基准",
           type: "line",
           data: dates.map((d) => mechMap[d]?.cumulative_return ?? null),
-          showSymbol: false,
+          showSymbol: dates.length <= 2,
           lineStyle: { width: 2 },
         },
         {
