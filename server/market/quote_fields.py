@@ -23,8 +23,16 @@ def board_label(symbol: str) -> str:
     return "A股"
 
 
-def limit_pct(symbol: str) -> float:
-    """Daily limit percentage (simplified ST/注册制 rules)."""
+def is_st_name(name: str | None) -> bool:
+    """ST / *ST / S*ST 等风险警示股（名称含 ST）。"""
+    n = str(name or "").upper().replace(" ", "").replace("＊", "*")
+    return "ST" in n
+
+
+def limit_pct(symbol: str, name: str | None = None) -> float:
+    """Daily limit percentage：ST ±5%；创业/科创 ±20%；北交所 ±30%；主板 ±10%。"""
+    if is_st_name(name):
+        return 0.05
     label = board_label(symbol)
     if label in {"创业板", "科创板"}:
         return 0.20
@@ -33,13 +41,55 @@ def limit_pct(symbol: str) -> float:
     return 0.10
 
 
-def calc_limit_prices(prev_close: float | None, symbol: str) -> tuple[float | None, float | None]:
+def calc_limit_prices(
+    prev_close: float | None,
+    symbol: str,
+    name: str | None = None,
+) -> tuple[float | None, float | None]:
     if prev_close is None or prev_close <= 0:
         return None, None
-    pct = limit_pct(symbol)
+    pct = limit_pct(symbol, name)
     up = round(prev_close * (1 + pct) + 1e-8, 2)
     down = round(prev_close * (1 - pct) + 1e-8, 2)
     return up, down
+
+
+_TICK = 0.011  # 价格比较容差（分）
+
+
+def _near(a: float, b: float, tol: float = _TICK) -> bool:
+    return abs(float(a) - float(b)) <= tol
+
+
+def detect_limit_state(
+    *,
+    symbol: str,
+    name: str | None = None,
+    high: float | None,
+    low: float | None,
+    close: float | None,
+    prev_close: float | None,
+) -> str | None:
+    """封板状态：sealed_all_day（一字）| sealed（触板收盘封住）| None。"""
+    if close is None or prev_close is None or high is None or low is None:
+        return None
+    if float(prev_close) <= 0 or float(close) <= 0:
+        return None
+    limit_up, _ = calc_limit_prices(float(prev_close), symbol, name)
+    if limit_up is None:
+        return None
+    if not _near(float(close), float(limit_up)):
+        return None
+    h, lo, c = float(high), float(low), float(close)
+    if _near(h, c) and _near(lo, c):
+        return "sealed_all_day"
+    if _near(h, c) and lo < c - _TICK:
+        return "sealed"
+    return None
+
+
+LIMIT_RELIABILITY_NOTE = "一字/封板日：成交机械计为流出，主力净额参考价值低"
+SEALED_DIVERGENCE_NOTE = "炸板历史未知，信号可信度中等"
 
 
 def calc_amplitude(high: float | None, low: float | None, prev_close: float | None) -> float | None:

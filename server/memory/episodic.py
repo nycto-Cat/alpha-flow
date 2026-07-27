@@ -132,8 +132,8 @@ async def summarize_session(session_id: str) -> dict[str, Any] | None:
         [(f"公司_{s}", "Company") for s in symbols],
         session_id=session_id,
     )
-    for s in symbols:
-        await working.upsert_watchlist(s)
+    # 自选仅允许：用户手动加自选，或对话中明确要求「加入自选」后由工具写入。
+    # 禁止会话摘要/标的抽取自动 upsert_watchlist。
 
     from server.knowledge.ingest import ingest_document
 

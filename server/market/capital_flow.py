@@ -343,6 +343,7 @@ async def _load_daily_universe(trade_date: date) -> list[dict[str, Any]]:
                     StockDaily.turnover,
                     StockDaily.industry,
                     StockDaily.name,
+                    StockDaily.close,
                 ).where(StockDaily.trade_date == trade_date)
             )
         ).all()
@@ -354,6 +355,7 @@ async def _load_daily_universe(trade_date: date) -> list[dict[str, Any]]:
                 "turnover": r.turnover,
                 "industry": r.industry or "",
                 "name": r.name or "",
+                "close": r.close,
             }
             for r in rows
         ]
@@ -367,6 +369,7 @@ async def _load_daily_universe(trade_date: date) -> list[dict[str, Any]]:
                     StockSnapshot.turnover,
                     StockSnapshot.industry,
                     StockSnapshot.name,
+                    StockSnapshot.latest,
                 )
             )
         ).all()
@@ -377,9 +380,193 @@ async def _load_daily_universe(trade_date: date) -> list[dict[str, Any]]:
             "turnover": r.turnover,
             "industry": r.industry or "",
             "name": r.name or "",
+            "close": r.latest,
         }
         for r in snaps
     ]
+
+
+async def _load_prev_closes(trade_date: date, symbols: list[str]) -> dict[str, float]:
+    """Previous trading-day close for limit-price calc."""
+    if not symbols:
+        return {}
+    factory = get_session_factory()
+    async with factory() as db:
+        prev_d = (
+            await db.execute(
+                select(func.max(StockDaily.trade_date)).where(StockDaily.trade_date < trade_date)
+            )
+        ).scalar_one_or_none()
+        if prev_d is None:
+            return {}
+        rows = (
+            await db.execute(
+                select(StockDaily.symbol, StockDaily.close).where(
+                    StockDaily.trade_date == prev_d,
+                    StockDaily.symbol.in_(symbols),
+                    StockDaily.close.is_not(None),
+                )
+            )
+        ).all()
+    out: dict[str, float] = {}
+    for sym, close in rows:
+        code = normalize_symbol(str(sym))
+        if code and close is not None:
+            out[code] = float(close)
+    return out
+
+
+def _load_ohlc_from_qlib(trade_date: date, symbols: list[str]) -> dict[str, dict[str, float]]:
+    """Batch $high/$low/$close/$open for trade_date from local qlib (best-effort)."""
+    if not symbols:
+        return {}
+    try:
+        from server.market.qlib_pipeline import qlib_data_root, to_qlib_symbol
+        import qlib
+        from qlib.constant import REG_CN
+        from qlib.data import D
+    except Exception:  # noqa: BLE001
+        return {}
+    root = qlib_data_root()
+    if not root.exists():
+        return {}
+    try:
+        qlib.init(provider_uri=str(root.resolve()), region=REG_CN)
+        codes = []
+        code_to_sym: dict[str, str] = {}
+        for s in symbols:
+            code = to_qlib_symbol(s).upper()
+            codes.append(code)
+            code_to_sym[code] = normalize_symbol(s)
+        # Deduplicate while preserving order
+        uniq = list(dict.fromkeys(codes))
+        df = D.features(
+            uniq,
+            ["$open", "$high", "$low", "$close"],
+            start_time=trade_date.isoformat(),
+            end_time=trade_date.isoformat(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("qlib ohlc load failed for %s: %s", trade_date, exc)
+        return {}
+    if df is None or getattr(df, "empty", True):
+        return {}
+    out: dict[str, dict[str, float]] = {}
+    try:
+        import pandas as pd
+
+        if isinstance(df.index, pd.MultiIndex):
+            # index: instrument, datetime
+            for idx, row in df.iterrows():
+                inst = str(idx[0]).upper() if isinstance(idx, tuple) else str(idx).upper()
+                sym = code_to_sym.get(inst) or normalize_symbol(inst)
+                try:
+                    out[sym] = {
+                        "open": float(row["$open"]),
+                        "high": float(row["$high"]),
+                        "low": float(row["$low"]),
+                        "close": float(row["$close"]),
+                    }
+                except (TypeError, ValueError, KeyError):
+                    continue
+        else:
+            # Single instrument fallback
+            if len(uniq) == 1:
+                row = df.iloc[-1]
+                sym = code_to_sym.get(uniq[0]) or normalize_symbol(uniq[0])
+                out[sym] = {
+                    "open": float(row["$open"]),
+                    "high": float(row["$high"]),
+                    "low": float(row["$low"]),
+                    "close": float(row["$close"]),
+                }
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("qlib ohlc parse failed: %s", exc)
+        return {}
+    return out
+
+
+def annotate_limit_state_meta(
+    stock_rows: list[dict[str, Any]],
+    *,
+    ohlc_by_symbol: dict[str, dict[str, float]],
+    prev_close_by_symbol: dict[str, float],
+) -> list[dict[str, Any]]:
+    """Write meta.limit_state / real_reliability onto stock capital-flow rows."""
+    from server.market.quote_fields import (
+        LIMIT_RELIABILITY_NOTE,
+        detect_limit_state,
+        limit_pct,
+    )
+
+    for r in stock_rows:
+        sym = normalize_symbol(str(r.get("scope_key") or ""))
+        if not sym:
+            continue
+        meta = dict(r.get("meta") or {})
+        name = str(meta.get("name") or "")
+        bar = ohlc_by_symbol.get(sym) or {}
+        state = detect_limit_state(
+            symbol=sym,
+            name=name,
+            high=bar.get("high"),
+            low=bar.get("low"),
+            close=bar.get("close"),
+            prev_close=prev_close_by_symbol.get(sym),
+        )
+        if state:
+            meta["limit_state"] = state
+            is_real = str(r.get("method") or "") in _REAL_METHODS
+            net = float(r.get("net_inflow") or 0)
+            main = r.get("main_net_inflow")
+            main_v = float(main) if main is not None else net
+            if is_real and (net < 0 or main_v < 0):
+                meta["real_reliability"] = "low"
+                meta["real_reliability_note"] = LIMIT_RELIABILITY_NOTE
+            meta["limit_pct"] = limit_pct(sym, name)
+        r["meta"] = meta
+    return stock_rows
+
+
+async def attach_limit_state_to_stocks(
+    stock_rows: list[dict[str, Any]],
+    trade_date: date,
+) -> list[dict[str, Any]]:
+    """Job helper: load OHLC + prev_close and annotate limit_state on stock rows."""
+    from server.market.quote_fields import limit_pct
+
+    symbols = [
+        normalize_symbol(str(r.get("scope_key") or ""))
+        for r in stock_rows
+        if r.get("scope_key")
+    ]
+    symbols = [s for s in symbols if s]
+    prev_map = await _load_prev_closes(trade_date, symbols)
+
+    # Prefer near-limit / real-source rows for qlib OHLC batch
+    slim: list[str] = []
+    for r in stock_rows:
+        sym = normalize_symbol(str(r.get("scope_key") or ""))
+        if not sym:
+            continue
+        name = str((r.get("meta") or {}).get("name") or "")
+        chg = (r.get("meta") or {}).get("change_pct")
+        lim = limit_pct(sym, name) * 100.0
+        near_limit = chg is not None and float(chg) >= lim * 0.9
+        is_real = str(r.get("method") or "") in _REAL_METHODS
+        if near_limit or (is_real and float(r.get("net_inflow") or 0) < 0):
+            slim.append(sym)
+    slim = list(dict.fromkeys(slim)) or symbols[:800]
+
+    ohlc: dict[str, dict[str, float]] = {}
+    for i in range(0, len(slim), 600):
+        ohlc.update(_load_ohlc_from_qlib(trade_date, slim[i : i + 600]))
+
+    return annotate_limit_state_meta(
+        stock_rows,
+        ohlc_by_symbol=ohlc,
+        prev_close_by_symbol=prev_map,
+    )
 
 
 async def upsert_capital_rows(
@@ -462,6 +649,7 @@ def merge_stock_rows(
                         **dict(real.get("meta") or {}),
                         "name": (real.get("meta") or {}).get("name") or u.get("name") or "",
                         "industry": u.get("industry") or "",
+                        "change_pct": u.get("change_pct"),
                     },
                 }
             )
@@ -482,6 +670,7 @@ def merge_stock_rows(
                         "name": u.get("name") or "",
                         "industry": u.get("industry") or "",
                         "estimate": True,
+                        "change_pct": u.get("change_pct"),
                     },
                 }
             )
@@ -828,6 +1017,10 @@ async def run_capital_flow_job(*, trade_date: date | None = None) -> dict[str, A
     real_by = {r["scope_key"]: r for r in real_rows}
     universe = await _load_daily_universe(td)
     stock_rows = merge_stock_rows(universe, real_by)
+    try:
+        stock_rows = await attach_limit_state_to_stocks(stock_rows, td)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("attach_limit_state_to_stocks failed: %s", exc)
     stock_written = await upsert_capital_rows(td, stock_rows)
 
     agg = await aggregate_day_from_stocks(stock_rows, td)
@@ -1045,6 +1238,7 @@ def stock_flow_summary(rows: list[CapitalFlow]) -> dict[str, Any]:
         and latest_est != 0
         and (latest_net * latest_est) < 0
     )
+    latest_meta = dict(getattr(latest, "meta", None) or {})
     return {
         "net_5d": net_5,
         "net_20d": net_20,
@@ -1056,6 +1250,9 @@ def stock_flow_summary(rows: list[CapitalFlow]) -> dict[str, Any]:
         "latest_main_net_inflow": latest.main_net_inflow,
         "latest_est_net_inflow": latest_est,
         "caliber_split": caliber_split,
+        "limit_state": latest_meta.get("limit_state"),
+        "real_reliability": latest_meta.get("real_reliability"),
+        "real_reliability_note": latest_meta.get("real_reliability_note"),
     }
 
 

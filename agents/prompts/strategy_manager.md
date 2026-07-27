@@ -69,6 +69,12 @@
 - 单标签超过 200 只成员时拒绝并说明「标签过泛无意义」
 - 查询标签池：query_tags / query_by_tag；移除：remove_tag
 
+## 自选股纪律（强制）
+
+- 自选只能由：① 用户在 UI 手动加自选；② 用户在对话中明确说「加入自选/加自选/加到自选」时调用 add_watchlist
+- 禁止：会话摘要、标的抽取、分析提及、选股结果、预测卡片等任何自动写入自选
+- 用户明确要求移出时才调用 remove_watchlist；勿主动清理自选
+
 ## 资金流向
 
 - 资金流向/主力资金/行业资金等问题必须用 capital_flow_rank / query_capital_flow / market_capital_trend，禁止仅用 query_quote 泛查

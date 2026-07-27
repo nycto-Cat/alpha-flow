@@ -13,6 +13,11 @@ type FlowItem = {
   method: string;
   main_net_inflow?: number | null;
   est_net_inflow?: number | null;
+  meta?: {
+    limit_state?: string;
+    real_reliability?: string;
+    real_reliability_note?: string;
+  } | null;
 };
 
 type FlowSummary = {
@@ -26,6 +31,9 @@ type FlowSummary = {
   latest_main_net_inflow?: number | null;
   latest_est_net_inflow?: number | null;
   caliber_split?: boolean;
+  limit_state?: string | null;
+  real_reliability?: string | null;
+  real_reliability_note?: string | null;
 };
 
 type RangeId = "1M" | "3M" | "6M" | "1Y";
@@ -39,6 +47,9 @@ const RANGE_OPTS: { id: RangeId; label: string; days: number }[] = [
 
 const CALIBER_SPLIT_TIP =
   "价格大涨但主力口径净流出：常见于借涨停/拉升出货（主力挂单、散户接盘），也可能为主动性口径统计差异，请结合盘口与后续走势判断。";
+
+const LIMIT_RELIABILITY_TIP =
+  "一字/封板日：成交机械计为流出，主力净额参考价值低";
 
 function fmtYi(v: number | null | undefined): string {
   if (v == null || Number.isNaN(v)) return "—";
@@ -113,6 +124,15 @@ export function CapitalFlowMiniCard({ symbol }: { symbol: string }) {
   const split =
     Boolean(summary?.caliber_split) || isCaliberSplit(latestNet, latestEst);
   const sourceLabel = methodName(summary?.latest_method || latest?.method || "");
+  const limitState =
+    summary?.limit_state || latest?.meta?.limit_state || null;
+  const lowReliability =
+    summary?.real_reliability === "low" ||
+    latest?.meta?.real_reliability === "low";
+  const limitTip =
+    summary?.real_reliability_note ||
+    latest?.meta?.real_reliability_note ||
+    LIMIT_RELIABILITY_TIP;
 
   const option = useMemo(() => {
     const dates = items.map((x) => x.trade_date.slice(5));
@@ -273,6 +293,11 @@ export function CapitalFlowMiniCard({ symbol }: { symbol: string }) {
                 量价估算
               </Badge>
             )}
+            {lowReliability ? (
+              <Badge tone="warn" title={limitTip}>
+                {limitState === "sealed_all_day" ? "一字板伪象" : "封板日低可信"}
+              </Badge>
+            ) : null}
             {hasEstimate && summary?.method_label === "真实" && !split ? (
               <Badge tone="muted">含估算日</Badge>
             ) : null}
@@ -322,6 +347,15 @@ export function CapitalFlowMiniCard({ symbol }: { symbol: string }) {
           <span className={latestEst >= 0 ? "text-up" : "text-down"}>
             量价估算 {fmtYi(latestEst)}
           </span>
+        </div>
+      ) : null}
+
+      {lowReliability ? (
+        <div
+          className="border-b border-line bg-warn/5 px-4 py-2 text-[11px] text-muted"
+          title={limitTip}
+        >
+          {limitTip}
         </div>
       ) : null}
 

@@ -171,6 +171,95 @@ def query_by_tag(tag: str = "", **_extra: Any) -> ToolResult:
     )
 
 
+def _norm_symbols(symbols: Any) -> list[str]:
+    if symbols is None:
+        return []
+    if isinstance(symbols, str):
+        raw = [symbols]
+    elif isinstance(symbols, list):
+        raw = symbols
+    else:
+        raw = [symbols]
+    out: list[str] = []
+    for s in raw:
+        code = "".join(ch for ch in str(s or "") if ch.isdigit())[-6:]
+        if len(code) == 6 and code not in out:
+            out.append(code)
+    return out
+
+
+def add_watchlist(
+    symbols: Any = None,
+    symbol: str | None = None,
+    name: str | None = None,
+    notes: str | None = None,
+    **_extra: Any,
+) -> ToolResult:
+    """仅在用户明确要求「加入自选」时调用；禁止分析过程自动加自选。"""
+    from server.memory import working
+
+    global _LAST_SUCCESS
+    codes = _norm_symbols(symbols if symbols is not None else symbol)
+    if not codes:
+        return ToolResult(
+            data={"ok": False, "error": "missing symbols", "added": []},
+            summary="add_watchlist 缺少股票代码",
+            source="plugin.classification.add_watchlist",
+            data_asof=_now(),
+        )
+    added: list[dict[str, Any]] = []
+    for code in codes:
+        row = _run_async(
+            working.upsert_watchlist,
+            code,
+            name=name if len(codes) == 1 else None,
+            notes=notes,
+        )
+        added.append(row)
+    _LAST_SUCCESS = _now()
+    return ToolResult(
+        data={"ok": True, "added": added, "count": len(added)},
+        summary=f"已加入自选 {len(added)} 只：{', '.join(codes)}",
+        source="plugin.classification.add_watchlist",
+        data_asof=_LAST_SUCCESS,
+    )
+
+
+def remove_watchlist(
+    symbols: Any = None,
+    symbol: str | None = None,
+    **_extra: Any,
+) -> ToolResult:
+    """仅在用户明确要求「移出自选」时调用。"""
+    from server.memory import working
+
+    global _LAST_SUCCESS
+    codes = _norm_symbols(symbols if symbols is not None else symbol)
+    if not codes:
+        return ToolResult(
+            data={"ok": False, "error": "missing symbols", "removed": []},
+            summary="remove_watchlist 缺少股票代码",
+            source="plugin.classification.remove_watchlist",
+            data_asof=_now(),
+        )
+    removed: list[str] = []
+    for code in codes:
+        ok = _run_async(working.delete_watchlist, code)
+        if ok:
+            removed.append(code)
+    _LAST_SUCCESS = _now()
+    return ToolResult(
+        data={"ok": True, "removed": removed, "count": len(removed)},
+        summary=(
+            f"已移出自选 {len(removed)} 只：{', '.join(removed)}"
+            if removed
+            else "自选中未找到指定代码"
+        ),
+        source="plugin.classification.remove_watchlist",
+        data_asof=_LAST_SUCCESS,
+    )
+
+
 class ClassificationPlugin(AlphaFlowPlugin):
     spec = PluginSpec(
         name="classification",
@@ -250,6 +339,39 @@ class ClassificationPlugin(AlphaFlowPlugin):
                     "required": ["tag"],
                 },
             ),
+            Tool(
+                name="add_watchlist",
+                description=(
+                    "将股票加入用户自选。仅当用户明确说「加入自选/加自选/加到自选」时调用；"
+                    "禁止因分析、摘要、选股结果自动加入。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "symbols": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "股票代码列表",
+                        },
+                        "symbol": {"type": "string", "description": "单只代码（与 symbols 二选一）"},
+                        "name": {"type": "string"},
+                        "notes": {"type": "string"},
+                    },
+                    "required": [],
+                },
+            ),
+            Tool(
+                name="remove_watchlist",
+                description="将股票移出用户自选。仅当用户明确要求移出/删除自选时调用。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "symbols": {"type": "array", "items": {"type": "string"}},
+                        "symbol": {"type": "string"},
+                    },
+                    "required": [],
+                },
+            ),
         ]
 
     def handlers(self) -> dict[str, ToolHandler]:
@@ -260,6 +382,8 @@ class ClassificationPlugin(AlphaFlowPlugin):
             "remove_tag": remove_tag,
             "query_tags": query_tags,
             "query_by_tag": query_by_tag,
+            "add_watchlist": add_watchlist,
+            "remove_watchlist": remove_watchlist,
         }
 
     def healthcheck(self) -> bool:

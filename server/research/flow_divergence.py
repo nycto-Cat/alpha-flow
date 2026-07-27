@@ -10,6 +10,7 @@ import pandas as pd
 from sqlalchemy import select
 
 from server.market.capital_flow import SCOPE_STOCK
+from server.market.quote_fields import SEALED_DIVERGENCE_NOTE
 from server.market.symbol_sources import normalize_symbol
 from server.storage.db import get_session_factory
 from server.storage.models import AnalysisCard, CapitalFlow, StockDaily
@@ -176,21 +177,55 @@ def detect_single_day_caliber_split(
     }
 
 
+def apply_limit_state_gate(
+    hit: dict[str, Any] | None,
+    limit_state: str | None,
+) -> dict[str, Any] | None:
+    """封板伪象：一字板跳过价涨资出；触板封住保留但降可信度。"""
+    if not hit:
+        return None
+    state = str(limit_state or "")
+    if hit.get("direction") != DIR_UP_OUT:
+        if state:
+            hit = {**hit, "limit_state": state}
+        return hit
+    if state == "sealed_all_day":
+        return None
+    if state == "sealed":
+        narrative = str(hit.get("narrative") or "")
+        note = SEALED_DIVERGENCE_NOTE
+        if note not in narrative:
+            narrative = f"{narrative}；{note}" if narrative else note
+        return {
+            **hit,
+            "limit_state": state,
+            "signal_confidence": "medium",
+            "narrative": narrative,
+            "severity": "info" if hit.get("caliber") == CALIBER_EST else hit.get("severity"),
+            "confidence_note": note,
+        }
+    if state:
+        return {**hit, "limit_state": state}
+    return hit
+
+
 def detect_divergence_frame(
     flow_df: pd.DataFrame,
     close_df: pd.DataFrame,
     *,
     asof: date | None = None,
 ) -> list[dict[str, Any]]:
-    """flow_df: symbol, trade_date, net_inflow, main_net_inflow, est_net_inflow, method.
+    """flow_df: symbol, trade_date, net_inflow, main_net_inflow, est_net_inflow, method[, limit_state].
 
     Prefer main_net_inflow（真实源）over est；另检测单日双口径分歧
    （价涨/涨停且主力净流出、估算净流入）。
+    sealed_all_day 跳过价涨资出；sealed 保留并注明可信度中等。
     """
     if flow_df is None or flow_df.empty or close_df is None or close_df.empty:
         return []
     hits: list[dict[str, Any]] = []
     symbols = sorted(set(flow_df["symbol"].astype(str)) & set(close_df["symbol"].astype(str)))
+    has_limit_col = "limit_state" in flow_df.columns
     for sym in symbols:
         f = flow_df[flow_df["symbol"] == sym].sort_values("trade_date")
         c = close_df[close_df["symbol"] == sym].sort_values("trade_date")
@@ -201,6 +236,13 @@ def detect_divergence_frame(
             continue
 
         last_d = f["trade_date"].iloc[-1]
+        last_flow = f.iloc[-1]
+        limit_state = None
+        if has_limit_col:
+            ls = last_flow.get("limit_state")
+            if ls is not None and str(ls) not in {"", "nan", "None"}:
+                limit_state = str(ls)
+
         hit: dict[str, Any] | None = None
 
         # 5 日窗口（main_net 优先）
@@ -237,7 +279,6 @@ def detect_divergence_frame(
 
         # 单日双口径：涨停/大涨 + 真实主力流出 + 估算流入
         if hit is None:
-            last_flow = f.iloc[-1]
             c_upto = c[c["trade_date"] <= last_d].tail(2)
             if len(c_upto) >= 2:
                 prev_close = float(c_upto["close"].iloc[0])
@@ -259,6 +300,7 @@ def detect_divergence_frame(
                     est_net=est_v,
                 )
 
+        hit = apply_limit_state_gate(hit, limit_state)
         if not hit:
             continue
         hits.append(
@@ -329,6 +371,7 @@ async def scan_flow_divergence(
                     CapitalFlow.main_net_inflow,
                     CapitalFlow.est_net_inflow,
                     CapitalFlow.method,
+                    CapitalFlow.meta,
                 ).where(
                     CapitalFlow.scope == SCOPE_STOCK,
                     CapitalFlow.trade_date.in_(window),
@@ -362,6 +405,7 @@ async def scan_flow_divergence(
                 "main_net_inflow": r.main_net_inflow,
                 "est_net_inflow": r.est_net_inflow,
                 "method": r.method,
+                "limit_state": (r.meta or {}).get("limit_state") if isinstance(r.meta, dict) else None,
             }
             for r in flow_rows
         ]
@@ -509,7 +553,16 @@ async def persist_divergence_cards(
             )
         ]
         conf = 0.6 if caliber == CALIBER_REAL else 0.45
-        if caliber == CALIBER_REAL:
+        limit_state = str(it.get("limit_state") or "")
+        if limit_state == "sealed":
+            conf = min(conf, 0.5)
+            if SEALED_DIVERGENCE_NOTE not in safe_narrative:
+                safe_narrative = f"{safe_narrative}；{SEALED_DIVERGENCE_NOTE}"
+            conf_note = (
+                f"背离信号·{caliber_label}口径｜{SEALED_DIVERGENCE_NOTE}；"
+                f"默认置信度 {conf:.2f}"
+            )
+        elif caliber == CALIBER_REAL:
             conf_note = (
                 f"背离信号·{caliber_label}口径（消费 main_net_inflow，非 est）："
                 f"证据较硬，默认置信度 {conf:.2f}"
@@ -549,6 +602,8 @@ async def persist_divergence_cards(
                 "method_label": caliber_label,
                 "caliber_split": bool(it.get("caliber_split")),
                 "window": it.get("window") or "5d",
+                "limit_state": limit_state or None,
+                "signal_confidence": it.get("signal_confidence"),
                 "name": stock_name,
                 "confidence_note": conf_note,
             },
