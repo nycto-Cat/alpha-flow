@@ -603,3 +603,39 @@ class CapitalFlow(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
+
+class StockMinuteBar(Base):
+    """Intraday OHLC bars: period in {'5','30','60'}; volume in 手, amount in 元."""
+
+    __tablename__ = "stock_minute_bars"
+    __table_args__ = (
+        UniqueConstraint("symbol", "period", "ts", name="uq_stock_minute_bars_sym_period_ts"),
+        Index("ix_stock_minute_bars_sym_period_ts", "symbol", "period", "ts"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(16), nullable=False)
+    period: Mapped[str] = mapped_column(String(4), nullable=False)
+    ts: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    open: Mapped[float] = mapped_column(Float, nullable=False)
+    high: Mapped[float] = mapped_column(Float, nullable=False)
+    low: Mapped[float] = mapped_column(Float, nullable=False)
+    close: Mapped[float] = mapped_column(Float, nullable=False)
+    volume: Mapped[float] = mapped_column(Float, nullable=False)  # 手
+    amount: Mapped[float | None] = mapped_column(Float, nullable=True)  # 元
+    source: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+
+
+class MinuteBarsBackfillProgress(Base):
+    """Checkpoint rows for scripts/backfill_minute_bars.py (resume-safe)."""
+
+    __tablename__ = "minute_bars_backfill_progress"
+
+    symbol: Mapped[str] = mapped_column(String(16), primary_key=True)
+    period: Mapped[str] = mapped_column(String(4), primary_key=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    detail: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+

@@ -1,0 +1,649 @@
+"""Minute-bar fetchers (THS / Tencent / EM) + upsert + daily job helpers.
+
+Periods stored as '5' | '30' | '60'. Volume unit: 手. Amount unit: 元.
+
+Sources:
+  - minute.ths  — d.10jqka.com.cn/v6/line (30/60 historical, year-segmented)
+  - minute.tx   — ifzq.gtimg.cn mkline (m5/m30 daily, ≤320 bars)
+  - minute.em   — akshare stock_zh_a_hist_min_em (fallback)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from datetime import date, datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import httpx
+from sqlalchemy import delete, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+from server.market.symbol_sources import normalize_symbol, to_em_symbol_dot, to_prefixed
+from server.research.freshness import append_status_history
+from server.storage.db import get_session_factory
+from server.storage.models import (
+    DataSourceStatus,
+    MinuteBarsBackfillProgress,
+    StockDaily,
+    StockMinuteBar,
+    StockSnapshot,
+)
+
+logger = logging.getLogger(__name__)
+sched_log = logging.getLogger("alphaflow.scheduler")
+
+CN_TZ = ZoneInfo("Asia/Shanghai")
+
+SOURCE_THS = "minute.ths"
+SOURCE_TX = "minute.tx"
+SOURCE_EM = "minute.em"
+
+PERIODS = frozenset({"5", "30", "60"})
+
+# THS v6 line period codes (unadjusted)
+_THS_PERIOD_CODE = {"30": "40", "60": "50"}
+
+_THS_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Referer": "https://stockpage.10jqka.com.cn/",
+}
+_TX_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; AlphaFlow/1.0)",
+    "Referer": "https://gu.qq.com/",
+}
+
+_THS_RATE_S = 0.3
+_JSONP_RE = re.compile(r"\((\{.*\})\)\s*$", re.S)
+
+EXPECTED_BARS_30M = 8
+EXPECTED_BARS_5M = 48
+RETENTION_5M_MONTHS = 6
+
+BarTuple = tuple[datetime, float, float, float, float, float, float | None]
+
+
+def _now_utc() -> datetime:
+    from datetime import timezone
+
+    return datetime.now(timezone.utc)
+
+
+def _f(v: Any) -> float | None:
+    try:
+        if v is None or v == "" or str(v) in ("-", "--", "None", "nan", "NaN"):
+            return None
+        x = float(v)
+        if x != x:
+            return None
+        return x
+    except (TypeError, ValueError):
+        return None
+
+
+def to_ths_line_code(symbol: str) -> str:
+    """THS hs_/sz_/bj_ prefix used by d.10jqka.com.cn/v6/line."""
+    code = normalize_symbol(symbol)
+    pref = to_prefixed(code)
+    if pref.startswith("sh"):
+        return f"hs_{code}"
+    if pref.startswith("bj"):
+        return f"bj_{code}"
+    return f"sz_{code}"
+
+
+def _parse_ts_compact(raw: str) -> datetime | None:
+    """Parse YYYYMMDDHHMM or YYYY-MM-DD HH:MM[:SS]."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        if re.fullmatch(r"\d{12}", s):
+            return datetime.strptime(s, "%Y%m%d%H%M")
+        if re.fullmatch(r"\d{14}", s):
+            return datetime.strptime(s[:12], "%Y%m%d%H%M")
+        if " " in s:
+            return datetime.strptime(s[:16], "%Y-%m-%d %H:%M")
+        if "-" in s and len(s) >= 10:
+            return datetime.strptime(s[:10], "%Y-%m-%d")
+    except ValueError:
+        return None
+    return None
+
+
+def _strip_jsonp(text: str) -> dict[str, Any]:
+    m = _JSONP_RE.search(text or "")
+    if not m:
+        raise RuntimeError("ths response not JSONP")
+    import json
+
+    obj = json.loads(m.group(1))
+    if not isinstance(obj, dict):
+        raise RuntimeError("ths JSONP payload not object")
+    return obj
+
+
+def _parse_ths_data_blob(data: str) -> list[BarTuple]:
+    """THS row: date,open,high,low,close,volume(股),amount(元),..."""
+    out: list[BarTuple] = []
+    if not data:
+        return out
+    for part in str(data).split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        cols = part.split(",")
+        if len(cols) < 6:
+            continue
+        ts = _parse_ts_compact(cols[0])
+        if ts is None:
+            continue
+        o, h, l, c = _f(cols[1]), _f(cols[2]), _f(cols[3]), _f(cols[4])
+        vol_shares = _f(cols[5])
+        amt = _f(cols[6]) if len(cols) > 6 else None
+        if None in (o, h, l, c) or vol_shares is None:
+            continue
+        vol_hands = float(vol_shares) / 100.0
+        out.append((ts, float(o), float(h), float(l), float(c), vol_hands, amt))
+    return out
+
+
+def fetch_minute_bars_ths(
+    symbol: str,
+    period: str,
+    start: date | None = None,
+    end: date | None = None,
+    *,
+    rate_s: float = _THS_RATE_S,
+) -> list[BarTuple]:
+    """Fetch 30/60m history from THS v6 line (year-segmented + 0.3s rate limit)."""
+    period = str(period)
+    if period not in ("30", "60"):
+        raise ValueError(f"THS only supports period 30/60, got {period}")
+    ths_p = _THS_PERIOD_CODE[period]
+    code = to_ths_line_code(symbol)
+    start = start or (date.today() - timedelta(days=100))
+    end = end or date.today()
+    if end < start:
+        start, end = end, start
+
+    years = list(range(start.year, end.year + 1))
+    bars: list[BarTuple] = []
+    with httpx.Client(timeout=25.0, headers=_THS_HEADERS, follow_redirects=True) as client:
+        # Probe all.js for sortYear (optional); always pull year files
+        meta_url = f"https://d.10jqka.com.cn/v6/line/{code}/{ths_p}/all.js"
+        try:
+            mr = client.get(meta_url)
+            time.sleep(rate_s)
+            if mr.status_code == 200 and mr.text:
+                meta = _strip_jsonp(mr.text)
+                sort_year = meta.get("sortYear") or []
+                if isinstance(sort_year, list) and sort_year:
+                    years = sorted(
+                        {
+                            int(y[0]) if isinstance(y, (list, tuple)) else int(y)
+                            for y in sort_year
+                            if y is not None
+                        }
+                    )
+                    years = [y for y in years if start.year <= y <= end.year] or years
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("ths all.js meta skip %s: %s", code, exc)
+
+        for y in years:
+            url = f"https://d.10jqka.com.cn/v6/line/{code}/{ths_p}/{y}.js"
+            try:
+                r = client.get(url)
+                time.sleep(rate_s)
+                if r.status_code != 200 or not r.text:
+                    continue
+                obj = _strip_jsonp(r.text)
+                chunk = _parse_ths_data_blob(str(obj.get("data") or ""))
+                bars.extend(chunk)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("ths year fetch fail %s %s: %s", code, y, exc)
+                continue
+
+    # Filter window (inclusive by calendar date)
+    filtered = [b for b in bars if start <= b[0].date() <= end]
+    # Dedup by ts
+    by_ts: dict[datetime, BarTuple] = {b[0]: b for b in filtered}
+    return [by_ts[k] for k in sorted(by_ts)]
+
+
+def _tx_amount(o: float, h: float, l: float, c: float, vol_hands: float) -> float:
+    """TX field[7] is turnover bp, not amount — estimate 成交额=量(手)×100×均价."""
+    avg = (o + h + l + c) / 4.0
+    return float(vol_hands) * 100.0 * avg
+
+
+def fetch_minute_bars_tx(symbol: str, period: str) -> list[BarTuple]:
+    """Fetch recent m5/m30 from Tencent mkline (≤320 bars)."""
+    period = str(period)
+    if period not in ("5", "30"):
+        raise ValueError(f"TX mkline supports period 5/30, got {period}")
+    pref = to_prefixed(symbol)
+    mk = "m5" if period == "5" else "m30"
+    url = f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={pref},{mk},,320"
+    with httpx.Client(timeout=15.0, headers=_TX_HEADERS, follow_redirects=True) as client:
+        r = client.get(url)
+        r.raise_for_status()
+        payload = r.json()
+    node = ((payload or {}).get("data") or {}).get(pref) or {}
+    rows = node.get(mk) or []
+    out: list[BarTuple] = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            continue
+        ts = _parse_ts_compact(str(row[0]))
+        if ts is None:
+            continue
+        o, c, h, l = _f(row[1]), _f(row[2]), _f(row[3]), _f(row[4])
+        vol = _f(row[5])
+        if None in (o, c, h, l) or vol is None:
+            continue
+        amt = _tx_amount(float(o), float(h), float(l), float(c), float(vol))
+        out.append((ts, float(o), float(h), float(l), float(c), float(vol), amt))
+    if not out:
+        raise RuntimeError(f"empty TX mkline {pref} {mk}")
+    return out
+
+
+def fetch_minute_bars_em(
+    symbol: str,
+    period: str,
+    start: date | None = None,
+    end: date | None = None,
+) -> list[BarTuple]:
+    """Eastmoney minute hist via akshare (fallback)."""
+    import akshare as ak
+
+    period = str(period)
+    period_map = {"5": "5", "30": "30", "60": "60"}
+    if period not in period_map:
+        raise ValueError(f"EM supports 5/30/60, got {period}")
+    end = end or date.today()
+    start = start or (end - timedelta(days=5))
+    sym = to_em_symbol_dot(symbol)
+    df = ak.stock_zh_a_hist_min_em(
+        symbol=normalize_symbol(symbol),
+        start_date=f"{start.isoformat()} 09:30:00",
+        end_date=f"{end.isoformat()} 15:00:00",
+        period=period_map[period],
+        adjust="",
+    )
+    if df is None or getattr(df, "empty", True):
+        raise RuntimeError(f"empty EM min hist {sym}")
+    out: list[BarTuple] = []
+    # columns vary: 时间/开盘/收盘/最高/最低/成交量/成交额
+    cols = {str(c): c for c in df.columns}
+    tcol = cols.get("时间") or list(df.columns)[0]
+    for _, row in df.iterrows():
+        ts = _parse_ts_compact(str(row[tcol]))
+        if ts is None:
+            try:
+                ts = datetime.fromisoformat(str(row[tcol])[:19])
+            except ValueError:
+                continue
+        o = _f(row.get("开盘") if "开盘" in df.columns else row.iloc[1])
+        c = _f(row.get("收盘") if "收盘" in df.columns else row.iloc[2])
+        h = _f(row.get("最高") if "最高" in df.columns else row.iloc[3])
+        l = _f(row.get("最低") if "最低" in df.columns else row.iloc[4])
+        vol = _f(row.get("成交量") if "成交量" in df.columns else row.iloc[5])
+        amt = _f(row.get("成交额") if "成交额" in df.columns else None)
+        if None in (o, h, l, c) or vol is None:
+            continue
+        # EM 成交量 often 手 already for min_em
+        out.append((ts, float(o), float(h), float(l), float(c), float(vol), amt))
+    if not out:
+        raise RuntimeError(f"parsed 0 EM bars {sym}")
+    return out
+
+
+async def _upsert_source_status(
+    source: str,
+    *,
+    status: str,
+    note: str,
+    success: bool = False,
+    fail_delta: int = 0,
+) -> None:
+    now = _now_utc()
+    factory = get_session_factory()
+    async with factory() as db:
+        row = await db.get(DataSourceStatus, source)
+        if row is None:
+            detail: dict[str, Any] = {"consecutive_failures": 0 if success else max(1, fail_delta)}
+            if not success:
+                detail["last_error"] = note[:500]
+            row = DataSourceStatus(
+                source=source,
+                category="quote",
+                last_success_at=now if success else None,
+                last_data_asof=now if success else None,
+                threshold_min=24 * 60,
+                status=status,
+                detail=append_status_history(
+                    detail,
+                    now=now,
+                    status=status,
+                    last_success_at=now if success else None,
+                    last_data_asof=now if success else None,
+                    note=note,
+                ),
+            )
+            db.add(row)
+        else:
+            detail = dict(row.detail or {})
+            streak = int(detail.get("consecutive_failures") or 0)
+            if success:
+                streak = 0
+            else:
+                streak = streak + max(1, fail_delta)
+            detail["consecutive_failures"] = streak
+            if not success:
+                detail["last_error"] = note[:500]
+            row.category = "quote"
+            row.status = "down" if streak >= 3 and not success else status
+            if success:
+                row.last_success_at = now
+                row.last_data_asof = now
+            row.detail = append_status_history(
+                detail,
+                now=now,
+                status=row.status,
+                last_success_at=row.last_success_at,
+                last_data_asof=row.last_data_asof,
+                note=note,
+            )
+            row.updated_at = now
+        await db.commit()
+
+
+async def record_source_ok(source: str, note: str = "ok") -> None:
+    await _upsert_source_status(source, status="fresh", note=note, success=True)
+
+
+async def record_source_fail(source: str, error: str) -> None:
+    await _upsert_source_status(source, status="stale", note=error, success=False, fail_delta=1)
+
+
+def bars_to_rows(
+    symbol: str,
+    period: str,
+    bars: list[BarTuple],
+    *,
+    source: str,
+) -> list[dict[str, Any]]:
+    sym = normalize_symbol(symbol)
+    out: list[dict[str, Any]] = []
+    for ts, o, h, l, c, vol, amt in bars:
+        out.append(
+            {
+                "symbol": sym,
+                "period": str(period),
+                "ts": ts,
+                "open": float(o),
+                "high": float(h),
+                "low": float(l),
+                "close": float(c),
+                "volume": float(vol),
+                "amount": float(amt) if amt is not None else None,
+                "source": source[:32],
+            }
+        )
+    return out
+
+
+async def upsert_minute_bars(rows: list[dict[str, Any]], *, chunk: int = 800) -> int:
+    if not rows:
+        return 0
+    factory = get_session_factory()
+    written = 0
+    async with factory() as db:
+        for i in range(0, len(rows), chunk):
+            part = rows[i : i + chunk]
+            stmt = pg_insert(StockMinuteBar).values(part)
+            stmt = stmt.on_conflict_do_update(
+                constraint="uq_stock_minute_bars_sym_period_ts",
+                set_={
+                    "open": stmt.excluded.open,
+                    "high": stmt.excluded.high,
+                    "low": stmt.excluded.low,
+                    "close": stmt.excluded.close,
+                    "volume": stmt.excluded.volume,
+                    "amount": stmt.excluded.amount,
+                    "source": stmt.excluded.source,
+                },
+            )
+            await db.execute(stmt)
+            written += len(part)
+        await db.commit()
+    return written
+
+
+async def list_universe_symbols() -> list[str]:
+    """Prefer stock_daily latest day, else snapshots."""
+    factory = get_session_factory()
+    async with factory() as db:
+        max_d = (await db.execute(select(func.max(StockDaily.trade_date)))).scalar_one_or_none()
+        if max_d is not None:
+            rows = (
+                await db.execute(
+                    select(StockDaily.symbol).where(StockDaily.trade_date == max_d).distinct()
+                )
+            ).scalars().all()
+            codes = sorted({normalize_symbol(s) for s in rows if s})
+            if len(codes) >= 100:
+                return codes
+        rows = (await db.execute(select(StockSnapshot.symbol))).scalars().all()
+        codes = sorted({normalize_symbol(s) for s in rows if s})
+        if codes:
+            return codes
+    # Last resort
+    from server.market.qlib_pipeline import resolve_universe
+
+    return [normalize_symbol(s) for s in resolve_universe("all")]
+
+
+def _filter_bars_on_date(bars: list[BarTuple], day: date) -> list[BarTuple]:
+    return [b for b in bars if b[0].date() == day]
+
+
+def fetch_minute_bars_daily(
+    symbol: str,
+    period: str,
+) -> tuple[list[BarTuple], str]:
+    """Daily path: TX first, EM fallback. Returns (bars, source_tag)."""
+    errors: list[str] = []
+    try:
+        return fetch_minute_bars_tx(symbol, period), SOURCE_TX
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"tx:{exc}")
+    try:
+        bars = fetch_minute_bars_em(symbol, period)
+        return bars, SOURCE_EM
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"em:{exc}")
+    raise RuntimeError("; ".join(errors) or "all minute sources failed")
+
+
+async def ingest_symbol_day_tx(
+    symbol: str,
+    *,
+    trade_date: date | None = None,
+    periods: tuple[str, ...] = ("5", "30"),
+) -> dict[str, Any]:
+    """Pull TX (EM fallback) m5/m30 and upsert bars for one symbol."""
+    td = trade_date
+    written = 0
+    errors: list[str] = []
+    sources: list[str] = []
+    for period in periods:
+        try:
+            bars, src = await asyncio.to_thread(fetch_minute_bars_daily, symbol, period)
+            if td is not None:
+                bars = _filter_bars_on_date(bars, td)
+            rows = bars_to_rows(symbol, period, bars, source=src)
+            written += await upsert_minute_bars(rows)
+            sources.append(src)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{period}:{exc}")
+    if errors and written == 0:
+        raise RuntimeError("; ".join(errors))
+    return {
+        "symbol": normalize_symbol(symbol),
+        "written": written,
+        "errors": errors,
+        "sources": sources,
+    }
+
+
+async def run_minute_bars_job(
+    *,
+    trade_date: date | None = None,
+    periods: tuple[str, ...] = ("5", "30"),
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """Full-market daily ingest from Tencent (5m + 30m)."""
+    from server.market.capital_flow import resolve_trade_date
+
+    td = await resolve_trade_date(trade_date)
+    # Monthly retention for 5m on the 1st
+    retained = 0
+    if datetime.now(CN_TZ).day == 1:
+        retained = await cleanup_old_5m_bars()
+
+    symbols = await list_universe_symbols()
+    if limit is not None:
+        symbols = symbols[: max(0, int(limit))]
+    total = len(symbols)
+    ok = 0
+    fail = 0
+    written = 0
+    tx_fail = 0
+    for i, sym in enumerate(symbols, 1):
+        try:
+            res = await ingest_symbol_day_tx(sym, trade_date=td, periods=periods)
+            written += int(res.get("written") or 0)
+            ok += 1
+            if res.get("errors"):
+                # partial
+                pass
+        except Exception as exc:  # noqa: BLE001
+            fail += 1
+            tx_fail += 1
+            if fail <= 8:
+                logger.warning("minute_bars fail %s: %s", sym, exc)
+        if i % 200 == 0:
+            sched_log.info("minute_bars progress %d/%d ok=%d fail=%d", i, total, ok, fail)
+
+    if tx_fail == 0:
+        await record_source_ok(SOURCE_TX, note=f"day={td} ok={ok}/{total}")
+    else:
+        await record_source_fail(SOURCE_TX, error=f"day={td} fail={fail}/{total}")
+
+    coverage = (ok / total) if total else 0.0
+    return {
+        "trade_date": td.isoformat(),
+        "universe": total,
+        "ok": ok,
+        "fail": fail,
+        "written": written,
+        "coverage": round(coverage, 4),
+        "periods": list(periods),
+        "retained_5m_deleted": retained,
+    }
+
+
+async def cleanup_old_5m_bars(*, months: int = RETENTION_5M_MONTHS) -> int:
+    """Delete period='5' bars older than ``months`` (default 6)."""
+    cutoff = datetime.now(CN_TZ).replace(tzinfo=None) - timedelta(days=int(months) * 31)
+    factory = get_session_factory()
+    async with factory() as db:
+        res = await db.execute(
+            delete(StockMinuteBar).where(
+                StockMinuteBar.period == "5",
+                StockMinuteBar.ts < cutoff,
+            )
+        )
+        await db.commit()
+        n = int(res.rowcount or 0)
+    if n:
+        logger.info("cleaned %d old 5m bars before %s", n, cutoff.isoformat())
+    return n
+
+
+async def existing_symbol_dates(period: str, start: date, end: date) -> set[tuple[str, date]]:
+    """Return {(symbol, trade_date)} that already have ≥1 bar in window."""
+    from sqlalchemy import Date, cast
+
+    factory = get_session_factory()
+    day_col = cast(StockMinuteBar.ts, Date).label("d")
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(StockMinuteBar.symbol, day_col)
+                .where(
+                    StockMinuteBar.period == period,
+                    StockMinuteBar.ts >= datetime.combine(start, datetime.min.time()),
+                    StockMinuteBar.ts
+                    < datetime.combine(end + timedelta(days=1), datetime.min.time()),
+                )
+                .group_by(StockMinuteBar.symbol, day_col)
+            )
+        ).all()
+    out: set[tuple[str, date]] = set()
+    for sym, d in rows:
+        if isinstance(d, datetime):
+            d = d.date()
+        out.add((normalize_symbol(sym), d))
+    return out
+
+
+async def set_backfill_progress(
+    symbol: str,
+    period: str,
+    *,
+    status: str,
+    detail: dict[str, Any] | None = None,
+) -> None:
+    factory = get_session_factory()
+    async with factory() as db:
+        stmt = pg_insert(MinuteBarsBackfillProgress).values(
+            {
+                "symbol": normalize_symbol(symbol),
+                "period": str(period),
+                "status": status,
+                "detail": dict(detail or {}),
+                "updated_at": _now_utc(),
+            }
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["symbol", "period"],
+            set_={
+                "status": stmt.excluded.status,
+                "detail": stmt.excluded.detail,
+                "updated_at": stmt.excluded.updated_at,
+            },
+        )
+        await db.execute(stmt)
+        await db.commit()
+
+
+async def load_done_symbols(period: str) -> set[str]:
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(MinuteBarsBackfillProgress.symbol).where(
+                    MinuteBarsBackfillProgress.period == period,
+                    MinuteBarsBackfillProgress.status == "done",
+                )
+            )
+        ).scalars().all()
+    return {normalize_symbol(s) for s in rows}

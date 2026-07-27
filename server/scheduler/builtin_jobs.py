@@ -760,6 +760,49 @@ async def job_capital_flow(job_id: str, **_kw: Any) -> dict[str, Any]:
     return {**pub, **result, "divergence": div_payload}
 
 
+async def job_minute_bars(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """15:40 全市场分钟线落库：当日 5m + 30m（腾讯主源，东财降级）。"""
+    from server.market import minute_bars as mb
+
+    try:
+        result = await mb.run_minute_bars_job()
+    except Exception as exc:  # noqa: BLE001
+        err = f"{type(exc).__name__}: {exc}"
+        await append_run_log(job_id, status="error", message=err[:4000], detail={"error": err})
+        return await publish_proactive(
+            job_id=job_id,
+            title="分钟线采集失败",
+            body=f"【分钟线失败】{err}",
+            role_id="data_analyst",
+            push_mode="job_session",
+        )
+
+    td = result.get("trade_date") or "—"
+    ok = int(result.get("ok") or 0)
+    total = int(result.get("universe") or 0)
+    fail = int(result.get("fail") or 0)
+    cov = float(result.get("coverage") or 0)
+    written = int(result.get("written") or 0)
+    retained = int(result.get("retained_5m_deleted") or 0)
+    body = (
+        f"【分钟线落库】{td}\n"
+        f"覆盖率 {ok}/{total}（{cov:.1%}），失败 {fail}，写入 {written} 根 K 线"
+        f"（periods={','.join(result.get('periods') or [])}）。"
+    )
+    if retained:
+        body += f"\n月初清理 5 分钟线历史 {retained} 行。"
+    if cov < 0.95:
+        body += "\n⚠ 覆盖率低于 95%，请检查 minute.tx / minute.em 源状态。"
+    pub = await publish_proactive(
+        job_id=job_id,
+        title="分钟线落库",
+        body=body,
+        role_id="data_analyst",
+        push_mode="job_session",
+    )
+    return {**pub, **result}
+
+
 async def job_announcement_ingest(job_id: str, **_kw: Any) -> dict[str, Any]:
     """Daily 17:30 — query announcements for watchlist+positions; ingest PDFs; push majors."""
     from server.knowledge.connectors import announcement as ann_conn
@@ -936,6 +979,7 @@ HANDLERS: dict[str, Any] = {
     "stock_snapshot_refresh": job_stock_snapshot_refresh,
     "close_snapshot": job_close_snapshot,
     "capital_flow": job_capital_flow,
+    "minute_bars": job_minute_bars,
     "data_reconcile": job_data_reconcile,
     "valuation_backfill": job_valuation_backfill,
     "custom": job_custom,
@@ -1084,6 +1128,15 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "data_analyst",
         "handler": "capital_flow",
         "prompt": "收盘后资金流向：THS/EM 真实源 + 量价估算 + 行业/板块/市场聚合",
+        "push_mode": "job_session",
+    },
+    {
+        "id": "builtin_minute_bars",
+        "name": "分钟线落库",
+        "cron": "40 15 * * mon-fri",
+        "role_id": "data_analyst",
+        "handler": "minute_bars",
+        "prompt": "全市场当日 5/30 分钟线 upsert（腾讯主源，东财降级）；月初清理 5m 超 6 个月",
         "push_mode": "job_session",
     },
     {
