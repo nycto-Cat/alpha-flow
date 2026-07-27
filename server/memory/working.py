@@ -75,20 +75,23 @@ async def delete_watchlist(symbol: str) -> bool:
 
 
 async def list_positions() -> list[dict[str, Any]]:
+    from server.trading.fees import enrich_position_row
+
     factory = get_session_factory()
     async with factory() as db:
         rows = (await db.execute(select(WorkingPosition).order_by(WorkingPosition.symbol))).scalars().all()
-        return [
-            {
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            base = {
                 "id": r.id,
                 "symbol": r.symbol,
                 "quantity": r.quantity,
-                "cost": r.cost,
+                "cost": r.cost,  # 买入价
                 "notes": r.notes,
                 "updated_at": r.updated_at.isoformat() if r.updated_at else None,
             }
-            for r in rows
-        ]
+            out.append(enrich_position_row(base))
+        return out
 
 
 async def upsert_position(
@@ -98,6 +101,8 @@ async def upsert_position(
     cost: float = 0.0,
     notes: str | None = None,
 ) -> dict[str, Any]:
+    from server.trading.fees import enrich_position_row
+
     symbol = symbol.strip().upper()
     factory = get_session_factory()
     async with factory() as db:
@@ -116,13 +121,15 @@ async def upsert_position(
                 row.notes = notes
         await db.commit()
         await db.refresh(row)
-        return {
-            "id": row.id,
-            "symbol": row.symbol,
-            "quantity": row.quantity,
-            "cost": row.cost,
-            "notes": row.notes,
-        }
+        return enrich_position_row(
+            {
+                "id": row.id,
+                "symbol": row.symbol,
+                "quantity": row.quantity,
+                "cost": row.cost,
+                "notes": row.notes,
+            }
+        )
 
 
 async def delete_position(symbol: str) -> bool:

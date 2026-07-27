@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type MouseEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   Badge,
@@ -13,6 +13,7 @@ import {
   THead,
   TR,
 } from "../components/ui";
+import { FEE_LABEL_ZH, positionPnlView } from "../lib/tradingFees";
 
 type Position = {
   id: string;
@@ -32,6 +33,21 @@ type Quote = {
   demo?: boolean;
   ok?: boolean;
 };
+
+function fmt2(n: number | null | undefined): string {
+  if (n == null || Number.isNaN(n)) return "—";
+  return n.toFixed(2);
+}
+
+function fmt3(n: number | null | undefined): string {
+  if (n == null || Number.isNaN(n)) return "—";
+  return n.toFixed(3);
+}
+
+function pnlTone(n: number | null | undefined): string {
+  if (n == null) return "text-muted";
+  return n >= 0 ? "text-up" : "text-down";
+}
 
 export function PaperPage() {
   const navigate = useNavigate();
@@ -83,7 +99,7 @@ export function PaperPage() {
     const symbol = window.prompt("标的代码");
     if (!symbol?.trim()) return;
     const qty = Number(window.prompt("数量", "100") || "0");
-    const cost = Number(window.prompt("成本价", "0") || "0");
+    const cost = Number(window.prompt("买入价（不含佣金）", "0") || "0");
     const res = await fetch("/api/memory/positions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -99,9 +115,33 @@ export function PaperPage() {
     const res = await fetch(`/api/memory/positions/${encodeURIComponent(symbol)}`, {
       method: "DELETE",
     });
-    if (!res.ok) throw new Error(await res.text());
+    if (!res.ok) throw new Error(res.statusText);
     await refresh();
   };
+
+  const rows = useMemo(() => {
+    return positions.map((p) => {
+      const q = quotes[p.symbol] || quotes[p.symbol.toUpperCase()];
+      const last = q?.last != null ? Number(q.last) : null;
+      const view = positionPnlView(p.cost, p.quantity, last);
+      const mv = last != null ? last * p.quantity : null;
+      return { p, q, last, view, mv };
+    });
+  }, [positions, quotes]);
+
+  const summary = useMemo(() => {
+    let net = 0;
+    let gross = 0;
+    let has = false;
+    for (const r of rows) {
+      if (r.view.netPnl != null) {
+        net += r.view.netPnl;
+        has = true;
+      }
+      if (r.view.grossPnl != null) gross += r.view.grossPnl;
+    }
+    return { net: has ? net : null, gross: has ? gross : null };
+  }, [rows]);
 
   return (
     <div className="w-full space-y-5">
@@ -109,7 +149,7 @@ export function PaperPage() {
         <div>
           <h1 className="text-page font-semibold text-ink">模拟盘持仓</h1>
           <p className="mt-1 text-[13px] text-muted">
-            本地工作记忆账本；市值按实时 query_quote 估值，数字旁标注数据截至时间。
+            本地工作记忆账本；市值按实时行情估值。费用口径：{FEE_LABEL_ZH}。
           </p>
         </div>
         <div className="flex gap-2">
@@ -130,36 +170,70 @@ export function PaperPage() {
           暂无持仓。点「录入持仓」或从会话工具写入。
         </p>
       ) : (
-        <div className="overflow-x-auto rounded-[8px] border border-line bg-panel p-2">
-          <Table>
-            <THead>
-              <TR>
-                <TH>代码</TH>
-                <TH>名称</TH>
-                <TH className="text-right">数量</TH>
-                <TH className="text-right">成本</TH>
-                <TH className="text-right">现价 / 涨跌</TH>
-                <TH className="text-right">市值</TH>
-                <TH className="text-right">浮盈</TH>
-                <TH className="text-right">操作</TH>
-              </TR>
-            </THead>
-            <TBody>
-              {positions.map((p) => {
-                const q = quotes[p.symbol] || quotes[p.symbol.toUpperCase()];
-                const last = q?.last != null ? Number(q.last) : null;
-                const mv = last != null ? last * p.quantity : null;
-                const pnl = last != null ? (last - p.cost) * p.quantity : null;
-                return (
+        <>
+          <div className="flex flex-wrap items-baseline gap-x-6 gap-y-2 rounded-[8px] border border-line bg-panel px-4 py-3">
+            <div>
+              <p className="text-[11px] text-muted">资产 · 累计盈亏（净口径）</p>
+              <p className={["mt-0.5 font-num text-[18px] font-semibold", pnlTone(summary.net)].join(" ")}>
+                {fmt2(summary.net)}
+              </p>
+            </div>
+            <div>
+              <p className="text-[11px] text-muted">毛浮盈合计（参考）</p>
+              <p className={["mt-0.5 font-num text-[14px]", pnlTone(summary.gross)].join(" ")}>
+                {fmt2(summary.gross)}
+              </p>
+            </div>
+            <p className="text-[11px] text-muted self-end pb-0.5">
+              净口径 = 现价相对摊薄成本（已含买入佣金）；卖出费用见各行「卖出预估」
+            </p>
+          </div>
+
+          <div className="overflow-x-auto rounded-[8px] border border-line bg-panel p-2">
+            <Table>
+              <THead>
+                <TR>
+                  <TH>代码</TH>
+                  <TH>名称</TH>
+                  <TH className="text-right">数量</TH>
+                  <TH className="text-right">成本价</TH>
+                  <TH className="text-right">现价 / 涨跌</TH>
+                  <TH className="text-right">市值</TH>
+                  <TH className="text-right">浮盈</TH>
+                  <TH className="text-right">卖出预估</TH>
+                  <TH className="text-right">操作</TH>
+                </TR>
+              </THead>
+              <TBody>
+                {rows.map(({ p, q, view, mv }) => (
                   <TR
                     key={p.id}
-                    className="cursor-pointer hover:bg-elevated/40"
+                    className={[
+                      "cursor-pointer hover:bg-elevated/40",
+                      view.warnGrossNet ? "bg-warn/10" : "",
+                    ].join(" ")}
                     onClick={() => navigate(`/stock/${encodeURIComponent(p.symbol)}`)}
                   >
-                    <TD className="font-num text-accent">{p.symbol}</TD>
+                    <TD className="font-num text-accent">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span>{p.symbol}</span>
+                        {view.warnGrossNet ? (
+                          <Badge tone="warn" title="毛浮盈为正但净浮盈为负：涨了但仍未覆盖买入佣金">
+                            毛正净负
+                          </Badge>
+                        ) : null}
+                      </div>
+                    </TD>
                     <TD>{q?.name || "—"}</TD>
                     <TD className="text-right font-num">{p.quantity}</TD>
-                    <TD className="text-right font-num">{p.cost.toFixed(2)}</TD>
+                    <TD className="text-right">
+                      <p className="font-num text-[12px] text-ink">
+                        买入 {fmt2(view.buyPrice)}
+                      </p>
+                      <p className="font-num text-[11px] text-muted" title={`含买入佣金 ${fmt2(view.buyCommission)}`}>
+                        摊薄 {fmt2(view.dilutedCost)}
+                      </p>
+                    </TD>
                     <TD>
                       <QuoteCell
                         last={q?.last}
@@ -169,19 +243,25 @@ export function PaperPage() {
                       />
                     </TD>
                     <TD className="text-right">
-                      <p className="font-num">{mv == null ? "—" : mv.toFixed(2)}</p>
+                      <p className="font-num">{fmt2(mv)}</p>
                       <DataAsOf value={q?.data_asof} />
                     </TD>
                     <TD className="text-right">
-                      <p
-                        className={[
-                          "font-num",
-                          pnl == null ? "text-muted" : pnl >= 0 ? "text-up" : "text-down",
-                        ].join(" ")}
-                      >
-                        {pnl == null ? "—" : pnl.toFixed(2)}
+                      <p className={["font-num text-[12px]", pnlTone(view.grossPnl)].join(" ")}>
+                        毛 {fmt2(view.grossPnl)}
+                      </p>
+                      <p className={["font-num text-[12px] font-semibold", pnlTone(view.netPnl)].join(" ")}>
+                        净 {fmt2(view.netPnl)}
                       </p>
                       <DataAsOf value={q?.data_asof} />
+                    </TD>
+                    <TD className="text-right">
+                      <p className="font-num text-[12px] text-ink" title="按现价估算的卖出佣金+印花税">
+                        费用 {fmt2(view.sellEstimate.total)}
+                      </p>
+                      <p className="font-num text-[11px] text-muted" title="覆盖双边费用的最低卖价">
+                        保本 {fmt3(view.breakEvenSell)}
+                      </p>
                     </TD>
                     <TD className="text-right">
                       <Button
@@ -193,11 +273,11 @@ export function PaperPage() {
                       </Button>
                     </TD>
                   </TR>
-                );
-              })}
-            </TBody>
-          </Table>
-        </div>
+                ))}
+              </TBody>
+            </Table>
+          </div>
+        </>
       )}
 
       <p className="text-[12px] text-muted">
