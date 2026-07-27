@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from server.market.capital_flow import (
     METHOD_EST,
     METHOD_THS,
+    _normalize_real_rows,
+    _to_yuan,
     aggregate_by_industry,
     aggregate_market,
     check_conservation,
@@ -17,6 +19,46 @@ from server.market.capital_flow import (
     infer_external_label,
     merge_stock_rows,
 )
+
+
+class TestThsAmountParseAndMapping(unittest.TestCase):
+    def test_cn_unit_to_yuan(self) -> None:
+        self.assertAlmostEqual(_to_yuan("-1140.26万") or 0, -11402600.0, places=0)
+        self.assertAlmostEqual(_to_yuan("10.47亿") or 0, 1.047e9, places=0)
+        self.assertAlmostEqual(_to_yuan(1140.26) or 0, 11402600.0, places=0)  # bare=万元
+
+    def test_normalize_净额_and_大单净额(self) -> None:
+        import pandas as pd
+
+        df = pd.DataFrame(
+            [
+                {
+                    "股票代码": "300897",
+                    "股票简称": "山科智能",
+                    "流入资金": "3077.33万",
+                    "流出资金": "4217.59万",
+                    "净额": "-1140.26万",
+                    "成交额": "1.2亿",
+                },
+                {
+                    "股票代码": "300750",
+                    "股票简称": "宁德时代",
+                    "净额": "10.47亿",
+                    "大单净额": "8.00亿",
+                    "成交额": "100亿",
+                },
+            ]
+        )
+        rows = _normalize_real_rows(df, method=METHOD_THS, source="capital_flow.ths")
+        by = {r["scope_key"]: r for r in rows}
+        a = by["300897"]
+        self.assertAlmostEqual(a["net_inflow"], -11402600.0, places=0)
+        self.assertAlmostEqual(a["main_net_inflow"], -11402600.0, places=0)  # THS 无大单列→回退净额
+        self.assertLess(a["net_inflow"], 0)  # 流入为正：涨停票净流出应为负
+        b = by["300750"]
+        self.assertAlmostEqual(b["net_inflow"], 1.047e9, places=0)
+        self.assertAlmostEqual(b["main_net_inflow"], 8.0e8, places=0)
+        self.assertGreater(b["net_inflow"], 0)
 
 
 class TestEstimateAndLabel(unittest.TestCase):

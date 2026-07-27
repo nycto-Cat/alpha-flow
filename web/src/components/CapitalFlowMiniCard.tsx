@@ -1,6 +1,6 @@
 /**
  * 个股全景 · 资金流详情区块
- * 时间范围联动柱状净流入 + 累计曲线；真实/估算口径标注
+ * 时间范围联动柱状净流入 + 累计曲线；真实/估算口径标注；双口径分歧徽章
  */
 import { useEffect, useMemo, useState } from "react";
 import ReactECharts from "echarts-for-react";
@@ -22,6 +22,10 @@ type FlowSummary = {
   streak_direction?: "inflow" | "outflow" | null;
   method_label?: string;
   latest_method?: string;
+  latest_net_inflow?: number | null;
+  latest_main_net_inflow?: number | null;
+  latest_est_net_inflow?: number | null;
+  caliber_split?: boolean;
 };
 
 type RangeId = "1M" | "3M" | "6M" | "1Y";
@@ -33,13 +37,17 @@ const RANGE_OPTS: { id: RangeId; label: string; days: number }[] = [
   { id: "1Y", label: "近1年", days: 250 },
 ];
 
+const CALIBER_SPLIT_TIP =
+  "价格大涨但主力口径净流出：常见于借涨停/拉升出货（主力挂单、散户接盘），也可能为主动性口径统计差异，请结合盘口与后续走势判断。";
+
 function fmtYi(v: number | null | undefined): string {
   if (v == null || Number.isNaN(v)) return "—";
   const yi = v / 1e8;
   const abs = Math.abs(yi);
-  if (abs >= 100) return `${yi.toFixed(0)}亿`;
-  if (abs >= 1) return `${yi.toFixed(2)}亿`;
-  return `${(v / 1e4).toFixed(0)}万`;
+  const sign = yi > 0 ? "+" : yi < 0 ? "" : "";
+  if (abs >= 100) return `${sign}${yi.toFixed(0)}亿`;
+  if (abs >= 1) return `${sign}${yi.toFixed(2)}亿`;
+  return `${sign}${(v / 1e4).toFixed(0)}万`;
 }
 
 function methodName(m: string): string {
@@ -47,6 +55,12 @@ function methodName(m: string): string {
   if (m === "real_ths") return "同花顺";
   if (m === "real_em") return "东财";
   return m || "—";
+}
+
+function isCaliberSplit(net: number | null | undefined, est: number | null | undefined): boolean {
+  if (net == null || est == null) return false;
+  if (net === 0 || est === 0) return false;
+  return net * est < 0;
 }
 
 export function CapitalFlowMiniCard({ symbol }: { symbol: string }) {
@@ -90,6 +104,16 @@ export function CapitalFlowMiniCard({ symbol }: { symbol: string }) {
     };
   }, [symbol, days]);
 
+  const latest = items.length ? items[items.length - 1] : null;
+  const latestNet = summary?.latest_net_inflow ?? latest?.net_inflow ?? null;
+  const latestEst =
+    summary?.latest_est_net_inflow ?? latest?.est_net_inflow ?? null;
+  const latestMain =
+    summary?.latest_main_net_inflow ?? latest?.main_net_inflow ?? latestNet;
+  const split =
+    Boolean(summary?.caliber_split) || isCaliberSplit(latestNet, latestEst);
+  const sourceLabel = methodName(summary?.latest_method || latest?.method || "");
+
   const option = useMemo(() => {
     const dates = items.map((x) => x.trade_date.slice(5));
     const values = items.map((x) => x.net_inflow / 1e8);
@@ -104,11 +128,14 @@ export function CapitalFlowMiniCard({ symbol }: { symbol: string }) {
       data: values.map((v, i) => {
         const row = items[i];
         const isEst = row?.method === "estimate";
+        const daySplit = isCaliberSplit(row?.net_inflow, row?.est_net_inflow);
         return {
           value: v,
           itemStyle: {
             color: v >= 0 ? tokens.up : tokens.down,
             opacity: isEst ? 0.55 : 1,
+            borderColor: daySplit ? tokens.warn : undefined,
+            borderWidth: daySplit ? 1.5 : 0,
           },
         };
       }),
@@ -134,11 +161,24 @@ export function CapitalFlowMiniCard({ symbol }: { symbol: string }) {
           const idx = params[0].dataIndex;
           const row = items[idx];
           const m = methodName(row?.method || "");
-          const main =
-            row?.main_net_inflow != null ? `<br/>大单净额 ${(row.main_net_inflow / 1e8).toFixed(3)} 亿` : "";
+          const daySplit = isCaliberSplit(row?.net_inflow, row?.est_net_inflow);
           const lines = params
             .map((p) => `${p.seriesName} ${Number(p.value).toFixed(3)} 亿`)
             .join("<br/>");
+          if (daySplit && row) {
+            const main = row.main_net_inflow ?? row.net_inflow;
+            const est = row.est_net_inflow;
+            return (
+              `${row.trade_date}<br/>` +
+              `主力净额 ${fmtYi(main)}（真实源·${m}）｜量价估算 ${fmtYi(est)}<br/>` +
+              `<span style="color:#c9a227">口径分歧</span><br/>` +
+              `${CALIBER_SPLIT_TIP}`
+            );
+          }
+          const main =
+            row?.main_net_inflow != null
+              ? `<br/>大单净额 ${(row.main_net_inflow / 1e8).toFixed(3)} 亿`
+              : "";
           return `${row?.trade_date || ""}<br/>${lines}<br/>口径 ${m}${main}`;
         },
       },
@@ -151,7 +191,7 @@ export function CapitalFlowMiniCard({ symbol }: { symbol: string }) {
       xAxis: {
         type: "category",
         data: dates,
-        axisLabel: { color: tokens.text.muted, fontSize: 9, interval: 45 },
+        axisLabel: { color: tokens.text.muted, fontSize: 9, rotate: 45 },
         axisTick: { show: false },
       },
       yAxis:
@@ -222,14 +262,18 @@ export function CapitalFlowMiniCard({ symbol }: { symbol: string }) {
             >
               {view === "bar" ? "累计视图" : "柱状视图"}
             </button>
-            {summary?.method_label === "真实" ? (
+            {split ? (
+              <Badge tone="warn" title={CALIBER_SPLIT_TIP}>
+                口径分歧
+              </Badge>
+            ) : summary?.method_label === "真实" ? (
               <Badge tone="info">真实</Badge>
             ) : (
               <Badge tone="muted" title="量价估算，非主力净流入">
                 量价估算
               </Badge>
             )}
-            {hasEstimate && summary?.method_label === "真实" ? (
+            {hasEstimate && summary?.method_label === "真实" && !split ? (
               <Badge tone="muted">含估算日</Badge>
             ) : null}
           </div>
@@ -265,6 +309,22 @@ export function CapitalFlowMiniCard({ symbol }: { symbol: string }) {
         </div>
       </div>
 
+      {split && latestNet != null && latestEst != null ? (
+        <div
+          className="border-b border-line bg-warn/5 px-4 py-2 text-[12px] text-ink"
+          title={CALIBER_SPLIT_TIP}
+        >
+          <span className="text-muted">最新交易日 · 双口径 </span>
+          <span className={(latestMain ?? latestNet) >= 0 ? "text-up" : "text-down"}>
+            主力净额 {fmtYi(latestMain ?? latestNet)}
+          </span>
+          <span className="text-muted">（真实源·{sourceLabel}）｜</span>
+          <span className={latestEst >= 0 ? "text-up" : "text-down"}>
+            量价估算 {fmtYi(latestEst)}
+          </span>
+        </div>
+      ) : null}
+
       {error ? (
         <p className="px-4 py-3 text-[12px] text-muted">{error}</p>
       ) : loading ? (
@@ -279,8 +339,8 @@ export function CapitalFlowMiniCard({ symbol }: { symbol: string }) {
             opts={{ renderer: "canvas" }}
           />
           <p className="border-t border-line px-4 py-2 text-[11px] text-muted">
-            图例：实心柱=真实源；半透明柱=量价估算。真实源 tooltip 可显示大单净额。
-            {hasEstimate ? " 估算≠主力净流入。" : ""}
+            图例：实心柱=真实源；半透明柱=量价估算；描边柱=当日双口径符号相反。
+            {split ? ` ${CALIBER_SPLIT_TIP}` : hasEstimate ? " 估算≠主力净流入。" : ""}
           </p>
         </>
       )}

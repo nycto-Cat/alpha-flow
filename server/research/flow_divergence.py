@@ -19,10 +19,10 @@ logger = logging.getLogger(__name__)
 KIND = "flow_divergence"
 DIR_UP_OUT = "price_up_flow_out"
 DIR_DOWN_IN = "price_down_flow_in"
-CALIBER_REAL = "real_main"  # 真实大单（main_net_inflow）
+CALIBER_REAL = "real_main"  # 真实源·主力/大单（main_net_inflow）
 CALIBER_EST = "volume_est"  # 量能估算
 CALIBER_LABEL = {
-    CALIBER_REAL: "真实大单",
+    CALIBER_REAL: "真实源",
     CALIBER_EST: "量能估算",
 }
 # 估算口径统一话术（禁止出货/派发等措辞）
@@ -107,12 +107,12 @@ def detect_divergence_for_symbol(
             direction_label = "价涨资出"
             severity = "warn"
             view = "看空"
-            narrative = "近5日上涨且真实大单净流入合计为负（主被动盘口径背离）"
+            narrative = "近5日上涨且主力净流入（真实源）合计为负（主被动盘口径背离）"
         else:
             direction_label = "价跌资进"
             severity = "info"
             view = "看多"
-            narrative = "近5日下跌且真实大单净流入合计为正（主被动盘口径背离）"
+            narrative = "近5日下跌且主力净流入（真实源）合计为正（主被动盘口径背离）"
     else:
         # 量能估算：降级措辞，禁止出货/派发
         severity = "info"
@@ -139,13 +139,54 @@ def detect_divergence_for_symbol(
     }
 
 
+def detect_single_day_caliber_split(
+    *,
+    prev_close: float,
+    close: float,
+    main_net: float | None,
+    est_net: float | None,
+) -> dict[str, Any] | None:
+    """涨停/大涨 + 主力真实净流出 + 与量价估算符号相反 → 价涨资出（真实源）。"""
+    if main_net is None or est_net is None:
+        return None
+    if main_net >= 0 or est_net <= 0:
+        return None
+    if prev_close <= 0 or close <= 0:
+        return None
+    price_chg = (float(close) / float(prev_close) - 1.0) * 100.0
+    if price_chg < PRICE_THRESHOLD:
+        return None
+    return {
+        "direction": DIR_UP_OUT,
+        "direction_label": "价涨资出",
+        "severity": "warn",
+        "view": "看空",
+        "price_chg_5d": price_chg,  # 单日涨幅；字段名兼容卡片模板
+        "net_inflow_5d": float(main_net),
+        "streak": 1,
+        "caliber": CALIBER_REAL,
+        "caliber_label": CALIBER_LABEL[CALIBER_REAL],
+        "narrative": (
+            "价格大涨但主力口径（真实源）净流出，与量价估算符号相反；"
+            "常见于借涨停/拉升后主力净挂单、散户接盘，或主动性口径统计差异"
+        ),
+        "method_label": CALIBER_LABEL[CALIBER_REAL],
+        "caliber_split": True,
+        "window": "1d",
+    }
+
+
 def detect_divergence_frame(
     flow_df: pd.DataFrame,
     close_df: pd.DataFrame,
     *,
     asof: date | None = None,
 ) -> list[dict[str, Any]]:
-    """flow_df: symbol, trade_date, net_inflow, main_net_inflow, est_net_inflow, method."""
+    """flow_df: symbol, trade_date, net_inflow, main_net_inflow, est_net_inflow, method.
+
+    Prefer main_net_inflow（真实源）over est；另检测单日双口径分歧
+   （价涨/涨停且主力净流出、估算净流入）。
+    """
     if flow_df is None or flow_df.empty or close_df is None or close_df.empty:
         return []
     hits: list[dict[str, Any]] = []
@@ -156,41 +197,76 @@ def detect_divergence_frame(
         if asof is not None:
             f = f[f["trade_date"] <= asof]
             c = c[c["trade_date"] <= asof]
-        if len(f) < MIN_DAYS or len(c) < MIN_DAYS + 1:
-            continue
-        f_tail = f.tail(MIN_DAYS)
-        last_d = f_tail["trade_date"].iloc[-1]
-        c_upto = c[c["trade_date"] <= last_d].tail(MIN_DAYS + 1)
-        if len(c_upto) < MIN_DAYS + 1:
+        if len(f) < 1 or len(c) < 2:
             continue
 
-        main_nets: list[float | None] = []
-        est_nets: list[float | None] = []
-        net_inflows: list[float] = []
-        for r in f_tail.itertuples():
-            main_nets.append(
-                float(r.main_net_inflow) if pd.notna(r.main_net_inflow) else None
-            )
-            est_nets.append(
-                float(r.est_net_inflow) if pd.notna(r.est_net_inflow) else None
-            )
-            net_inflows.append(float(r.net_inflow))
+        last_d = f["trade_date"].iloc[-1]
+        hit: dict[str, Any] | None = None
 
-        nets, caliber = resolve_window_nets(
-            main_nets=main_nets, est_nets=est_nets, net_inflows=net_inflows
-        )
-        closes = [
-            float(x) for x in c_upto["close"].tolist() if x is not None and float(x) == float(x)
-        ]
-        if len(closes) < MIN_DAYS + 1:
-            continue
-        hit = detect_divergence_for_symbol(closes=closes, nets=nets, caliber=caliber)
+        # 5 日窗口（main_net 优先）
+        if len(f) >= MIN_DAYS and len(c) >= MIN_DAYS + 1:
+            f_tail = f.tail(MIN_DAYS)
+            c_upto = c[c["trade_date"] <= last_d].tail(MIN_DAYS + 1)
+            if len(c_upto) >= MIN_DAYS + 1:
+                main_nets: list[float | None] = []
+                est_nets: list[float | None] = []
+                net_inflows: list[float] = []
+                for r in f_tail.itertuples():
+                    main_nets.append(
+                        float(r.main_net_inflow) if pd.notna(r.main_net_inflow) else None
+                    )
+                    est_nets.append(
+                        float(r.est_net_inflow) if pd.notna(r.est_net_inflow) else None
+                    )
+                    net_inflows.append(float(r.net_inflow))
+
+                nets, caliber = resolve_window_nets(
+                    main_nets=main_nets, est_nets=est_nets, net_inflows=net_inflows
+                )
+                closes = [
+                    float(x)
+                    for x in c_upto["close"].tolist()
+                    if x is not None and float(x) == float(x)
+                ]
+                if len(closes) >= MIN_DAYS + 1:
+                    hit = detect_divergence_for_symbol(
+                        closes=closes, nets=nets, caliber=caliber
+                    )
+                    if hit:
+                        hit = {**hit, "window": "5d", "caliber_split": False}
+
+        # 单日双口径：涨停/大涨 + 真实主力流出 + 估算流入
+        if hit is None:
+            last_flow = f.iloc[-1]
+            c_upto = c[c["trade_date"] <= last_d].tail(2)
+            if len(c_upto) >= 2:
+                prev_close = float(c_upto["close"].iloc[0])
+                close = float(c_upto["close"].iloc[-1])
+                main_v = (
+                    float(last_flow["main_net_inflow"])
+                    if pd.notna(last_flow.get("main_net_inflow"))
+                    else None
+                )
+                est_v = (
+                    float(last_flow["est_net_inflow"])
+                    if pd.notna(last_flow.get("est_net_inflow"))
+                    else None
+                )
+                hit = detect_single_day_caliber_split(
+                    prev_close=prev_close,
+                    close=close,
+                    main_net=main_v,
+                    est_net=est_v,
+                )
+
         if not hit:
             continue
         hits.append(
             {
                 "symbol": normalize_symbol(sym),
-                "trade_date": last_d.isoformat() if hasattr(last_d, "isoformat") else str(last_d)[:10],
+                "trade_date": last_d.isoformat()
+                if hasattr(last_d, "isoformat")
+                else str(last_d)[:10],
                 **hit,
             }
         )
@@ -434,7 +510,10 @@ async def persist_divergence_cards(
         ]
         conf = 0.6 if caliber == CALIBER_REAL else 0.45
         if caliber == CALIBER_REAL:
-            conf_note = f"背离信号·{caliber_label}口径：证据较硬，默认置信度 {conf:.2f}"
+            conf_note = (
+                f"背离信号·{caliber_label}口径（消费 main_net_inflow，非 est）："
+                f"证据较硬，默认置信度 {conf:.2f}"
+            )
         else:
             conf_note = (
                 f"背离信号·{caliber_label}口径：量能结构估算（非主力事实），"
@@ -468,6 +547,8 @@ async def persist_divergence_cards(
                 "caliber_label": caliber_label,
                 "narrative": safe_narrative,
                 "method_label": caliber_label,
+                "caliber_split": bool(it.get("caliber_split")),
+                "window": it.get("window") or "5d",
                 "name": stock_name,
                 "confidence_note": conf_note,
             },
@@ -503,7 +584,7 @@ async def run_divergence_after_job(*, trade_date: date | None = None) -> dict[st
 def format_divergence_push_lines(items: list[dict[str, Any]], *, limit: int = 10) -> str:
     if not items:
         return ""
-    lines = ["量价/量能背离（统计推断，最多10条；口径分真实大单|量能估算）："]
+    lines = ["量价/量能背离（统计推断，最多10条；口径分真实源|量能估算）："]
     for it in items[:limit]:
         cal = it.get("caliber_label") or CALIBER_LABEL.get(str(it.get("caliber") or ""), "—")
         lines.append(

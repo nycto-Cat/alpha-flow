@@ -306,13 +306,13 @@ def query_flow_divergence(days: int = 5, top_n: int = 20, **_extra: Any) -> Tool
     cal_note = ""
     if by_cal:
         cal_note = (
-            f"（真实大单 {by_cal.get('real_main', 0)} / "
+            f"（真实源 {by_cal.get('real_main', 0)} / "
             f"量能估算 {by_cal.get('volume_est', 0)}）"
         )
     summary = (
         f"量价/量能背离 {len(items)} 条{cal_note}"
         + (f"：{head}" if head else "")
-        + "。真实大单=主被动盘口径；量能估算=上涨缩量/下跌放量结构，禁止称出货/派发。"
+        + "。真实源=主力/大单口径（main_net）；量能估算=上涨缩量/下跌放量结构，禁止称出货/派发。"
     )
     return ToolResult(
         data=data,
@@ -463,10 +463,10 @@ class CapitalFlowPlugin(AlphaFlowPlugin):
             Tool(
                 name="query_flow_divergence",
                 description=(
-                    "量价/量能背离清单。优先用 main_net_inflow（真实大单）判真背离："
+                    "量价/量能背离清单。优先用 main_net_inflow（真实源）判真背离："
                     "价涨资出(warn/看空)、价跌资进(info/看多)。"
                     "main 为空时降级为量能背离(info/关注)，表述为量能结构偏弱/偏强，"
-                    "禁止出货/派发措辞。evidence 与回检命中率按口径（真实大单|量能估算）分列。"
+                    "禁止出货/派发措辞。evidence 与回检命中率按口径（真实源|量能估算）分列。"
                 ),
                 parameters={
                     "type": "object",

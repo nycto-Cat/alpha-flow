@@ -18,12 +18,26 @@ type TrendLatest = {
 type RankItem = {
   scope_key: string;
   net_inflow: number;
+  est_net_inflow?: number;
   amount?: number;
   methods?: string[];
   has_estimate?: boolean;
   method_label?: string;
   inflow_amount_ratio?: number | null;
+  caliber_split?: boolean;
 };
+
+const CALIBER_SPLIT_TIP =
+  "价格大涨但主力口径净流出：常见于借涨停/拉升出货（主力挂单、散户接盘），也可能为主动性口径统计差异，请结合盘口与后续走势判断。";
+
+function fmtYiSigned(v: number): string {
+  const yi = v / 1e8;
+  const abs = Math.abs(yi);
+  const sign = yi > 0 ? "+" : "";
+  if (abs >= 100) return `${sign}${yi.toFixed(0)}亿`;
+  if (abs >= 1) return `${sign}${yi.toFixed(2)}亿`;
+  return `${sign}${(v / 1e4).toFixed(0)}万`;
+}
 
 type CumPoint = { trade_date: string; net_inflow: number; cumulative: number };
 type CumSeries = { key: string; points: CumPoint[] };
@@ -133,6 +147,7 @@ function RankTable({
               {sorted.map((it) => {
                 const active = selected.has(it.scope_key);
                 const yi = it.net_inflow / 1e8;
+                const split = Boolean(it.caliber_split);
                 return (
                   <tr
                     key={it.scope_key}
@@ -141,6 +156,7 @@ function RankTable({
                       "cursor-pointer border-b border-line/60 transition-colors",
                       active ? "bg-accent/10" : "hover:bg-elevated/60",
                     ].join(" ")}
+                    title={split ? CALIBER_SPLIT_TIP : undefined}
                   >
                     <td className="py-1.5 pr-2 text-ink">{it.scope_key}</td>
                     <td
@@ -149,8 +165,17 @@ function RankTable({
                         yi >= 0 ? "text-up" : "text-down",
                       ].join(" ")}
                     >
-                      {yi >= 0 ? "+" : ""}
-                      {yi.toFixed(2)}
+                      {split && it.est_net_inflow != null ? (
+                        <span className="text-[11px] leading-snug">
+                          主力 {fmtYiSigned(it.net_inflow)}
+                          <span className="text-muted">｜估 {fmtYiSigned(it.est_net_inflow)}</span>
+                        </span>
+                      ) : (
+                        <>
+                          {yi >= 0 ? "+" : ""}
+                          {yi.toFixed(2)}
+                        </>
+                      )}
                     </td>
                     <td className="py-1.5 pr-2 text-right font-num text-ink">
                       {((it.amount || 0) / 1e8).toFixed(1)}
@@ -159,9 +184,15 @@ function RankTable({
                       {fmtPct(it.inflow_amount_ratio)}
                     </td>
                     <td className="py-1.5">
-                      <Badge tone={it.method_label === "真实" ? "fresh" : "muted"}>
-                        {it.method_label || (it.has_estimate ? "估算" : "真实")}
-                      </Badge>
+                      {split ? (
+                        <Badge tone="warn" title={CALIBER_SPLIT_TIP}>
+                          口径分歧
+                        </Badge>
+                      ) : (
+                        <Badge tone={it.method_label === "真实" ? "fresh" : "muted"}>
+                          {it.method_label || (it.has_estimate ? "估算" : "真实")}
+                        </Badge>
+                      )}
                     </td>
                   </tr>
                 );

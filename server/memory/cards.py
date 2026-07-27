@@ -372,7 +372,7 @@ def _confidence_note_for(meta: dict[str, Any], confidence: float) -> str:
         return str(stored).strip()
     if kind == "flow_divergence":
         label = meta.get("caliber_label") or (
-            "真实大单" if meta.get("caliber") == "real_main" else "量能估算"
+            "真实源" if meta.get("caliber") == "real_main" else "量能估算"
         )
         if meta.get("caliber") == "real_main":
             return f"背离信号·{label}口径：证据较硬，默认置信度 {confidence:.2f}"
@@ -751,7 +751,7 @@ async def review_due_cards(
                 rr["kind"] = "flow_divergence"
                 rr["caliber"] = meta.get("caliber") or "volume_est"
                 rr["caliber_label"] = meta.get("caliber_label") or (
-                    "真实大单" if meta.get("caliber") == "real_main" else "量能估算"
+                    "真实源" if meta.get("caliber") == "real_main" else "量能估算"
                 )
                 rr["direction"] = meta.get("direction")
                 rr["direction_label"] = meta.get("direction_label")
@@ -853,7 +853,7 @@ async def list_growth() -> list[dict[str, Any]]:
                     "hit_rate": slot.get("hit_rate"),
                     "updated_at": datetime.now(timezone.utc).isoformat(),
                     "group": "real",
-                    "note": "背离回检按口径分列，比较真实大单 vs 量能估算",
+                    "note": "背离回检按口径分列，比较真实源 vs 量能估算",
                 }
             )
     except Exception:  # noqa: BLE001

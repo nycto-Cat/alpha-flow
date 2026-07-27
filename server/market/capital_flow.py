@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
@@ -91,15 +92,61 @@ def infer_external_label(*, net_inflow: float, amount: float, amount_ma5: float 
     return "观望"
 
 
+_CN_AMT_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*([万亿]?)\s*$")
+
+
+def _parse_amount_field(value: Any) -> tuple[float | None, str | None]:
+    """Parse THS/EM amount cell → (number, unit) where unit is 万|亿|None.
+
+    Bare numbers keep unit=None (caller applies 万元→元 heuristic).
+    Strings like ``-1140.26万`` / ``10.47亿`` return the numeric part + unit.
+    """
+    if value is None:
+        return None, None
+    if isinstance(value, bool):
+        return None, None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        return (v, None) if math.isfinite(v) else (None, None)
+    s = str(value).strip().replace(",", "").replace("%", "")
+    if not s or s.lower() in {"nan", "none", "-"}:
+        return None, None
+    m = _CN_AMT_RE.match(s)
+    if not m:
+        try:
+            v = float(s)
+            return (v, None) if math.isfinite(v) else (None, None)
+        except ValueError:
+            return None, None
+    v = float(m.group(1))
+    unit = m.group(2) or None
+    return v, unit
+
+
+def _to_yuan(value: Any, *, default_wan: bool = True) -> float | None:
+    """Convert amount cell to 元. Explicit 万/亿 win; bare THS/EM nums are usually 万元."""
+    num, unit = _parse_amount_field(value)
+    if num is None:
+        return None
+    if unit == "亿":
+        return num * 1e8
+    if unit == "万":
+        return num * 1e4
+    if not default_wan:
+        return num
+    # Bare numeric: already-yuan if absurdly large, else 万元
+    if abs(num) > 1e10:
+        return num
+    return num * 1e4
+
+
 def _pick_float(row: dict[str, Any], *keys: str) -> float | None:
+    """Pick first parseable amount among keys, converted to 元."""
     for k in keys:
         if k in row and row[k] is not None:
-            try:
-                v = float(row[k])
-                if math.isfinite(v):
-                    return v
-            except (TypeError, ValueError):
-                continue
+            v = _to_yuan(row[k])
+            if v is not None:
+                return v
     return None
 
 
@@ -113,7 +160,12 @@ def _pick_str(row: dict[str, Any], *keys: str) -> str:
 
 
 def _normalize_real_rows(df: Any, *, method: str, source: str) -> list[dict[str, Any]]:
-    """Parse akshare fund-flow rank DataFrame into stock upsert payloads."""
+    """Parse akshare fund-flow rank DataFrame into stock upsert payloads.
+
+    Field mapping (流入为正):
+    - 净额 / 净流入 → net_inflow
+    - 大单净额 / 主力净流入* → main_net_inflow（THS 即时榜无大单列时回退为净额）
+    """
     if df is None or getattr(df, "empty", True):
         return []
     records = df.to_dict(orient="records")
@@ -124,46 +176,26 @@ def _normalize_real_rows(df: Any, *, method: str, source: str) -> list[dict[str,
         code = normalize_symbol(code) if code else ""
         if not code or len(code) < 5:
             continue
-        # THS/EM amount units are often 万元; prefer explicit 净额 columns
+        # 净额 → net_inflow（同花顺即时个股资金榜主键）
+        net = _pick_float(row, "净额", "净流入", "今日净流入", "今日主力净流入-净额")
+        # 大单净额 → main_net_inflow；THS 无此列时与净额同值（该榜净额即主力口径）
         main = _pick_float(
             row,
+            "大单净额",
             "主力净流入-净额",
             "主力净流入",
             "今日主力净流入-净额",
-            "净额",
             "今日主力净流入净额",
         )
-        net = _pick_float(
-            row,
-            "净流入",
-            "今日主力净流入-净额",
-            "主力净流入-净额",
-            "主力净流入",
-            "净额",
-        )
-        if net is None:
+        if net is None and main is not None:
             net = main
-        # Unit heuristic: akshare THS/EM typically 万元 → convert to 元
-        scale = 1e4
-        if net is not None and abs(net) > 1e10:
-            scale = 1.0  # already yuan
-        if main is not None:
-            main = main * scale
-        if net is not None:
-            net = net * scale
-        gross_in = _pick_float(row, "流入资金", "主力流入", "今日主力流入-净额", "流入")
-        gross_out = _pick_float(row, "流出资金", "主力流出", "今日主力流出-净额", "流出")
-        if gross_in is not None and abs(gross_in) < 1e10:
-            gross_in *= scale
-        if gross_out is not None and abs(gross_out) < 1e10:
-            gross_out *= scale
-        amount = _pick_float(row, "成交额", "今日成交额", "amount")
-        if amount is not None and abs(amount) < 1e11:
-            # EM 成交额 often already 元; THS may be 万元 — leave as-is if huge
-            if abs(amount) < 1e8:
-                amount *= scale
+        if main is None and net is not None:
+            main = net
         if net is None:
             continue
+        gross_in = _pick_float(row, "流入资金", "主力流入", "今日主力流入-净额", "流入")
+        gross_out = _pick_float(row, "流出资金", "主力流出", "今日主力流出-净额", "流出")
+        amount = _pick_float(row, "成交额", "今日成交额", "amount")
         out.append(
             {
                 "scope": SCOPE_STOCK,
@@ -1003,6 +1035,16 @@ def stock_flow_summary(rows: list[CapitalFlow]) -> dict[str, Any]:
     latest = rows[-1]
     method = str(latest.method or METHOD_EST)
     method_label = "真实" if method in (METHOD_THS, METHOD_EM) else "估算"
+    latest_net = float(latest.net_inflow)
+    latest_est = (
+        float(latest.est_net_inflow) if latest.est_net_inflow is not None else None
+    )
+    caliber_split = (
+        latest_est is not None
+        and latest_net != 0
+        and latest_est != 0
+        and (latest_net * latest_est) < 0
+    )
     return {
         "net_5d": net_5,
         "net_20d": net_20,
@@ -1010,8 +1052,10 @@ def stock_flow_summary(rows: list[CapitalFlow]) -> dict[str, Any]:
         "streak_direction": streak_dir,
         "method_label": method_label,
         "latest_method": method,
+        "latest_net_inflow": latest_net,
         "latest_main_net_inflow": latest.main_net_inflow,
-        "latest_est_net_inflow": latest.est_net_inflow,
+        "latest_est_net_inflow": latest_est,
+        "caliber_split": caliber_split,
     }
 
 
@@ -1269,9 +1313,16 @@ async def rank_flow(
     for r in rows:
         a = agg.setdefault(
             r.scope_key,
-            {"scope_key": r.scope_key, "net_inflow": 0.0, "amount": 0.0, "methods": set()},
+            {
+                "scope_key": r.scope_key,
+                "net_inflow": 0.0,
+                "est_net_inflow": 0.0,
+                "amount": 0.0,
+                "methods": set(),
+            },
         )
         a["net_inflow"] += float(r.net_inflow)
+        a["est_net_inflow"] += float(r.est_net_inflow or 0)
         a["amount"] += float(r.amount or 0)
         a["methods"].add(r.method)
         total_hits += 1
@@ -1293,6 +1344,9 @@ async def rank_flow(
         it["method_label"] = _method_label(methods)
         amt = float(it["amount"] or 0)
         it["inflow_amount_ratio"] = (float(it["net_inflow"]) / amt) if amt > 0 else None
+        net_v = float(it["net_inflow"])
+        est_v = float(it.get("est_net_inflow") or 0)
+        it["caliber_split"] = bool(net_v and est_v and (net_v * est_v) < 0)
         snap = snap_by_key.get(str(it["scope_key"])) if scope == SCOPE_STOCK else None
         if snap:
             it["latest_close"] = snap.get("latest_close")
