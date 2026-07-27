@@ -852,7 +852,13 @@ async def list_growth() -> list[dict[str, Any]]:
                     "cards_hit": int(slot.get("hits") or 0),
                     "hit_rate": slot.get("hit_rate"),
                     "updated_at": datetime.now(timezone.utc).isoformat(),
-                    "group": "real",
+                    # Separate group so UI does not render N duplicate "data_analyst" role cards
+                    "group": "flow_divergence",
+                    "report": (
+                        f"背离回检·{slot.get('caliber_label') or cal_key}："
+                        f"可判定 {int(slot.get('reviewed') or 0)} · "
+                        f"命中 {int(slot.get('hits') or 0)}"
+                    ),
                     "note": "背离回检按口径分列，比较真实源 vs 量能估算",
                 }
             )

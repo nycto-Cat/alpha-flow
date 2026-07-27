@@ -28,8 +28,10 @@ type GrowthRow = {
 
 function isRoleGrowthRow(g: GrowthRow): boolean {
   if (!g.role_id) return false;
-  if (g.group === "prediction" || g.group === "demo_isolated") return false;
-  if (g.dimension === "prediction") return false;
+  if (g.group === "prediction" || g.group === "demo_isolated" || g.group === "flow_divergence") {
+    return false;
+  }
+  if (g.dimension === "prediction" || g.dimension === "flow_divergence") return false;
   return true;
 }
 

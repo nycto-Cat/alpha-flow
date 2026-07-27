@@ -693,7 +693,17 @@ function GrowthTab({ onError }: { onError: (e: string | null) => void }) {
     void load().catch((e: Error) => onError(e.message));
   }, [load, onError]);
 
-  const real = items.filter((g) => g.group === "real" || (!g.group && g.dimension !== "prediction"));
+  const real = items.filter(
+    (g) =>
+      (g.group === "real" || (!g.group && g.dimension !== "prediction" && g.dimension !== "flow_divergence")) &&
+      g.dimension !== "flow_divergence" &&
+      g.group !== "flow_divergence" &&
+      g.group !== "prediction" &&
+      g.group !== "demo_isolated",
+  );
+  const divergence = items.filter(
+    (g) => g.group === "flow_divergence" || g.dimension === "flow_divergence",
+  );
   const pred = items.find((g) => g.group === "prediction" || g.dimension === "prediction");
   const demo = items.find((g) => g.group === "demo_isolated");
 
@@ -706,9 +716,14 @@ function GrowthTab({ onError }: { onError: (e: string | null) => void }) {
           </p>
         ) : null}
         {real.map((g) => (
-          <article key={g.role_id} className="rounded-[8px] border border-line bg-panel px-4 py-4">
+          <article
+            key={`${g.role_id}:${g.dimension || "cards"}`}
+            className="rounded-[8px] border border-line bg-panel px-4 py-4"
+          >
             <h3 className="text-[14px] text-accent">{g.role_id}</h3>
-            <p className="mt-2 font-num text-[28px] text-ink">{(g.hit_rate * 100).toFixed(0)}%</p>
+            <p className="mt-2 font-num text-[28px] text-ink">
+              {((Number(g.hit_rate) || 0) * 100).toFixed(0)}%
+            </p>
             <p className="text-[12px] text-muted">
               真实卡片 {g.cards_total} · 可判定回检 {g.cards_reviewed ?? "—"} · 命中 {g.cards_hit}
               {g.cards_neutral_unverified ? ` · 中性未验证 ${g.cards_neutral_unverified}` : ""}
@@ -717,6 +732,36 @@ function GrowthTab({ onError }: { onError: (e: string | null) => void }) {
           </article>
         ))}
       </div>
+
+      {divergence.length > 0 ? (
+        <div className="space-y-2">
+          <h3 className="text-[13px] font-medium text-muted">数据分析师 · 资金背离回检（按口径）</h3>
+          <div className="grid gap-3 md:grid-cols-2">
+            {divergence.map((g) => (
+              <article
+                key={`div:${g.caliber || g.caliber_label || g.role_id}`}
+                className="rounded-[8px] border border-line bg-panel px-4 py-4"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-[14px] text-accent">
+                    {g.caliber_label || g.caliber || "背离口径"}
+                  </h3>
+                  <Badge tone="info">背离</Badge>
+                </div>
+                <p className="mt-2 font-num text-[28px] text-ink">
+                  {g.hit_rate == null ? "—" : `${(Number(g.hit_rate) * 100).toFixed(0)}%`}
+                </p>
+                <p className="text-[12px] text-muted">
+                  信号卡 {g.cards_total} · 可判定 {g.cards_reviewed ?? "—"} · 命中 {g.cards_hit}
+                </p>
+                <p className="mt-3 text-[13px] text-ink">
+                  {g.report || g.note || "按口径分列，便于对比真实大单 vs 量能估算"}
+                </p>
+              </article>
+            ))}
+          </div>
+        </div>
+      ) : null}
 
       {pred ? (
         <article className="rounded-[8px] border border-accent-dim/40 bg-panel px-4 py-4">

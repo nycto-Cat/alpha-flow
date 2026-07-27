@@ -228,6 +228,13 @@ async def api_dashboard_summary() -> dict[str, Any]:
 
     wl = await working.list_watchlist()
     growth = await cards_mem.list_growth()
+    growth_preview = [
+        g
+        for g in growth
+        if g.get("group") == "real"
+        and g.get("dimension", "cards") in (None, "cards")
+        and not str(g.get("role_id") or "").startswith("__")
+    ][:3]
     brief = None
     async with factory() as db:
         brief_row = (
@@ -260,7 +267,7 @@ async def api_dashboard_summary() -> dict[str, Any]:
             }
             for s in sources
         ],
-        "growth_preview": growth[:3],
+        "growth_preview": growth_preview,
         "scheduler": await sched_mgr.scheduler_status(),
     }
 
