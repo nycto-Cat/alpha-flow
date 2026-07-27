@@ -33,6 +33,11 @@ _LAST_SUCCESS: dict[str, datetime] = {}
 _LAST_ASOF: dict[str, datetime] = {}
 _LAST_ERROR: dict[str, str] = {}
 
+# EM 个股新闻：连续失败 ≥3 次后本进程跳过（重启重置）
+_EM_NEWS_FAIL_COUNT = 0
+_EM_NEWS_DEAD = False
+_EM_NEWS_FAIL_THRESHOLD = 3
+
 # Spot board cache: {key: (fetched_at_monotonic, dataframe)}
 _SPOT_CACHE: dict[str, tuple[float, pd.DataFrame]] = {}
 
@@ -1038,6 +1043,8 @@ def query_news(symbol: str | None = None, limit: int = 20, **_extra: Any) -> Too
 
     from server.market import instrument_registry as ireg
 
+    global _EM_NEWS_DEAD, _EM_NEWS_FAIL_COUNT
+
     code_in, err = require_symbol(symbol, source="akshare.news")
     if err is not None:
         return err
@@ -1061,28 +1068,35 @@ def query_news(symbol: str | None = None, limit: int = 20, **_extra: Any) -> Too
     degraded = False
 
     # --- EM ---
-    try:
-        df = _ak_call(ak.stock_news_em, symbol=code)
-        if df is None or df.empty:
-            raise RuntimeError("empty news")
-        for _, r in df.head(limit).iterrows():
-            title = str(r.get("新闻标题") or r.get("标题") or "")
-            pub = r.get("发布时间") or r.get("时间")
-            content = str(r.get("新闻内容") or r.get("内容") or title)
-            link = str(r.get("新闻链接") or r.get("链接") or "")
-            asof_i = _to_dt(pub) or _now()
-            items.append(
-                {
-                    "title": title,
-                    "published_at": asof_i.isoformat(),
-                    "content": content[:2000],
-                    "url": link,
-                }
-            )
-        source = "akshare.news.em"
-    except Exception as exc:  # noqa: BLE001
-        errors.append(f"em:{exc}")
-        items = []
+    if _EM_NEWS_DEAD:
+        errors.append("em:skipped_dead")
+    else:
+        try:
+            df = _ak_call(ak.stock_news_em, symbol=code)
+            if df is None or df.empty:
+                raise RuntimeError("empty news")
+            for _, r in df.head(limit).iterrows():
+                title = str(r.get("新闻标题") or r.get("标题") or "")
+                pub = r.get("发布时间") or r.get("时间")
+                content = str(r.get("新闻内容") or r.get("内容") or title)
+                link = str(r.get("新闻链接") or r.get("链接") or "")
+                asof_i = _to_dt(pub) or _now()
+                items.append(
+                    {
+                        "title": title,
+                        "published_at": asof_i.isoformat(),
+                        "content": content[:2000],
+                        "url": link,
+                    }
+                )
+            source = "akshare.news.em"
+            _EM_NEWS_FAIL_COUNT = 0
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"em:{exc}")
+            items = []
+            _EM_NEWS_FAIL_COUNT += 1
+            if _EM_NEWS_FAIL_COUNT >= _EM_NEWS_FAIL_THRESHOLD:
+                _EM_NEWS_DEAD = True
 
     # --- Sina bulletins fallback ---
     if not items:
@@ -1141,6 +1155,61 @@ def query_news(symbol: str | None = None, limit: int = 20, **_extra: Any) -> Too
         except Exception as exc:  # noqa: BLE001
             errors.append(f"cninfo:{exc}")
 
+    # --- Local knowledge base merge (RSS 管道/公告入库的新闻) ---
+    kb_latest = None
+    try:
+        from sqlalchemy import select
+
+        from server.core.loopref import run_coro_on_main
+        from server.storage.db import get_session_factory
+        from server.storage.models import KnowledgeItem
+
+        async def _kb_news():
+            factory = get_session_factory()
+            async with factory() as db:
+                cutoff = _now() - timedelta(days=7)
+                rows = (
+                    await db.execute(
+                        select(KnowledgeItem)
+                        .where(KnowledgeItem.symbols.any(code))
+                        .where(KnowledgeItem.data_asof >= cutoff)
+                        .where(~KnowledgeItem.source.like("rss:demo:%"))
+                        .order_by(KnowledgeItem.data_asof.desc())
+                        .limit(limit)
+                    )
+                ).scalars().all()
+                return [
+                    {
+                        "title": r.title,
+                        "published_at": r.data_asof.isoformat(),
+                        "content": (r.body or r.title)[:2000],
+                        "url": (r.meta or {}).get("url") or "",
+                        "_kb": True,
+                    }
+                    for r in rows
+                ]
+
+        kb_items = run_coro_on_main(_kb_news, timeout=30, label="kb_news")
+        for it in kb_items:
+            dt = _to_dt(it["published_at"])
+            if dt and (kb_latest is None or dt > kb_latest):
+                kb_latest = dt
+        seen = {(it.get("title") or "").strip()[:64] for it in items}
+        seen |= {it.get("url") for it in items if it.get("url")}
+        for it in kb_items:
+            key = (it.get("title") or "").strip()[:64]
+            if key in seen or (it.get("url") and it["url"] in seen):
+                continue
+            items.append(it)
+            seen.add(key)
+        items.sort(key=lambda x: x.get("published_at") or "", reverse=True)
+        items = items[:limit]
+        if kb_items:
+            has_live = any(not i.get("_kb") for i in items)
+            source = f"{source}+kb" if has_live else "kb.local"
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"kb:{exc}")
+
     if not items:
         _fail("news", "; ".join(errors) or "empty")
         return ToolResult(
@@ -1172,8 +1241,9 @@ def query_news(symbol: str | None = None, limit: int = 20, **_extra: Any) -> Too
         if cleaned:
             items = cleaned
 
-    asof = _to_dt(items[0]["published_at"]) if items else _now()
-    _touch("news", asof)
+    content_asof = _to_dt(items[0]["published_at"]) if items else None
+    fetched_at = _now()
+    _touch("news", content_asof or fetched_at)
     ingested = 0
     skip_ingest = bool(_extra.get("skip_ingest"))
     if not skip_ingest:
@@ -1208,6 +1278,18 @@ def query_news(symbol: str | None = None, limit: int = 20, **_extra: Any) -> Too
         + (f"（已入库 {ingested}）" if ingested else "")
         + f"：{titles} [{source}]"
     )
+    if content_asof is not None:
+        try:
+            from server.core.freshness_policy import last_trading_close, weekday_trading_days_behind
+
+            close = last_trading_close(fetched_at)
+            behind = weekday_trading_days_behind(content_asof, close)
+            if behind > 1:
+                summary += (
+                    f"（注：该股最新相关新闻为 {_to_cn_date(content_asof)}，近期可能无重大消息）"
+                )
+        except Exception:  # noqa: BLE001
+            pass
     return ToolResult(
         data={
             "symbol": code,
@@ -1215,13 +1297,21 @@ def query_news(symbol: str | None = None, limit: int = 20, **_extra: Any) -> Too
             "items": items,
             "ingested": ingested,
             "degraded": degraded,
+            "latest_item_at": content_asof.isoformat() if content_asof else None,
+            "source_ok": True,
+            "fetched_at": fetched_at.isoformat(),
         },
         summary=summary,
         source=source,
-        data_asof=asof,
+        data_asof=fetched_at,
         persist=False,
         granularity="daily",
     )
+
+
+def _to_cn_date(dt: datetime) -> str:
+    aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return aware.astimezone(CN_TZ).strftime("%Y-%m-%d")
 
 
 def query_financials(symbol: str | None = None, **_extra: Any) -> ToolResult:

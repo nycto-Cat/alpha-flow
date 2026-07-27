@@ -46,6 +46,13 @@ async def api_account(account_id: str | None = None) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=exc.to_dict()) from exc
 
 
+@router.get("/accounts")
+async def api_accounts() -> dict[str, Any]:
+    """List builtin paper accounts (user / agent / mechanical)."""
+    items = await te.list_accounts()
+    return {"items": items, "count": len(items)}
+
+
 @router.get("/orders")
 async def api_list_orders(
     symbol: str | None = None,

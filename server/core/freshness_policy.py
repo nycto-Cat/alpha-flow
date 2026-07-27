@@ -224,6 +224,44 @@ def evaluate_tool_freshness(
             )
         return out
 
+    src_l = src.lower()
+    if "news" in src_l and isinstance(data, dict) and data.get("source_ok"):
+        # 源/本地库读取成功 ⇒ 管道新鲜，不按"最新一条新闻的日期" veto
+        fetched_raw = data.get("fetched_at")
+        try:
+            fetched = _ensure_aware(datetime.fromisoformat(fetched_raw)) if fetched_raw else asof
+        except Exception:  # noqa: BLE001
+            fetched = asof
+        close = last_trading_close(now)
+        tol = max(1, int(settings.freshness_daily_days))
+        if weekday_trading_days_behind(fetched, close) > tol:
+            out.append(
+                {
+                    "code": "freshness",
+                    "message": f"新闻源 `{src}` 多日未成功读取（fetched_at 落后交易日）",
+                    "severity": "veto",
+                }
+            )
+        latest_raw = data.get("latest_item_at")
+        if latest_raw:
+            try:
+                latest_item = _ensure_aware(datetime.fromisoformat(latest_raw))
+                behind = weekday_trading_days_behind(latest_item, close)
+                if behind > tol:
+                    out.append(
+                        {
+                            "code": "news_content_age",
+                            "message": (
+                                f"该股最新相关新闻为 {_to_cn(latest_item).strftime('%Y-%m-%d')}"
+                                f"（{behind} 个交易日前）；属个股消息面事实，非数据源过期"
+                            ),
+                            "severity": "info",
+                        }
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+        return out
+
     # daily (default): tolerate N trading days ⇒ behind ≤ N passes (strict > like slow)
     close = last_trading_close(now)
     behind = weekday_trading_days_behind(asof, close)

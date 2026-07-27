@@ -115,12 +115,24 @@ type AutoLog = {
 type EquityCompare = {
   agent?: EquityPoint[];
   mechanical?: EquityPoint[];
+  user?: EquityPoint[];
+  accounts?: { id: string; name: string; items: EquityPoint[] }[];
   latest?: {
     agent_return?: number;
     mechanical_return?: number;
+    user_return?: number;
     agent_alpha?: number;
   };
 };
+
+type PaperAccountId = "paper_user" | "paper_default" | "paper_mechanical";
+
+const USER_ACCOUNT_ID: PaperAccountId = "paper_user";
+const ACCOUNT_TABS: { id: PaperAccountId; label: string }[] = [
+  { id: "paper_user", label: "我的模拟盘" },
+  { id: "paper_default", label: "Agent 模拟盘" },
+  { id: "paper_mechanical", label: "机械基准" },
+];
 
 function ProgressBar({ value, label }: { value: number; label: string }) {
   const pct = Math.max(0, Math.min(100, value * 100));
@@ -164,6 +176,8 @@ function pnlTone(n: number | null | undefined): string {
 export function PaperPage() {
   const navigate = useNavigate();
   const [tab, setTab] = useState<TabId>("positions");
+  const [selectedAccountId, setSelectedAccountId] = useState<PaperAccountId>(USER_ACCOUNT_ID);
+  const [accountList, setAccountList] = useState<{ id: string; name?: string }[]>([]);
   const [account, setAccount] = useState<Account | null>(null);
   const [positions, setPositions] = useState<Position[]>([]);
   const [trades, setTrades] = useState<Trade[]>([]);
@@ -188,17 +202,26 @@ export function PaperPage() {
   const [autoDraft, setAutoDraft] = useState<AutoConfig>({});
   const [autoSaving, setAutoSaving] = useState(false);
 
+  const canManualTrade = selectedAccountId === USER_ACCOUNT_ID;
+
   const refresh = useCallback(async () => {
-    const [accRes, posRes, ordRes, eqRes, cmpRes, autoRes, logRes, expRes] = await Promise.all([
-      fetch("/api/paper/account"),
-      fetch("/api/paper/positions"),
-      fetch("/api/paper/orders?days=180"),
-      fetch("/api/paper/equity?days=180"),
+    const aid = selectedAccountId;
+    const q = `account_id=${encodeURIComponent(aid)}`;
+    const [listRes, accRes, posRes, ordRes, eqRes, cmpRes, autoRes, logRes, expRes] = await Promise.all([
+      fetch("/api/paper/accounts"),
+      fetch(`/api/paper/account?${q}`),
+      fetch(`/api/paper/positions?${q}`),
+      fetch(`/api/paper/orders?days=180&${q}`),
+      fetch(`/api/paper/equity?days=180&${q}`),
       fetch("/api/paper/equity/compare?days=180"),
       fetch("/api/paper/auto/config"),
       fetch("/api/paper/auto/logs?days=90"),
       fetch("/api/paper/auto/experiments"),
     ]);
+    if (listRes.ok) {
+      const ld = await listRes.json();
+      setAccountList((ld.items || []) as { id: string; name?: string }[]);
+    }
     if (!accRes.ok) throw new Error(await accRes.text());
     if (!posRes.ok) throw new Error(await posRes.text());
     setAccount(await accRes.json());
@@ -236,7 +259,7 @@ export function PaperPage() {
         setAnyDemo(Boolean(data.any_demo));
       }
     }
-  }, []);
+  }, [selectedAccountId]);
 
   useEffect(() => {
     void refresh().catch((e: Error) => setError(e.message));
@@ -342,6 +365,7 @@ export function PaperPage() {
         symbol: symbol.trim(),
         side,
         quantity: qty,
+        account_id: USER_ACCOUNT_ID,
       };
       const p = Number(price);
       if (p > 0) body.price = p;
@@ -361,6 +385,7 @@ export function PaperPage() {
               : res.statusText;
         throw new Error(msg);
       }
+      setSelectedAccountId(USER_ACCOUNT_ID);
       await refresh();
       setTab("positions");
     } finally {
@@ -391,22 +416,38 @@ export function PaperPage() {
 
   const equityOption = useMemo(() => {
     const theme = getChartTheme();
-    const agent = equityCompare?.agent?.length ? equityCompare.agent : equity;
+    const agent = equityCompare?.agent || [];
     const mech = equityCompare?.mechanical || [];
+    const user = equityCompare?.user || [];
+    // Per-account tab: show selected account curve; equity tab uses compare when available
+    const focus = equity.length ? equity : [];
     const dateSet = new Set<string>();
+    focus.forEach((e) => dateSet.add(e.trade_date));
     agent.forEach((e) => dateSet.add(e.trade_date));
     mech.forEach((e) => dateSet.add(e.trade_date));
+    user.forEach((e) => dateSet.add(e.trade_date));
     const dates = Array.from(dateSet).sort();
     const agentMap = Object.fromEntries(agent.map((e) => [e.trade_date, e]));
     const mechMap = Object.fromEntries(mech.map((e) => [e.trade_date, e]));
+    const userMap = Object.fromEntries(user.map((e) => [e.trade_date, e]));
+    const focusMap = Object.fromEntries(focus.map((e) => [e.trade_date, e]));
     const seriesVals = [
+      ...dates.map((d) => focusMap[d]?.cumulative_return),
+      ...dates.map((d) => userMap[d]?.cumulative_return),
       ...dates.map((d) => agentMap[d]?.cumulative_return),
       ...dates.map((d) => mechMap[d]?.cumulative_return),
-      ...dates.map((d) => agentMap[d]?.hs300_return ?? mechMap[d]?.hs300_return),
+      ...dates.map(
+        (d) =>
+          focusMap[d]?.hs300_return ??
+          agentMap[d]?.hs300_return ??
+          mechMap[d]?.hs300_return ??
+          userMap[d]?.hs300_return,
+      ),
     ].filter((v): v is number => typeof v === "number" && !Number.isNaN(v));
     const lo = seriesVals.length ? Math.min(0, ...seriesVals) : 0;
     const hi = seriesVals.length ? Math.max(0, ...seriesVals) : 0;
-    const pad = Math.max((hi - lo) * 0.15, 0.0005); // ≥0.05% so tiny gains still have room
+    const pad = Math.max((hi - lo) * 0.15, 0.0005);
+    const legend = ["我的模拟盘", "Agent", "机械基准", "沪深300"];
     return {
       backgroundColor: theme.backgroundColor,
       color: theme.color,
@@ -417,7 +458,7 @@ export function PaperPage() {
           val == null || val === "" ? "—" : fmtAxisPct(Number(val)),
       },
       legend: {
-        data: ["Agent", "机械基准", "沪深300"],
+        data: legend,
         textStyle: theme.legend?.textStyle,
       },
       grid: { left: 56, right: 24, top: 36, bottom: 28 },
@@ -439,6 +480,13 @@ export function PaperPage() {
       },
       series: [
         {
+          name: "我的模拟盘",
+          type: "line",
+          data: dates.map((d) => userMap[d]?.cumulative_return ?? null),
+          showSymbol: dates.length <= 2,
+          lineStyle: { width: 2 },
+        },
+        {
           name: "Agent",
           type: "line",
           data: dates.map((d) => agentMap[d]?.cumulative_return ?? null),
@@ -455,7 +503,13 @@ export function PaperPage() {
         {
           name: "沪深300",
           type: "line",
-          data: dates.map((d) => agentMap[d]?.hs300_return ?? mechMap[d]?.hs300_return ?? null),
+          data: dates.map(
+            (d) =>
+              agentMap[d]?.hs300_return ??
+              mechMap[d]?.hs300_return ??
+              userMap[d]?.hs300_return ??
+              null,
+          ),
           showSymbol: false,
           lineStyle: { width: 1.5, type: "dashed" },
         },
@@ -481,6 +535,28 @@ export function PaperPage() {
         >
           刷新
         </Button>
+      </div>
+
+      {/* 账户切换 */}
+      <div className="flex flex-wrap gap-1 rounded-[8px] border border-line bg-panel p-1">
+        {ACCOUNT_TABS.map((a) => {
+          const fromApi = accountList.find((x) => x.id === a.id);
+          const label = fromApi?.name || a.label;
+          const active = selectedAccountId === a.id;
+          return (
+            <button
+              key={a.id}
+              type="button"
+              className={[
+                "rounded-[6px] px-3 py-1.5 text-[12px]",
+                active ? "bg-accent/20 text-accent" : "text-muted hover:bg-elevated",
+              ].join(" ")}
+              onClick={() => setSelectedAccountId(a.id)}
+            >
+              {label}
+            </button>
+          );
+        })}
       </div>
 
       {anyDemo ? <DemoDataBanner /> : null}
@@ -605,10 +681,16 @@ export function PaperPage() {
         </div>
       </div>
 
-      {/* 下单面板 */}
+      {/* 下单面板：仅「我的模拟盘」可手工交易；下单永远落到 paper_user */}
+      {canManualTrade ? (
       <div className="rounded-[8px] border border-line bg-panel px-4 py-4">
         <div className="mb-3 flex items-center justify-between gap-2">
-          <h2 className="text-[14px] font-medium text-ink">下单</h2>
+          <div>
+            <h2 className="text-[14px] font-medium text-ink">下单</h2>
+            <p className="mt-0.5 text-[11px] text-muted">
+              {side === "buy" ? "将买入到：我的模拟盘" : "将卖出：我的模拟盘持仓"}
+            </p>
+          </div>
           <div className="flex rounded-[6px] border border-line p-0.5">
             <button
               type="button"
@@ -730,6 +812,13 @@ export function PaperPage() {
           </p>
         ) : null}
       </div>
+      ) : (
+        <div className="rounded-[8px] border border-line bg-panel px-4 py-3 text-[12px] text-muted">
+          当前查看的是
+          {ACCOUNT_TABS.find((a) => a.id === selectedAccountId)?.label || selectedAccountId}
+          ，不允许手工买卖。请切换到「我的模拟盘」下单（成交永远记入我的模拟盘）。
+        </div>
+      )}
 
       {/* tabs */}
       <div className="flex gap-2 border-b border-line pb-2">
@@ -821,8 +910,14 @@ export function PaperPage() {
                       <Button
                         variant="secondary"
                         size="sm"
-                        disabled={sellable <= 0}
-                        title={sellable <= 0 ? "T+1，次日可卖" : "卖出"}
+                        disabled={!canManualTrade || sellable <= 0}
+                        title={
+                          !canManualTrade
+                            ? "请切换到「我的模拟盘」后卖出"
+                            : sellable <= 0
+                              ? "T+1，次日可卖"
+                              : "卖出"
+                        }
                         onClick={(e) => openSell(p, e)}
                       >
                         卖出

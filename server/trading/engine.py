@@ -28,9 +28,16 @@ logger = logging.getLogger(__name__)
 CN_TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_ACCOUNT_ID = "paper_default"
 MECHANICAL_ACCOUNT_ID = "paper_mechanical"
+USER_ACCOUNT_ID = "paper_user"
 DEFAULT_INITIAL_CASH = 10000.0
 LOT_SIZE = 100
 HS300_SYMBOL = "000300"
+
+ACCOUNT_DISPLAY_NAMES: dict[str, str] = {
+    USER_ACCOUNT_ID: "我的模拟盘",
+    DEFAULT_ACCOUNT_ID: "Agent 模拟盘",
+    MECHANICAL_ACCOUNT_ID: "机械基准",
+}
 
 
 class OrderError(Exception):
@@ -105,6 +112,14 @@ async def ensure_mechanical_account(db: AsyncSession | None = None) -> TradeAcco
         )
 
 
+async def ensure_user_account(db: AsyncSession | None = None) -> TradeAccount:
+    if db is not None:
+        return await _ensure_builtin_account(db, USER_ACCOUNT_ID, name="我的模拟盘")
+    factory = get_session_factory()
+    async with factory() as session:
+        return await _ensure_builtin_account(session, USER_ACCOUNT_ID, name="我的模拟盘")
+
+
 async def _ensure_builtin_account(
     db: AsyncSession,
     account_id: str,
@@ -151,6 +166,8 @@ async def _resolve_account(db: AsyncSession, account_id: str) -> TradeAccount:
         return await _ensure_builtin_account(
             db, MECHANICAL_ACCOUNT_ID, name="机械基准", extra_meta={"role": "mechanical_baseline"}
         )
+    if account_id == USER_ACCOUNT_ID:
+        return await _ensure_builtin_account(db, USER_ACCOUNT_ID, name="我的模拟盘")
     row = await db.get(TradeAccount, account_id)
     if row is None:
         raise OrderError("account_not_found", f"账户不存在：{account_id}")
@@ -430,7 +447,7 @@ async def account_summary(account_id: str | None = None) -> dict[str, Any]:
         return {
             "id": account.id,
             "type": account.type,
-            "name": name,
+            "name": name or ACCOUNT_DISPLAY_NAMES.get(account.id),
             "cash": round(cash, 4),
             "initial_cash": round(initial, 4),
             "market_value": round(mv, 4),
@@ -440,6 +457,19 @@ async def account_summary(account_id: str | None = None) -> dict[str, Any]:
             "positions": details,
             "as_of": datetime.now(timezone.utc).isoformat(),
         }
+
+
+async def list_accounts() -> list[dict[str, Any]]:
+    """Builtin paper accounts: user / agent / mechanical."""
+    await ensure_user_account()
+    await ensure_default_account()
+    await ensure_mechanical_account()
+    out: list[dict[str, Any]] = []
+    for aid in (USER_ACCOUNT_ID, DEFAULT_ACCOUNT_ID, MECHANICAL_ACCOUNT_ID):
+        summary = await account_summary(aid)
+        summary["name"] = summary.get("name") or ACCOUNT_DISPLAY_NAMES.get(aid) or aid
+        out.append(summary)
+    return out
 
 
 async def list_orders(
@@ -653,35 +683,62 @@ async def equity_curve(
 
 
 async def equity_compare(*, days: int = 120) -> dict[str, Any]:
-    """Agent vs mechanical cumulative returns + alpha."""
+    """User / Agent / mechanical cumulative returns + Agent alpha vs mechanical."""
+    await ensure_user_account()
     await ensure_mechanical_account()
     agent = await equity_curve(account_id=DEFAULT_ACCOUNT_ID, days=days)
     mech = await equity_curve(account_id=MECHANICAL_ACCOUNT_ID, days=days)
+    user = await equity_curve(account_id=USER_ACCOUNT_ID, days=days)
     agent_sum = await account_summary(DEFAULT_ACCOUNT_ID)
     mech_sum = await account_summary(MECHANICAL_ACCOUNT_ID)
+    user_sum = await account_summary(USER_ACCOUNT_ID)
     a_ret = float(agent_sum.get("cumulative_return") or 0)
     m_ret = float(mech_sum.get("cumulative_return") or 0)
+    u_ret = float(user_sum.get("cumulative_return") or 0)
     return {
         "agent": agent,
         "mechanical": mech,
+        "user": user,
         "agent_account_id": DEFAULT_ACCOUNT_ID,
         "mechanical_account_id": MECHANICAL_ACCOUNT_ID,
+        "user_account_id": USER_ACCOUNT_ID,
+        "accounts": [
+            {
+                "id": USER_ACCOUNT_ID,
+                "name": ACCOUNT_DISPLAY_NAMES[USER_ACCOUNT_ID],
+                "items": user,
+            },
+            {
+                "id": DEFAULT_ACCOUNT_ID,
+                "name": ACCOUNT_DISPLAY_NAMES[DEFAULT_ACCOUNT_ID],
+                "items": agent,
+            },
+            {
+                "id": MECHANICAL_ACCOUNT_ID,
+                "name": ACCOUNT_DISPLAY_NAMES[MECHANICAL_ACCOUNT_ID],
+                "items": mech,
+            },
+        ],
         "latest": {
             "agent_return": a_ret,
             "mechanical_return": m_ret,
+            "user_return": u_ret,
             "agent_alpha": round(a_ret - m_ret, 6),
             "agent_assets": agent_sum.get("total_assets"),
             "mechanical_assets": mech_sum.get("total_assets"),
+            "user_assets": user_sum.get("total_assets"),
         },
     }
 
 
 async def settle_all_paper(*, as_of: date | None = None) -> dict[str, Any]:
-    """Settle Agent + mechanical accounts."""
+    """Settle Agent + mechanical + user accounts."""
+    await ensure_user_account()
     await ensure_mechanical_account()
     agent = await settle_daily(account_id=DEFAULT_ACCOUNT_ID, as_of=as_of)
     mech = await settle_daily(account_id=MECHANICAL_ACCOUNT_ID, as_of=as_of)
-    return {"ok": True, "agent": agent, "mechanical": mech}
+    user = await settle_daily(account_id=USER_ACCOUNT_ID, as_of=as_of)
+    return {"ok": True, "agent": agent, "mechanical": mech, "user": user}
 
 
 async def search_symbols(q: str, *, limit: int = 12) -> list[dict[str, Any]]:
