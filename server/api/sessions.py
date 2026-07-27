@@ -24,6 +24,7 @@ from server.services.sessions import (
     event_to_persistable,
     get_session_detail,
     list_sessions,
+    mark_superseded_after_last_user,
     update_summary,
 )
 
@@ -82,8 +83,11 @@ async def api_bulk_delete_sessions(body: BulkDeleteRequest) -> dict[str, Any]:
 
 
 @router.get("/api/sessions/{session_id}")
-async def api_get_session(session_id: str) -> dict[str, Any]:
-    detail = await get_session_detail(session_id)
+async def api_get_session(
+    session_id: str,
+    include_superseded: bool = Query(default=False),
+) -> dict[str, Any]:
+    detail = await get_session_detail(session_id, include_superseded=include_superseded)
     if detail is None:
         raise HTTPException(status_code=404, detail="session not found")
     return detail
@@ -119,10 +123,13 @@ def _history_from_detail(
     *,
     regenerate: bool = False,
 ) -> list[dict[str, str]]:
-    """Last N user/assistant turns for intent resolution (skip tool/event)."""
+    """Last N user/assistant turns for intent resolution (skip tool/event/superseded)."""
     msgs = list((detail or {}).get("messages") or [])
     chat: list[dict[str, str]] = []
     for m in msgs:
+        payload = m.get("payload") or {}
+        if payload.get("superseded") is True:
+            continue
         role = str(m.get("role") or "")
         if role not in ("user", "assistant"):
             continue
@@ -148,9 +155,11 @@ async def _persist_run(
     regenerate: bool = False,
 ) -> None:
     await ensure_session(session_id)
-    if not regenerate:
-        await add_message(session_id, role="user", content=user_message)
-        asyncio.create_task(auto_title_for_session(session_id, user_message))
+    if regenerate:
+        await mark_superseded_after_last_user(session_id)
+        return
+    await add_message(session_id, role="user", content=user_message)
+    asyncio.create_task(auto_title_for_session(session_id, user_message))
 
 
 async def _handle_stream_event(session_id: str, event: dict[str, Any], token_buf: list[str]) -> None:

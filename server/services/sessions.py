@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from server.core.model_provider import ModelProvider, ModelProviderError
 from server.core.stream import EventType
@@ -116,7 +117,11 @@ async def list_sessions(*, q: str | None = None, limit: int = 50) -> list[dict[s
         return [_session_brief(r) for r in rows]
 
 
-async def get_session_detail(session_id: str) -> dict[str, Any] | None:
+async def get_session_detail(
+    session_id: str,
+    *,
+    include_superseded: bool = False,
+) -> dict[str, Any] | None:
     factory = get_session_factory()
     async with factory() as db:
         sess = await db.get(ChatSession, session_id)
@@ -129,10 +134,57 @@ async def get_session_detail(session_id: str) -> dict[str, Any] | None:
                 .order_by(ChatMessage.seq.asc())
             )
         ).scalars().all()
+        out: list[dict[str, Any]] = []
+        for m in msgs:
+            payload = m.payload or {}
+            if not include_superseded and payload.get("superseded") is True:
+                continue
+            out.append(_message_dict(m))
         return {
             **_session_brief(sess),
-            "messages": [_message_dict(m) for m in msgs],
+            "messages": out,
         }
+
+
+async def mark_superseded_after_last_user(session_id: str) -> int:
+    """Soft-delete messages after the latest user turn (regenerate). Returns marked count."""
+    factory = get_session_factory()
+    async with factory() as db:
+        anchor = (
+            await db.execute(
+                select(ChatMessage)
+                .where(
+                    ChatMessage.session_id == session_id,
+                    ChatMessage.role == "user",
+                )
+                .order_by(ChatMessage.seq.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if anchor is None:
+            return 0
+        rows = (
+            await db.execute(
+                select(ChatMessage).where(
+                    ChatMessage.session_id == session_id,
+                    ChatMessage.seq > anchor.seq,
+                )
+            )
+        ).scalars().all()
+        now_iso = _utcnow().isoformat()
+        marked = 0
+        for row in rows:
+            payload = dict(row.payload or {})
+            if payload.get("superseded") is True:
+                continue
+            payload["superseded"] = True
+            payload["superseded_at"] = now_iso
+            row.payload = payload
+            flag_modified(row, "payload")
+            marked += 1
+        if marked:
+            await db.commit()
+        return marked
 
 
 async def delete_session(session_id: str) -> bool:
