@@ -100,6 +100,10 @@ def source_display(tag: str | None) -> str:
 
 
 def _is_retryable(exc: BaseException) -> bool:
+    from server.market.errors import NoDataError, NoDataEverywhere
+
+    if isinstance(exc, (NoDataError, NoDataEverywhere)):
+        return False
     text = f"{type(exc).__name__}: {exc}".lower()
     keys = ("429", "rate", "reset", "timeout", "timed out", "connection", "proxy", "temporarily")
     return any(k in text for k in keys)
@@ -142,6 +146,9 @@ def fetch_kline_failover(
     code = _norm_code(symbol)
     start_s = start.replace("-", "")[:8]
     end_s = end.replace("-", "")[:8]
+    start_iso = f"{start_s[:4]}-{start_s[4:6]}-{start_s[6:8]}" if len(start_s) == 8 else start[:10]
+    end_iso = f"{end_s[:4]}-{end_s[4:6]}-{end_s[6:8]}" if len(end_s) == 8 else end[:10]
+    window = f"{start_iso}:{end_iso}"
     adj = adjust if adjust is not None else ""
 
     bars, tag = run_chain(
@@ -169,6 +176,8 @@ def fetch_kline_failover(
             ),
         ],
         per_source_cooldown=True,
+        symbol=code,
+        window=window,
     )
     return bars, tag
 

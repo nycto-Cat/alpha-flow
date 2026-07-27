@@ -8,6 +8,8 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 from dataclasses import dataclass, field
 from typing import Any, Callable, Generic, TypeVar
 
+from server.market.errors import NoDataError, NoDataEverywhere
+
 logger = logging.getLogger(__name__)
 sched_log = logging.getLogger("alphaflow.scheduler")
 
@@ -60,6 +62,14 @@ class _KeyState:
 _STATE: dict[str, _KeyState] = {}
 
 
+def reset_failover_state(key: str | None = None) -> None:
+    """Test helper — clear cooldown / fail counters."""
+    if key is None:
+        _STATE.clear()
+    else:
+        _STATE.pop(key, None)
+
+
 def _state(key: str) -> _KeyState:
     st = _STATE.get(key)
     if st is None:
@@ -105,6 +115,12 @@ def _run_timed(fn: Callable[[], T], timeout_s: float, *, label: str) -> T:
         try:
             return fut.result(timeout=timeout_s)
         except FuturesTimeout as exc:
+            # Py3.10+: concurrent.futures.TimeoutError is builtin TimeoutError.
+            # If the worker already finished with TimeoutError, re-raise that — not a timed-out wait.
+            if fut.done():
+                worker_exc = fut.exception()
+                if worker_exc is not None:
+                    raise worker_exc
             raise TimeoutError(f"{label} timed out after {timeout_s:.0f}s") from exc
 
 
@@ -115,13 +131,18 @@ def run_chain(
     fail_threshold: int = DEFAULT_FAIL_THRESHOLD,
     cooldown_s: float = DEFAULT_COOLDOWN_S,
     per_source_cooldown: bool = False,
+    symbol: str = "",
+    window: str = "",
 ) -> tuple[T, str]:
     """
     Try sources in order.
 
     Default: primary (index 0) uses fail-count + cooldown skip.
     ``per_source_cooldown=True``: every source has independent fail count / 30min probe.
-    Returns (result, source_tag). Raises RuntimeError listing all failures.
+    Returns (result, source_tag).
+
+    Empty windows raise ``NoDataEverywhere`` (not a source-health failure).
+    True exceptions among sources raise RuntimeError listing only those failures.
     """
     if not sources:
         raise RuntimeError(f"failover {key}: empty source list")
@@ -130,6 +151,7 @@ def run_chain(
     now = time.monotonic()
     primary = sources[0]
     errors: dict[str, str] = {}
+    no_data_tags: list[str] = []
 
     def _cooling(spec: SourceSpec[T]) -> bool:
         if per_source_cooldown:
@@ -227,11 +249,26 @@ def run_chain(
         st.last_source = spec.source_tag
         logger.info("failover %s ok via %s", key, spec.source_tag)
 
+    def _note_no_data(spec: SourceSpec[T], exc: NoDataError) -> None:
+        # Count as no_data only — do not pollute source health / fail_count
+        tag = spec.source_tag
+        if tag not in no_data_tags:
+            no_data_tags.append(tag)
+        logger.debug(
+            "failover %s %s no_data: %s",
+            key,
+            tag,
+            exc,
+        )
+
     def _try(spec: SourceSpec[T]) -> T | None:
         try:
             val = _run_timed(spec.run, spec.timeout_s, label=spec.source_tag)
             _note_ok(spec)
             return val
+        except NoDataError as exc:
+            _note_no_data(spec, exc)
+            return None
         except Exception as exc:  # noqa: BLE001
             msg = f"{type(exc).__name__}: {exc}"
             logger.warning("failover %s %s failed: %s", key, spec.source_tag, msg)
@@ -249,5 +286,17 @@ def run_chain(
         if val is not None:
             return val, primary.source_tag
 
-    detail = "；".join(f"{k}: {v}" for k, v in errors.items()) or "unknown"
-    raise RuntimeError(f"{key} 全部数据源失败：{detail}")
+    # All exhausted
+    if errors:
+        detail = "；".join(f"{k}: {v}" for k, v in errors.items())
+        raise RuntimeError(f"{key} 全部数据源失败：{detail}")
+
+    if no_data_tags:
+        raise NoDataEverywhere(
+            key,
+            symbol=symbol,
+            window=window,
+            no_data_sources=no_data_tags,
+        )
+
+    raise RuntimeError(f"{key} 全部数据源失败：unknown")

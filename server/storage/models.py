@@ -354,6 +354,20 @@ class StockDaily(Base):
     )
 
 
+class StockDailyFillState(Base):
+    """Per-(symbol, window) fill verdict — skip suspended/delisted/pre-list forever-ish."""
+
+    __tablename__ = "stock_daily_fill_state"
+
+    symbol: Mapped[str] = mapped_column(String(16), primary_key=True)
+    window: Mapped[str] = mapped_column(String(64), primary_key=True)
+    verdict: Mapped[str] = mapped_column(String(32), nullable=False, default="no_data")
+    reason: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    recheck_after: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+
+
 class SelectionCase(Base):
     __tablename__ = "selection_cases"
 

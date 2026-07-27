@@ -973,6 +973,8 @@ def query_kline(
         if end:
             end_s = end.replace("-", "")[:8]
     try:
+        start_iso = f"{start_s[:4]}-{start_s[4:6]}-{start_s[6:8]}" if len(start_s) == 8 else start_s
+        end_iso = f"{end_s[:4]}-{end_s[4:6]}-{end_s[6:8]}" if len(end_s) == 8 else end_s
         bars, tag = run_chain(
             f"kline:{code}",
             [
@@ -995,6 +997,8 @@ def query_kline(
                     lambda: ss.fetch_kline_sina(code, start_s, end_s, adjust),
                 ),
             ],
+            symbol=code,
+            window=f"{start_iso}:{end_iso}",
         )
         first, last = bars[0], bars[-1]
         ret = (last["close"] / first["close"] - 1.0) * 100 if first["close"] else 0.0

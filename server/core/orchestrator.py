@@ -69,6 +69,16 @@ PLAN_JSON_HINT = """只输出 JSON：
 个股深度分析（「分析一下 XXX / 深度分析某代码」）必须包含：
   query_capital_flow(scope=stock, key=代码, days=10) 与 query_prediction(symbol=代码)；
   最终结论须说明资金流与模型预测相对技术面/基本面是共振还是背离。
+以下意图必须采用多角色会诊计划（并行专家步骤 + 策略经理汇总）：
+- 个股深度分析：data_analyst(行情/资金流) +
+  technical_analyst(calc_macd/calc_rsi) +
+  fundamental_researcher(query_financials) +
+  sentiment_monitor(query_news) +
+  quant_researcher(query_prediction 或 rank_by_composite 单票分)；
+- 选股/候选清单：data_analyst(筛选/资金) 产出候选后，
+  对 Top5 候选追加 technical_analyst 与 quant_researcher
+  复核步骤（6 步上限内优先保证专家步骤）。
+舆情步骤必须用 sentiment_monitor + query_news（symbol/关键词），禁止 probe_echo。
 示例中的代码仅为格式演示，arguments.symbol 必须取用户问题中的实际标的；无明确标的时禁止虚构代码填充。
 无明确个股代码时，禁止默认只查任一固定股票。
 """ + TOOL_NAME_HARD_RULE
@@ -616,6 +626,44 @@ def _plan_covers_capital_flow(steps: list[OrchStep], task: str) -> bool:
     return True
 
 
+_DEEP_CONSULT_ROLES = frozenset(
+    {
+        "technical_analyst",
+        "fundamental_researcher",
+        "sentiment_monitor",
+        "quant_researcher",
+    }
+)
+
+
+def _is_deep_stock_analysis(task: str) -> bool:
+    """True for「分析一下 300750」style single-name deep research."""
+    task = task or ""
+    if len(_extract_symbols(task)) != 1:
+        return False
+    if any(h in task for h in ("新闻", "资讯", "消息", "回测")) or "backtest" in task.lower():
+        return False
+    if any(h in task for h in ("最新价", "现价", "报价")) and "分析" not in task:
+        return False
+    return any(h in task for h in ("分析", "深度", "研判", "怎么看", "如何看", "点评", "全面"))
+
+
+def _plan_covers_deep_consult(steps: list[OrchStep], task: str) -> bool:
+    if not _is_deep_stock_analysis(task):
+        return True
+    roles = {s.role for s in steps}
+    tools = {s.tool for s in steps if s.tool}
+    if not _DEEP_CONSULT_ROLES.issubset(roles):
+        return False
+    if "query_news" not in tools:
+        return False
+    if "probe_echo" in tools:
+        return False
+    if "query_prediction" not in tools and "rank_by_composite" not in tools:
+        return False
+    return True
+
+
 def _capital_flow_default_plan(task: str) -> list[OrchStep] | None:
     intent = _detect_capital_flow_intent(task)
     factor_pick = _has_factor_pick_intent(task)
@@ -1000,8 +1048,16 @@ def _default_plan(task: str) -> list[OrchStep]:
         for x in ("选", "找", "筛", "大于", "小于", "超过", "以下", "以上", "%", "亿", "行业", "龙头", "赛道")
     ):
         args = _parse_screen_args(task)
+        # 6 步上限内优先保证专家复核：筛选 + 量化复合；技术面待筛出 Top 后再由 LLM 补步骤
         return [
             OrchStep(1, "全市场条件筛选", "data_analyst", "screen_stocks", args),
+            OrchStep(
+                2,
+                "多因子复合复核",
+                "quant_researcher",
+                "rank_by_composite",
+                {"top_n": 20},
+            ),
         ]
 
     # Multi-symbol compare → batch_query_quote once
@@ -1089,19 +1145,10 @@ def _default_plan(task: str) -> list[OrchStep]:
                 },
             ),
         ]
-    from server.core.tools import demo_tools_enabled
-
     if not symbol:
         return _clarify_symbol_plan()
 
-    if demo_tools_enabled():
-        return [
-            OrchStep(1, "拉取行情与均线", "data_analyst", "query_quote", {"symbol": symbol}),
-            OrchStep(2, "MACD 技术指标", "technical_analyst", "calc_macd", {"symbol": symbol}),
-            OrchStep(3, "财务快照", "fundamental_researcher", "query_financials", {"symbol": symbol}),
-            OrchStep(4, "舆情摘要", "sentiment_monitor", "probe_echo", {"payload": f"{symbol} sentiment demo"}),
-        ]
-    # Production path: realtime quote + tech + financials
+    # demo_tools_enabled 只影响数据工具降级，不得改变角色分工结构
     if len(symbols) >= 2:
         return [
             OrchStep(
@@ -1113,22 +1160,44 @@ def _default_plan(task: str) -> list[OrchStep]:
             ),
             OrchStep(2, "MACD 技术指标", "technical_analyst", "calc_macd", {"symbol": symbol}),
             OrchStep(3, "财务快照", "fundamental_researcher", "query_financials", {"symbol": symbol}),
+            OrchStep(
+                4,
+                "舆情摘要",
+                "sentiment_monitor",
+                "query_news",
+                {"symbol": symbol, "limit": 20},
+            ),
+            OrchStep(
+                5,
+                "T+1 模型预测",
+                "quant_researcher",
+                "query_prediction",
+                {"symbol": symbol, "days": 10},
+            ),
         ]
+    # 个股深度会诊（≤6）：行情/资金 + 技术 + 基本面 + 舆情 + 量化
     return [
         OrchStep(1, "拉取实时行情", "data_analyst", "query_quote", {"symbol": symbol}),
-        OrchStep(2, "MACD 技术指标", "technical_analyst", "calc_macd", {"symbol": symbol}),
-        OrchStep(3, "财务快照", "fundamental_researcher", "query_financials", {"symbol": symbol}),
         OrchStep(
-            4,
+            2,
             "资金流入流出近况",
             "data_analyst",
             "query_capital_flow",
             {"scope": "stock", "key": symbol, "days": 10},
         ),
+        OrchStep(3, "MACD 技术指标", "technical_analyst", "calc_macd", {"symbol": symbol}),
+        OrchStep(4, "财务快照", "fundamental_researcher", "query_financials", {"symbol": symbol}),
         OrchStep(
             5,
+            "舆情摘要",
+            "sentiment_monitor",
+            "query_news",
+            {"symbol": symbol, "limit": 20},
+        ),
+        OrchStep(
+            6,
             "T+1 模型预测",
-            "data_analyst",
+            "quant_researcher",
             "query_prediction",
             {"symbol": symbol, "days": 10},
         ),
@@ -1259,7 +1328,11 @@ async def run_orchestrator(
 
         # Heuristic override: reject moutai-only / incomplete index-theme / bad capital-flow plans
         cf_intent = _detect_capital_flow_intent(task)
-        if not _plan_covers_index_theme(steps, task) or not _plan_covers_capital_flow(steps, task):
+        if (
+            not _plan_covers_index_theme(steps, task)
+            or not _plan_covers_capital_flow(steps, task)
+            or not _plan_covers_deep_consult(steps, task)
+        ):
             steps = _default_plan(task)
             if cf_intent and not _plan_covers_capital_flow(
                 # recompute cover on replaced plan (should pass)
@@ -1269,6 +1342,8 @@ async def run_orchestrator(
                 tip = "已按资金流向意图改用 capital_flow 工具计划（禁止仅用行情泛查）。\n"
             elif cf_intent:
                 tip = "已按资金流向意图改用 capital_flow_rank / market_capital_trend 等工具计划。\n"
+            elif _is_deep_stock_analysis(task) and _plan_covers_deep_consult(steps, task):
+                tip = "已按个股深度分析改用多角色会诊计划（技术/基本面/舆情/量化）。\n"
             elif _guess_indices(task) or _guess_theme(task):
                 tip = "已按主题/广度意图改用筛选或关注池计划（避免默认单标的）。\n"
             else:
@@ -1312,8 +1387,10 @@ async def run_orchestrator(
                 steps = _parse_plan(plan_data2, task)
             except ModelProviderError:
                 steps = _default_plan(task)
-            if not _plan_covers_index_theme(steps, task) or not _plan_covers_capital_flow(
-                steps, task
+            if (
+                not _plan_covers_index_theme(steps, task)
+                or not _plan_covers_capital_flow(steps, task)
+                or not _plan_covers_deep_consult(steps, task)
             ):
                 steps = _default_plan(task)
             # Second pass: still-illegal → mark failed (no silent skip)
@@ -1836,6 +1913,10 @@ async def _compose_draft(
                         f"用户任务：{task}\n\n专家摘要：\n{experts}\n\n工具摘要：\n{tool_blob}\n\n"
                         "请汇总研究结论。数字必须来自工具摘要；禁止荐股违规措辞；"
                         "研究辅助定位。"
+                        "汇总多角色步骤时，必须先输出『各角色观点表』："
+                        "角色 | 核心结论 | 关键数据 | 方向(多/空/中性)；"
+                        "再给出综合判断，并显式标注角色间的共振与分歧"
+                        "（如：技术面看多 × 资金面流出 = 分歧，置信度下调）。"
                         "选股列表最多 10 条、每条单行（代码/名称/行业/价格/因子得分/净流入/口径）；"
                         "因子得分为 z 量纲小数，禁止改写成 0-100 伪评分。"
                         "集合运算必须引用 intersect_rankings 结果；若返回无法计算（缺少X明细），"

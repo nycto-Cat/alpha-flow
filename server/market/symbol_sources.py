@@ -605,9 +605,11 @@ def enrich_hist_bars(
 def fetch_kline_em(symbol: str, start_s: str, end_s: str, adjust: str) -> list[dict[str, Any]]:
     import akshare as ak
 
+    from server.market.errors import NoDataError
     from server.market.no_proxy import without_system_proxy
 
     code = normalize_symbol(symbol)
+    window = f"{start_s}-{end_s}"
     with without_system_proxy():
         df = ak.stock_zh_a_hist(
             symbol=code,
@@ -617,16 +619,24 @@ def fetch_kline_em(symbol: str, start_s: str, end_s: str, adjust: str) -> list[d
             adjust=adjust or "qfq",
         )
     if df is None or getattr(df, "empty", True):
-        raise RuntimeError("empty EM kline")
+        raise NoDataError(
+            "empty EM kline",
+            symbol=code,
+            window=window,
+            source="akshare.kline.em",
+        )
     return _normalize_bars(df)
 
 
 def fetch_kline_tx(symbol: str, start_s: str, end_s: str, adjust: str) -> list[dict[str, Any]]:
     import akshare as ak
 
+    from server.market.errors import NoDataError
     from server.market.no_proxy import without_system_proxy
 
     pref = to_prefixed(symbol)
+    code = normalize_symbol(symbol)
+    window = f"{start_s}-{end_s}"
     with without_system_proxy():
         df = ak.stock_zh_a_hist_tx(
             symbol=pref,
@@ -635,16 +645,24 @@ def fetch_kline_tx(symbol: str, start_s: str, end_s: str, adjust: str) -> list[d
             adjust=adjust or "qfq",
         )
     if df is None or getattr(df, "empty", True):
-        raise RuntimeError("empty Tencent kline")
+        raise NoDataError(
+            "empty Tencent kline",
+            symbol=code,
+            window=window,
+            source="akshare.kline.tx",
+        )
     return _normalize_bars(df)
 
 
 def fetch_kline_sina(symbol: str, start_s: str, end_s: str, adjust: str) -> list[dict[str, Any]]:
     import akshare as ak
 
+    from server.market.errors import NoDataError
     from server.market.no_proxy import without_system_proxy
 
     pref = to_prefixed(symbol)
+    code = normalize_symbol(symbol)
+    window = f"{start_s}-{end_s}"
     with without_system_proxy():
         df = ak.stock_zh_a_daily(
             symbol=pref,
@@ -653,7 +671,12 @@ def fetch_kline_sina(symbol: str, start_s: str, end_s: str, adjust: str) -> list
             adjust=adjust or "qfq",
         )
     if df is None or getattr(df, "empty", True):
-        raise RuntimeError("empty Sina kline")
+        raise NoDataError(
+            "empty Sina kline",
+            symbol=code,
+            window=window,
+            source="akshare.kline.sina",
+        )
     return _normalize_bars(df)
 
 
@@ -670,6 +693,9 @@ def fetch_daily_hist_failover(
     code = normalize_symbol(symbol)
     start_s = start.replace("-", "")[:8]
     end_s = end.replace("-", "")[:8]
+    start_iso = f"{start_s[:4]}-{start_s[4:6]}-{start_s[6:8]}" if len(start_s) == 8 else start[:10]
+    end_iso = f"{end_s[:4]}-{end_s[4:6]}-{end_s[6:8]}" if len(end_s) == 8 else end[:10]
+    window = f"{start_iso}:{end_iso}"
     adj = adjust if adjust is not None else "qfq"
 
     bars, tag = run_chain(
@@ -695,6 +721,8 @@ def fetch_daily_hist_failover(
             ),
         ],
         per_source_cooldown=True,
+        symbol=code,
+        window=window,
     )
     return enrich_hist_bars(bars, source_tag=tag), tag
 

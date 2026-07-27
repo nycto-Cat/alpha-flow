@@ -11,6 +11,7 @@ import logging
 import re
 import threading
 import time
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -143,7 +144,14 @@ def refresh_from_akshare(*, force: bool = False) -> dict[str, Any]:
                         market = "sh" if code.startswith(("5", "6", "9")) else (
                             "bj" if code.startswith(("4", "8")) else "sz"
                         )
-                        stocks[code] = {"name": name, "market": market}
+                        entry: dict[str, Any] = {"name": name, "market": market}
+                        for cand in ("list_date", "listing_date", "上市日期", "上市时间"):
+                            if cand in info.columns:
+                                ld = str(row[cand]).strip()
+                                if ld and ld not in {"nan", "None", "-"}:
+                                    entry["list_date"] = ld[:10].replace("/", "-")
+                                break
+                        stocks[code] = entry
             except Exception as exc:  # noqa: BLE001
                 logger.info("registry stock_info soft-fail: %s", exc)
 
@@ -192,6 +200,48 @@ def stock_name(code: str) -> str | None:
     with _LOCK:
         row = _STATE["stocks"].get(_norm_code(code))
     return (row or {}).get("name")
+
+
+def _parse_list_date(raw: Any) -> date | None:
+    if raw is None:
+        return None
+    if isinstance(raw, date) and not isinstance(raw, datetime):
+        return raw
+    s = str(raw).strip()[:10].replace("/", "-")
+    if len(s) >= 8 and s.replace("-", "").isdigit():
+        digits = s.replace("-", "")[:8]
+        try:
+            return date(int(digits[:4]), int(digits[4:6]), int(digits[6:8]))
+        except ValueError:
+            return None
+    try:
+        return date.fromisoformat(s[:10])
+    except ValueError:
+        return None
+
+
+def stock_list_date(code: str) -> date | None:
+    """IPO / list date when known in registry (optional)."""
+    ensure_bootstrap()
+    with _LOCK:
+        row = _STATE["stocks"].get(_norm_code(code))
+    if not row:
+        return None
+    return _parse_list_date(row.get("list_date"))
+
+
+def set_stock_list_date(code: str, list_date: date | str) -> None:
+    """Update / inject list_date into registry (tests + soft enrich)."""
+    ensure_bootstrap()
+    c = _norm_code(code)
+    parsed = _parse_list_date(list_date)
+    if not parsed:
+        return
+    with _LOCK:
+        row = dict(_STATE["stocks"].get(c) or {"name": c, "market": ""})
+        row["list_date"] = parsed.isoformat()
+        _STATE["stocks"][c] = row
+    _save_disk()
 
 
 def index_name(code: str) -> str | None:

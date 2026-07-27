@@ -16,6 +16,13 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import sessionmaker
 
 from server.market.qlib_pipeline import _with_backoff, resolve_universe, source_display
+from server.market.errors import NoDataEverywhere
+from server.market.fill_state import (
+    DEFAULT_NO_DATA_REASON,
+    make_window,
+    preload_active_no_data_skips,
+    record_no_data,
+)
 from server.market.symbol_sources import fetch_daily_hist_failover, normalize_symbol
 from server.storage.models import StockDaily, StockSnapshot
 
@@ -280,12 +287,61 @@ def _fetch_one(
     end: str,
     trade_date_set: set[date],
     snap_meta: dict[str, dict[str, str]],
+    skip_no_data: set[str] | None = None,
 ) -> dict[str, Any]:
+    window = make_window(start, end)
+    if skip_no_data and code in skip_no_data:
+        return {
+            "symbol": code,
+            "ok": True,
+            "skipped_no_data": True,
+            "rows": 0,
+            "bars": 0,
+            "source": "",
+            "source_label": "—",
+            "reason": "skip_active_no_data",
+        }
+
+    # list_date：窗口结束日 < 上市日 → 未上市，不调 API
+    try:
+        from server.market.instrument_registry import stock_list_date
+
+        list_d = stock_list_date(code)
+        end_d = date.fromisoformat(end[:10])
+        if list_d is not None and end_d < list_d:
+            record_no_data(code, window, reason="未上市")
+            return {
+                "symbol": code,
+                "ok": True,
+                "skipped_no_data": True,
+                "rows": 0,
+                "bars": 0,
+                "source": "",
+                "source_label": "—",
+                "reason": "未上市",
+            }
+    except Exception:  # noqa: BLE001
+        logger.debug("list_date check soft-fail %s", code, exc_info=True)
+
     info = snap_meta.get(code) or {}
-    bars, tag = _with_backoff(
-        lambda: fetch_daily_hist_failover(code, start, end, adjust="qfq"),
-        label=f"backfill:{code}",
-    )
+    try:
+        bars, tag = _with_backoff(
+            lambda: fetch_daily_hist_failover(code, start, end, adjust="qfq"),
+            label=f"backfill:{code}",
+        )
+    except NoDataEverywhere:
+        record_no_data(code, window, reason=DEFAULT_NO_DATA_REASON)
+        return {
+            "symbol": code,
+            "ok": True,
+            "skipped_no_data": True,
+            "rows": 0,
+            "bars": 0,
+            "source": "",
+            "source_label": "—",
+            "reason": DEFAULT_NO_DATA_REASON,
+        }
+
     rows = bars_to_daily_rows(
         code,
         bars,
@@ -295,6 +351,19 @@ def _fetch_one(
         trade_date_set=trade_date_set,
     )
     written = upsert_daily_rows_sync(rows) if rows else 0
+    # Fetched OK but no bars in trading calendar window → treat as no_data
+    if not rows:
+        record_no_data(code, window, reason=DEFAULT_NO_DATA_REASON)
+        return {
+            "symbol": code,
+            "ok": True,
+            "skipped_no_data": True,
+            "rows": 0,
+            "bars": len(bars),
+            "source": tag,
+            "source_label": SOURCE_LABELS.get(tag) or source_display(tag),
+            "reason": DEFAULT_NO_DATA_REASON,
+        }
     return {
         "symbol": code,
         "ok": True,
@@ -373,35 +442,54 @@ def run_backfill(
     already_done = len(done_set)
     new_ok = 0
     new_fail = 0
+    new_no_data = 0
     lock = threading.Lock()
     processed = 0
     total = len(codes)
     start_s = start_d.isoformat()
     end_s = end_d.isoformat()
+    window = make_window(start_s, end_s)
     current_source = "—"
 
+    try:
+        skip_no_data = preload_active_no_data_skips(window)
+    except Exception as exc:  # noqa: BLE001
+        sched_log.warning("fill_state preload soft-fail: %s", exc)
+        skip_no_data = set()
+    if skip_no_data:
+        sched_log.info(
+            "stock_daily backfill skip active no_data=%d window=%s",
+            len(skip_no_data),
+            window,
+        )
+
     def _on_done(res: dict[str, Any] | None, code: str, err: str | None) -> None:
-        nonlocal new_ok, new_fail, processed, current_source
+        nonlocal new_ok, new_fail, new_no_data, processed, current_source
         with lock:
             processed += 1
             if err:
                 new_fail += 1
                 failed[code] = err[:240]
                 done_set.discard(code)
+            elif res and res.get("skipped_no_data"):
+                new_no_data += 1
+                done_set.add(code)
+                failed.pop(code, None)
             elif res:
                 new_ok += 1
                 done_set.add(code)
                 failed.pop(code, None)
                 tag = str(res.get("source") or "")
-                source_counts[tag] = int(source_counts.get(tag) or 0) + 1
-                current_source = str(res.get("source_label") or tag)
+                if tag:
+                    source_counts[tag] = int(source_counts.get(tag) or 0) + 1
+                    current_source = str(res.get("source_label") or tag)
             finished = already_done + processed
             if processed % max(1, progress_every) == 0 or processed == len(pending):
-                run_attempted = max(1, new_ok + new_fail)
+                run_attempted = max(1, new_ok + new_fail + new_no_data)
                 rate = (new_ok / run_attempted) * 100.0 if pending else 100.0
                 msg = (
                     f"stock_daily backfill progress {finished}/{total} "
-                    f"ok={already_done + new_ok} fail={new_fail} "
+                    f"ok={already_done + new_ok} no_data={new_no_data} fail={new_fail} "
                     f"success_rate={rate:.1f}% current_source={current_source}"
                 )
                 sched_log.info(msg)
@@ -411,6 +499,7 @@ def run_backfill(
                         "done": sorted(done_set),
                         "failed": failed,
                         "source_counts": source_counts,
+                        "no_data": new_no_data,
                         "range": [start_s, end_s],
                         "universe": universe,
                     },
@@ -429,6 +518,7 @@ def run_backfill(
                     end=end_s,
                     trade_date_set=trade_date_set,
                     snap_meta=snap_meta,
+                    skip_no_data=skip_no_data,
                 ): code
                 for code in pending
             }
@@ -437,6 +527,22 @@ def run_backfill(
                 try:
                     res = fut.result()
                     _on_done(res, code, None)
+                except NoDataEverywhere:
+                    # defensive — _fetch_one should already catch
+                    try:
+                        record_no_data(code, window, reason=DEFAULT_NO_DATA_REASON)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    _on_done(
+                        {
+                            "symbol": code,
+                            "ok": True,
+                            "skipped_no_data": True,
+                            "reason": DEFAULT_NO_DATA_REASON,
+                        },
+                        code,
+                        None,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     sched_log.warning("stock_daily backfill fail %s: %s", code, exc)
                     _on_done(None, code, str(exc))
@@ -447,6 +553,7 @@ def run_backfill(
             "done": sorted(done_set),
             "failed": failed,
             "source_counts": source_counts,
+            "no_data": new_no_data,
             "range": [start_s, end_s],
             "universe": universe,
         },
@@ -457,10 +564,12 @@ def run_backfill(
         "ok": new_fail == 0 and len(failed) == 0,
         "start": start_s,
         "end": end_s,
+        "window": window,
         "trade_days": len(trade_days),
         "universe": universe,
         "universe_size": total,
         "success": already_done + new_ok,
+        "no_data": new_no_data,
         "failed": len(failed),
         "failed_symbols": sorted(failed.keys())[:200],
         "failed_detail": {k: failed[k] for k in sorted(failed.keys())[:50]},
@@ -472,8 +581,9 @@ def run_backfill(
         "expected_rows_approx": len(trade_days) * (already_done + new_ok),
     }
     sched_log.info(
-        "stock_daily backfill done success=%d fail=%d sources=%s failed_sample=%s",
+        "stock_daily backfill done success=%d no_data=%d fail=%d sources=%s failed_sample=%s",
         already_done + new_ok,
+        new_no_data,
         len(failed),
         source_counts,
         summary["failed_symbols"][:20],

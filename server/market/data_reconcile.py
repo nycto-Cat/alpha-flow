@@ -284,6 +284,7 @@ def fill_stock_daily_gaps(
         "backfill": {
             "ok": result.get("ok"),
             "success": result.get("success"),
+            "no_data": result.get("no_data"),
             "failed": result.get("failed"),
             "source_counts": result.get("source_counts"),
         },
