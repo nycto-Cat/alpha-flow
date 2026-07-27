@@ -105,10 +105,16 @@ async def api_cards(
     symbol: str | None = None,
     id: str | None = Query(None, description="卡片 ID 前缀匹配，如 0c8b7a7d"),
     q: str | None = Query(None, description="标题 / 股票代码 / 观点关键词"),
-    limit: int = Query(50, ge=1, le=200),
+    limit: int = Query(20, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    page: int | None = None,
+    page_size: int | None = None,
 ) -> dict[str, Any]:
-    items = await cards.list_cards(symbol=symbol, id_prefix=id, q=q, limit=limit)
-    return {"items": items, "count": len(items)}
+    lim = int(page_size if page_size is not None else limit)
+    off = int(offset)
+    if page is not None and page >= 1:
+        off = (page - 1) * lim
+    return await cards.list_cards(symbol=symbol, id_prefix=id, q=q, limit=lim, offset=off)
 
 
 @router.post("/memory/cards/scan-demo")
@@ -166,13 +172,30 @@ async def api_knowledge(
         description="rss|announcement|report|session|card|tool；省略=全部",
     ),
     q: str | None = None,
-    limit: int = Query(50, ge=1, le=200),
+    limit: int = Query(20, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    page: int | None = None,
+    page_size: int | None = None,
 ) -> dict[str, Any]:
     st = (source_type or "").strip().lower() or None
     if st in ("all", "*"):
         st = None
-    items = await list_knowledge(source_type=st, q=q, limit=limit)
-    return {"items": items, "count": len(items), "source_type": st}
+    lim = int(page_size if page_size is not None else limit)
+    off = int(offset)
+    if page is not None and page >= 1:
+        off = (page - 1) * lim
+    items = await list_knowledge(source_type=st, q=q, limit=lim + off)
+    # list_knowledge has no offset yet — slice after fetch (bounded by lim+off)
+    total_hint = len(items)
+    sliced = items[off : off + lim]
+    return {
+        "items": sliced,
+        "count": len(sliced),
+        "total": total_hint if off == 0 and len(items) < lim else max(total_hint, off + len(sliced)),
+        "limit": lim,
+        "offset": off,
+        "source_type": st,
+    }
 
 
 @router.get("/memory/knowledge/stats")

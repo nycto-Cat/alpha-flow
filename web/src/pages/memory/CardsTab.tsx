@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type MouseEvent } from "react";
 import { Link } from "react-router-dom";
+import { Pagination, readStoredPageSize } from "../../components/Pagination";
 import { Badge, Button, Card, CardHeader, Drawer } from "../../components/ui";
 import { Table, TBody, TD, TH, THead, TR } from "../../components/ui/Table";
 
@@ -22,6 +23,9 @@ export function CardsTab({
   onClearFocusCard?: () => void;
 }) {
   const [items, setItems] = useState<any[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(() => readStoredPageSize(20));
   const [query, setQuery] = useState("");
   const [detail, setDetail] = useState<any | null>(null);
   const [busy, setBusy] = useState(false);
@@ -29,7 +33,10 @@ export function CardsTab({
 
   const load = useCallback(
     async (search?: string) => {
-      const params = new URLSearchParams({ limit: "200" });
+      const params = new URLSearchParams({
+        page: String(page),
+        page_size: String(pageSize),
+      });
       const raw = (search ?? query).trim();
       if (raw) {
         if (/^[0-9a-f]{4,32}$/i.test(raw) && !/^\d{6}$/.test(raw)) {
@@ -44,9 +51,10 @@ export function CardsTab({
       if (!res.ok) throw new Error(await res.text());
       const data = await res.json();
       setItems(data.items || []);
+      setTotal(Number(data.total ?? data.count ?? 0));
       return (data.items || []) as any[];
     },
-    [query],
+    [query, page, pageSize],
   );
 
   useEffect(() => {
@@ -298,6 +306,16 @@ export function CardsTab({
             })}
           </TBody>
         </Table>
+        <Pagination
+          total={total}
+          page={page}
+          pageSize={pageSize}
+          onPageChange={setPage}
+          onPageSizeChange={(n) => {
+            setPageSize(n);
+            setPage(1);
+          }}
+        />
       </Card>
 
       <Drawer

@@ -265,14 +265,17 @@ def preload_factor_panels(
     end: date,
     universe: str = "CSI300",
     batch_size: int = 6,
-) -> dict[str, dict[str, dict[str, float]]]:
-    """fid → {date → {sym → factor}}.
+) -> tuple[dict[str, dict[str, dict[str, float]]], dict[str, Any]]:
+    """fid → {date → {sym → factor}}, plus panel_meta (cf estimate share etc.).
 
     Fast path: one OHLCV pull + batched qlib expression fields (not per-factor D.features).
+    Capital-flow Alt.* factors load from PG capital_flows (point-in-time by trade_date).
     """
     from server.plugins.qlib_bridge import query_dataset_features
-    from server.research.alt_factors import is_alt_expression
+    from server.research.alt_factors import is_alt_expression, parse_alt_expression
+    from server.research.capital_flow_factors import compute_cf_panels_for_specs
     from server.research.expr_eval import apply_expression
+    from server.research.factors import _CF_FAMILIES as CF_FAMS
 
     _ensure_tools()
     load_start = (start - timedelta(days=IC_WINDOW_DAYS * 2 + 30)).isoformat()
@@ -295,7 +298,9 @@ def preload_factor_panels(
     out: dict[str, dict[str, dict[str, float]]] = {}
     batchable: list[tuple[str, str]] = []  # (fid, formula)
     local_only: list[tuple[str, str]] = []
+    cf_specs: list[dict[str, Any]] = []
     skipped_alt = 0
+    panel_meta: dict[str, Any] = {}
 
     for f in factors:
         fid = str(f["id"])
@@ -304,8 +309,19 @@ def preload_factor_panels(
         if formula != raw:
             logger.info("replay: normalized formula %s: %r → %r", f.get("name"), raw, formula)
             f["formula"] = formula
+        parsed = parse_alt_expression(formula)
+        if parsed and parsed.get("family") in CF_FAMS:
+            cf_specs.append(
+                {
+                    "id": fid,
+                    "family": parsed["family"],
+                    "window": int(parsed["window"]),
+                    "name": f.get("name"),
+                }
+            )
+            continue
         if is_alt_expression(formula):
-            # Alt panels are separate PG paths; skip in bulk replay (empty → no weight)
+            # Non-CF Alt (sentiment/announce/graph/money_flow): still skip in bulk replay
             skipped_alt += 1
             out[fid] = {}
             continue
@@ -314,7 +330,6 @@ def preload_factor_panels(
         else:
             local_only.append((fid, formula))
 
-    # Local eval on shared OHLCV (pandas leftovers after normalize, simple ops)
     for fid, formula in local_only:
         try:
             if not base_panel:
@@ -327,7 +342,6 @@ def preload_factor_panels(
             logger.warning("replay local fail %s: %s", fid, exc)
             out[fid] = {}
 
-    # Batched qlib expression fields
     for i in range(0, len(batchable), max(1, batch_size)):
         chunk = batchable[i : i + batch_size]
         fields = ["$close", "$open", "$high", "$low", "$volume"] + [form for _, form in chunk]
@@ -342,9 +356,7 @@ def preload_factor_panels(
             mode = str((tr.data or {}).get("mode") or "")
             if not panel or "stub" in mode:
                 raise RuntimeError(f"batch empty/stub mode={mode}")
-            # Split columns per factor
             for fid, form in chunk:
-                # Build mini-panel with factor from expression column
                 mini: list[dict[str, Any]] = []
                 filled = 0
                 for r in panel:
@@ -355,7 +367,6 @@ def preload_factor_panels(
                     }
                     val = r.get(form)
                     if val is None:
-                        # qlib sometimes mangles column names
                         for k, v in r.items():
                             if str(k) == form or str(k).replace(" ", "") == form.replace(" ", ""):
                                 val = v
@@ -370,7 +381,6 @@ def preload_factor_panels(
                             pass
                     mini.append(nr)
                 if filled < 50:
-                    # Fallback: local apply on base panel
                     if base_panel:
                         applied = apply_expression([dict(r) for r in base_panel], form)
                         out[fid] = _panel_to_factor_cs(applied)
@@ -399,12 +409,82 @@ def preload_factor_panels(
                     logger.warning("replay fallback fail %s: %s", fid, exc2)
                     out[fid] = {}
 
+    if cf_specs:
+        try:
+            cf_panels, cf_meta = compute_cf_panels_for_specs(
+                cf_specs, start=start, end=end, universe=universe
+            )
+            out.update(cf_panels)
+            panel_meta["cf"] = cf_meta
+            panel_meta["cf_estimate_share"] = cf_meta.get("estimate_share")
+            logger.info(
+                "replay: CF panels loaded n=%s estimate_share=%s",
+                len(cf_specs),
+                cf_meta.get("estimate_share"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("replay CF panel load fail: %s", exc)
+            for spec in cf_specs:
+                out[str(spec["id"])] = {}
+            panel_meta["cf_error"] = str(exc)
+
     if skipped_alt:
-        logger.info("replay: skipped %s Alt.* factors (use capital_flow AB arm instead)", skipped_alt)
+        logger.info("replay: skipped %s non-CF Alt.* factors", skipped_alt)
     ok_n = sum(1 for v in out.values() if v)
     logger.info("replay: panels ready ok=%s/%s", ok_n, len(factors))
-    return out
+    panel_meta["skipped_alt_non_cf"] = skipped_alt
+    return out, panel_meta
 
+
+def _family_distribution(factors: list[dict[str, Any]], ids: list[str] | set[str] | None = None) -> dict[str, int]:
+    want = set(ids) if ids is not None else None
+    dist: dict[str, int] = {}
+    for f in factors:
+        fid = str(f["id"])
+        if want is not None and fid not in want:
+            continue
+        fam = str(f.get("family") or "other")
+        dist[fam] = dist.get(fam, 0) + 1
+    return dict(sorted(dist.items(), key=lambda x: (-x[1], x[0])))
+
+
+def _ab_factor_compare(full_params: dict[str, Any], ncf_params: dict[str, Any]) -> dict[str, Any]:
+    """Diff factor sets between AB arms; flag invalid when panels identical."""
+    a = set(full_params.get("factor_ids_with_panel") or [])
+    b = set(ncf_params.get("factor_ids_with_panel") or [])
+    has_meta = (
+        "factor_ids_with_panel" in (full_params or {})
+        and "factor_ids_with_panel" in (ncf_params or {})
+    )
+    only_full = sorted(a - b)
+    only_ncf = sorted(b - a)
+    shared = sorted(a & b)
+    intended = (full_params.get("exclude_families") or []) != (ncf_params.get("exclude_families") or [])
+    if not has_meta:
+        invalid = True
+        message = (
+            "⚠️ 两臂实际因子集相同（资金流因子未被回放引擎计算），本次对比无效"
+            "（历史回放未记录面板因子集，请重新跑 AB）"
+        )
+    elif intended and not only_full and not only_ncf:
+        invalid = True
+        message = "⚠️ 两臂实际因子集相同（资金流因子未被回放引擎计算），本次对比无效"
+    else:
+        invalid = False
+        message = None
+    return {
+        "invalid": invalid,
+        "message": message,
+        "only_full": only_full,
+        "only_no_capital_flow": only_ncf,
+        "shared": shared,
+        "n_full_with_panel": len(a),
+        "n_no_cf_with_panel": len(b),
+        "family_distribution_full": full_params.get("family_distribution_with_panel") or {},
+        "family_distribution_no_cf": ncf_params.get("family_distribution_with_panel") or {},
+        "cf_estimate_share_full": full_params.get("cf_estimate_share"),
+        "legacy_missing_panel_meta": not has_meta,
+    }
 
 def preload_close_panel(
     *,
@@ -725,9 +805,11 @@ def run_replay(
     if not all_factors:
         raise RuntimeError("no valid factors in range")
 
-    panels = preload_factor_panels(all_factors, start=start, end=end, universe=universe)
+    panels, panel_meta = preload_factor_panels(all_factors, start=start, end=end, universe=universe)
     closes = preload_close_panel(start=start, end=end, universe=universe)
 
+    factor_ids = [str(f["id"]) for f in all_factors]
+    with_panel_ids = [fid for fid, p in panels.items() if p]
     frozen_weights: dict[str, float] = {}
     frozen_flips: dict[str, bool] = {}
     frozen_kept: list[str] = []
@@ -774,6 +856,7 @@ def run_replay(
                     "window_end": win_end.isoformat(),
                     "n_factors": len(kept),
                     "weights": {k: round(v, 6) for k, v in frozen_weights.items()},
+                    "kept_factor_ids": list(kept),
                 }
             else:
                 reweight_meta = {"reweighted": False, "reason": "empty_weights"}
@@ -837,6 +920,8 @@ def run_replay(
         )
 
     summary = summarize_daily(daily_rows)
+    if panel_meta.get("cf_estimate_share") is not None:
+        summary["cf_estimate_share"] = panel_meta.get("cf_estimate_share")
     params = {
         "reweight_every": reweight_every,
         "top_n": top_n,
@@ -846,6 +931,13 @@ def run_replay(
         "corr_threshold": CORR_DROP_THRESHOLD,
         "factor_limit": factor_limit,
         "ignore_created_at": ignore_created_at,
+        "factor_ids": factor_ids,
+        "factor_ids_with_panel": with_panel_ids,
+        "family_distribution": _family_distribution(all_factors),
+        "family_distribution_with_panel": _family_distribution(all_factors, with_panel_ids),
+        "cf_estimate_share": panel_meta.get("cf_estimate_share"),
+        "cf_factor_ids": (panel_meta.get("cf") or {}).get("cf_factor_ids") or [],
+        "skipped_alt_non_cf": panel_meta.get("skipped_alt_non_cf", 0),
     }
     run_id = uuid4().hex
     result = {
@@ -949,23 +1041,41 @@ def run_ab_replay(
         "cum_excess_no_cf": s_ncf.get("cum_excess"),
         "cum_excess_delta": _delta(s_full.get("cum_excess"), s_ncf.get("cum_excess")),
         "note": "正 delta 表示纳入资金流因子后指标更高",
+        "factor_diff": _ab_factor_compare(full.get("params") or {}, no_cf.get("params") or {}),
     }
     return {"full": full, "no_capital_flow": no_cf, "compare": compare}
 
 
 # ---- query helpers for API ----
 
-async def list_replay_runs(*, limit: int = 50) -> list[dict[str, Any]]:
+async def list_replay_runs(*, limit: int = 20, offset: int = 0) -> dict[str, Any]:
+    from sqlalchemy import func
+
     factory = get_session_factory()
+    lim = min(max(int(limit or 20), 1), 200)
+    off = max(int(offset or 0), 0)
     async with factory() as db:
+        total = int(
+            (
+                await db.execute(select(func.count()).select_from(PredictionReplayRun))
+            ).scalar()
+            or 0
+        )
         rows = (
             await db.execute(
                 select(PredictionReplayRun)
                 .order_by(PredictionReplayRun.created_at.desc())
-                .limit(min(max(limit, 1), 200))
+                .offset(off)
+                .limit(lim)
             )
         ).scalars().all()
-        return [_run_dict(r) for r in rows]
+        return {
+            "items": [_run_dict(r) for r in rows],
+            "count": len(rows),
+            "total": total,
+            "limit": lim,
+            "offset": off,
+        }
 
 
 async def get_replay_run(run_id: str) -> dict[str, Any] | None:
@@ -984,6 +1094,32 @@ async def get_replay_run(run_id: str) -> dict[str, Any] | None:
         out = _run_dict(run)
         out["daily"] = [_daily_dict(d) for d in daily]
         return out
+
+
+async def delete_replay_run(run_id: str) -> dict[str, Any] | None:
+    """Delete run (+ cascaded daily). Clear ab_group_id on remaining sibling."""
+    factory = get_session_factory()
+    async with factory() as db:
+        run = await db.get(PredictionReplayRun, run_id)
+        if run is None:
+            return None
+        group = run.ab_group_id
+        await db.delete(run)
+        cleared = 0
+        if group:
+            siblings = (
+                await db.execute(
+                    select(PredictionReplayRun).where(
+                        PredictionReplayRun.ab_group_id == group,
+                        PredictionReplayRun.id != run_id,
+                    )
+                )
+            ).scalars().all()
+            for s in siblings:
+                s.ab_group_id = None
+                cleared += 1
+        await db.commit()
+        return {"ok": True, "deleted": run_id, "cleared_ab_group": cleared, "ab_group_id": group}
 
 
 async def compare_ab_group(ab_group_id: str) -> dict[str, Any] | None:
@@ -1005,27 +1141,43 @@ async def compare_ab_group(ab_group_id: str) -> dict[str, Any] | None:
     full_d = await get_replay_run(full.id)
     ncf_d = await get_replay_run(ncf.id)
     sf, sn = (full.summary or {}), (ncf.summary or {})
+    fp = (full.params or {}) if full else {}
+    np_ = (ncf.params or {}) if ncf else {}
 
     def _delta(a: Any, b: Any) -> float | None:
         if a is None or b is None:
             return None
         return round(float(a) - float(b), 6)
 
+    factor_diff = _ab_factor_compare(fp, np_)
+    compare: dict[str, Any] = {
+        "mean_ic_delta_full_minus_nocf": _delta(sf.get("mean_ic"), sn.get("mean_ic")),
+        "icir_delta": _delta(sf.get("icir"), sn.get("icir")),
+        "cum_excess_delta": _delta(sf.get("cum_excess"), sn.get("cum_excess")),
+        "mean_ic_full": sf.get("mean_ic"),
+        "mean_ic_no_cf": sn.get("mean_ic"),
+        "icir_full": sf.get("icir"),
+        "icir_no_cf": sn.get("icir"),
+        "cum_excess_full": sf.get("cum_excess"),
+        "cum_excess_no_cf": sn.get("cum_excess"),
+        "factor_diff": factor_diff,
+        "invalid": bool(factor_diff.get("invalid")),
+        "invalid_message": factor_diff.get("message"),
+    }
+    if factor_diff.get("invalid"):
+        # Do not present deltas as a valid "no difference" conclusion
+        compare["note"] = factor_diff.get("message")
+        compare["mean_ic_delta_full_minus_nocf"] = None
+        compare["icir_delta"] = None
+        compare["cum_excess_delta"] = None
+    else:
+        compare["note"] = "正 delta 表示纳入资金流因子后指标更高"
+
     return {
         "ab_group_id": ab_group_id,
         "full": full_d,
         "no_capital_flow": ncf_d,
-        "compare": {
-            "mean_ic_delta_full_minus_nocf": _delta(sf.get("mean_ic"), sn.get("mean_ic")),
-            "icir_delta": _delta(sf.get("icir"), sn.get("icir")),
-            "cum_excess_delta": _delta(sf.get("cum_excess"), sn.get("cum_excess")),
-            "mean_ic_full": sf.get("mean_ic"),
-            "mean_ic_no_cf": sn.get("mean_ic"),
-            "icir_full": sf.get("icir"),
-            "icir_no_cf": sn.get("icir"),
-            "cum_excess_full": sf.get("cum_excess"),
-            "cum_excess_no_cf": sn.get("cum_excess"),
-        },
+        "compare": compare,
     }
 
 

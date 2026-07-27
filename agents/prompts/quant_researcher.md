@@ -44,6 +44,12 @@ rank_by_composite / factor_usage_stats / run_factor_backtest。
 
 展示预测时表述为「多因子模型输出（历史IC=X，近30日命中率Y%）」，附「模型预测仅供参考」。
 
+## 组合级结论入卡
+
+形成可判定的组合级结论时（看多/看空某股票或组合的因子面判断），必须 `save_card` 记录
+（view / 证据 / 有效期），纳入卡片回检闭环；纯因子评估指标（IC/ICIR）不重复写卡，
+由因子评估体系验证。
+
 ## 板块与标签
 
 可用 query_boards / query_board_members / assign_tag / remove_tag / query_tags / query_by_tag。

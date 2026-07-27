@@ -64,7 +64,7 @@ async def test_card_and_retrieve() -> None:
     assert card["evidence"], card
     assert "[" in card["evidence"][0] and "]" in card["evidence"][0], card["evidence"]
     listed = await cards.list_cards(symbol="600519", limit=20)
-    assert any(c["id"] == card["id"] for c in listed), listed
+    assert any(c["id"] == card["id"] for c in listed.get("items") or []), listed
 
     hits = await retriever.retrieve("分析一下 600519", top_k=10)
     assert hits, "expected retrieval hits"

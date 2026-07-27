@@ -3,6 +3,7 @@
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import ReactECharts from "echarts-for-react";
+import { Pagination, readStoredPageSize } from "../../components/Pagination";
 import { Badge, Button, Card } from "../../components/ui";
 import { accentAlpha, useThemeTokens } from "../../styles/tokens";
 
@@ -45,6 +46,9 @@ function rollingMean(xs: (number | null | undefined)[], window: number): (number
 export function PredictionReplayPanel({ onError }: { onError: (e: string | null) => void }) {
   const { tokens } = useThemeTokens();
   const [runs, setRuns] = useState<ReplayRun[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(() => readStoredPageSize(20));
   const [selected, setSelected] = useState<ReplayRun | null>(null);
   const [abCompare, setAbCompare] = useState<any | null>(null);
   const [loading, setLoading] = useState(false);
@@ -52,21 +56,24 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
   const [end, setEnd] = useState("2026-07-24");
   const [ab, setAb] = useState(true);
   const [running, setRunning] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const loadList = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch("/api/predictions/replay?limit=40");
+      const qs = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
+      const res = await fetch(`/api/predictions/replay?${qs}`);
       if (!res.ok) throw new Error(await res.text());
       const data = await res.json();
       setRuns(Array.isArray(data.items) ? data.items : []);
+      setTotal(Number(data.total ?? data.count ?? 0));
       onError(null);
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
     }
-  }, [onError]);
+  }, [onError, page, pageSize]);
 
   useEffect(() => {
     void loadList();
@@ -89,15 +96,37 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
     }
   };
 
+  const deleteRun = async (id: string) => {
+    if (!window.confirm("确认删除该回放记录？若属于 A/B 组，另一臂将解除对比关系。")) return;
+    setDeletingId(id);
+    try {
+      const res = await fetch(`/api/predictions/replay/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) throw new Error(await res.text());
+      if (selected?.id === id) {
+        setSelected(null);
+        setAbCompare(null);
+      }
+      await loadList();
+      onError(null);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   const kickOff = async () => {
     setRunning(true);
     try {
       const res = await fetch("/api/predictions/replay", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ start, end, ab, reweight_every: 20, ignore_created_at: true }),
+        body: JSON.stringify({ start, end, ab, reweight_every: 20, ignore_created_at: true }),
       });
       if (!res.ok) throw new Error(await res.text());
+      setPage(1);
       await loadList();
       onError(null);
     } catch (e) {
@@ -108,6 +137,11 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
   };
 
   const daily = selected?.daily || [];
+  const invalidAb = Boolean(abCompare?.compare?.invalid || abCompare?.compare?.factor_diff?.invalid);
+  const invalidMsg =
+    abCompare?.compare?.invalid_message ||
+    abCompare?.compare?.factor_diff?.message ||
+    "⚠️ 两臂实际因子集相同（资金流因子未被回放引擎计算），本次对比无效";
   const ics = daily.map((d) => d.ic);
   const icRoll = rollingMean(ics, 20);
   const hitRoll = rollingMean(
@@ -314,11 +348,12 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
         ) : (
           <ul className="max-h-56 divide-y divide-line overflow-auto">
             {runs.map((r) => (
-              <li key={r.id}>
+              <li key={r.id} className="flex items-stretch">
                 <button
                   type="button"
                   className={[
-                    "flex w-full flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-left hover:bg-elevated/50",
+                    "min-w-0 flex-1 flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-left hover:bg-elevated/50",
+                    "flex",
                     selected?.id === r.id ? "bg-elevated/40" : "",
                   ].join(" ")}
                   onClick={() => void openRun(r.id)}
@@ -327,7 +362,7 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
                     <span className="font-num text-[12px] text-ink">
                       {r.start_date} → {r.end_date}
                     </span>
-                  {r.ab_label ? <Badge tone="info">{r.ab_label}</Badge> : null}
+                    {r.ab_label ? <Badge tone="info">{r.ab_label}</Badge> : null}
                     <p className="mt-0.5 text-[11px] text-muted">
                       日数 {r.summary?.n_days ?? "—"} · mean IC{" "}
                       {r.summary?.mean_ic == null ? "—" : Number(r.summary.mean_ic).toFixed(3)} ·
@@ -340,10 +375,35 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
                   </div>
                   <span className="font-num text-[10px] text-muted">{r.id.slice(0, 8)}</span>
                 </button>
+                <button
+                  type="button"
+                  className="shrink-0 border-l border-line px-3 text-[11px] text-muted hover:bg-elevated hover:text-up"
+                  disabled={deletingId === r.id}
+                  title="删除回放"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void deleteRun(r.id);
+                  }}
+                >
+                  {deletingId === r.id ? "…" : "删除"}
+                </button>
               </li>
             ))}
           </ul>
         )}
+        <div className="border-t border-line px-3">
+          <Pagination
+            total={total}
+            page={page}
+            pageSize={pageSize}
+            disabled={loading}
+            onPageChange={setPage}
+            onPageSizeChange={(n) => {
+              setPageSize(n);
+              setPage(1);
+            }}
+          />
+        </div>
       </Card>
 
       {selected ? (
@@ -401,16 +461,34 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
         <Card>
           <div className="border-b border-line px-4 py-2">
             <p className="text-[13px] font-medium text-ink">A/B 对比（全量 vs 剔除资金流）</p>
-            <p className="mt-1 font-num text-[12px] text-muted">
-              Δmean IC = {abCompare.compare.mean_ic_delta_full_minus_nocf ?? "—"} · ΔICIR ={" "}
-              {abCompare.compare.icir_delta ?? "—"} · Δ累计超额 ={" "}
-              {abCompare.compare.cum_excess_delta == null
-                ? "—"
-                : `${(Number(abCompare.compare.cum_excess_delta) * 100).toFixed(2)}%`}
-              <span className="ml-2 text-[11px]">（正值 = 纳入资金流后更高）</span>
-            </p>
+            {invalidAb ? (
+              <p className="mt-2 rounded border border-up/40 bg-up/10 px-3 py-2 text-[12px] font-medium text-up">
+                {invalidMsg}
+              </p>
+            ) : (
+              <p className="mt-1 font-num text-[12px] text-muted">
+                Δmean IC = {abCompare.compare.mean_ic_delta_full_minus_nocf ?? "—"} · ΔICIR ={" "}
+                {abCompare.compare.icir_delta ?? "—"} · Δ累计超额 ={" "}
+                {abCompare.compare.cum_excess_delta == null
+                  ? "—"
+                  : `${(Number(abCompare.compare.cum_excess_delta) * 100).toFixed(2)}%`}
+                <span className="ml-2 text-[11px]">（正值 = 纳入资金流后更高）</span>
+              </p>
+            )}
+            {abCompare.compare.factor_diff?.only_full?.length ? (
+              <p className="mt-1 text-[11px] text-muted">
+                全量独有面板因子 {abCompare.compare.factor_diff.only_full.length} 个
+                {abCompare.full?.params?.cf_estimate_share != null
+                  ? ` · 资金流估计口径占比 ${(Number(abCompare.full.params.cf_estimate_share) * 100).toFixed(0)}%`
+                  : ""}
+              </p>
+            ) : null}
           </div>
-          {abDailyOption ? (
+          {invalidAb ? (
+            <p className="px-4 py-6 text-[12px] text-muted">
+              对比无效，不展示「无差异」结论。请重新跑 AB（已接入 PG 资金流面板）后再看有效差异。
+            </p>
+          ) : abDailyOption ? (
             <ReactECharts option={abDailyOption} style={{ height: 240 }} opts={{ renderer: "canvas" }} />
           ) : (
             <p className="px-4 py-6 text-[12px] text-muted">缺少配对日频序列</p>

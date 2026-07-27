@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import { Link } from "react-router-dom";
 import ReactECharts from "echarts-for-react";
 import { Badge, Banner, Button, Card, Drawer, Table, TBody, TD, TH, THead, TR } from "../components/ui";
+import { Pagination, readStoredPageSize } from "../components/Pagination";
 import { accentAlpha, useThemeTokens } from "../styles/tokens";
 import { ReEvalDrawer } from "./research/ReEvalDrawer";
 import { RunBacktestDrawer } from "./research/RunBacktestDrawer";
@@ -362,6 +363,9 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
   const { tokens, themeId } = useThemeTokens();
   const [sub, setSub] = useState<"library" | "mining">("library");
   const [items, setItems] = useState<any[]>([]);
+  const [factorTotal, setFactorTotal] = useState(0);
+  const [factorPage, setFactorPage] = useState(1);
+  const [factorPageSize, setFactorPageSize] = useState(() => readStoredPageSize(20));
   const [selected, setSelected] = useState<any | null>(null);
   const [logs, setLogs] = useState<any[]>([]);
   const [hitStats, setHitStats] = useState<any[]>([]);
@@ -371,13 +375,18 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
   const [compareWindows, setCompareWindows] = useState<string[]>([]);
 
   const load = useCallback(async () => {
-    const q = new URLSearchParams({ limit: "500", sort: "abs_ic" });
+    const q = new URLSearchParams({
+      limit: String(factorPageSize),
+      offset: String((factorPage - 1) * factorPageSize),
+      sort: "abs_ic",
+    });
     if (originFilter && originFilter !== "all") q.set("origin", originFilter);
     const res = await fetch(`/api/factors?${q}`);
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
     setItems(data.items || []);
-  }, [originFilter]);
+    setFactorTotal(Number(data.total ?? data.count ?? 0));
+  }, [originFilter, factorPage, factorPageSize]);
 
   const loadOverview = useCallback(async () => {
     const res = await fetch("/api/factors/overview");
@@ -869,6 +878,16 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
               ))
             )}
           </div>
+          <Pagination
+            total={factorTotal}
+            page={factorPage}
+            pageSize={factorPageSize}
+            onPageChange={setFactorPage}
+            onPageSizeChange={(n) => {
+              setFactorPageSize(n);
+              setFactorPage(1);
+            }}
+          />
 
           <div className="space-y-4">
             {!selected ? (
@@ -1031,6 +1050,51 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
         </div>
       )}
     </div>
+  );
+}
+
+function TradesPaged({ trades }: { trades: any[] }) {
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(() => readStoredPageSize(20));
+  const total = trades.length;
+  const slice = trades.slice((page - 1) * pageSize, page * pageSize);
+  return (
+    <>
+      <Table>
+        <THead>
+          <TR>
+            <TH>日期</TH>
+            <TH>标的</TH>
+            <TH>方向</TH>
+            <TH>数量</TH>
+            <TH>价格</TH>
+          </TR>
+        </THead>
+        <TBody>
+          {slice.map((t: any) => (
+            <TR key={t.id}>
+              <TD className="font-mono text-[11px]">{t.date}</TD>
+              <TD>{t.symbol}</TD>
+              <TD>{t.side}</TD>
+              <TD>{t.quantity}</TD>
+              <TD>{t.price}</TD>
+            </TR>
+          ))}
+        </TBody>
+      </Table>
+      <div className="px-3">
+        <Pagination
+          total={total}
+          page={page}
+          pageSize={pageSize}
+          onPageChange={setPage}
+          onPageSizeChange={(n) => {
+            setPageSize(n);
+            setPage(1);
+          }}
+        />
+      </div>
+    </>
   );
 }
 
@@ -1324,28 +1388,7 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
               </Card>
               <Card className="p-0">
                 <div className="border-b border-line px-4 py-3 text-[13px] font-semibold text-ink">成交明细</div>
-                <Table>
-                  <THead>
-                    <TR>
-                      <TH>日期</TH>
-                      <TH>标的</TH>
-                      <TH>方向</TH>
-                      <TH>数量</TH>
-                      <TH>价格</TH>
-                    </TR>
-                  </THead>
-                  <TBody>
-                    {(selected.trades || []).map((t: any) => (
-                      <TR key={t.id}>
-                        <TD className="font-mono text-[11px]">{t.date}</TD>
-                        <TD>{t.symbol}</TD>
-                        <TD>{t.side}</TD>
-                        <TD>{t.quantity}</TD>
-                        <TD>{t.price}</TD>
-                      </TR>
-                    ))}
-                  </TBody>
-                </Table>
+                <TradesPaged trades={selected.trades || []} />
               </Card>
               <div className="grid gap-3 md:grid-cols-2">
                 <Card className="p-3">
@@ -1403,14 +1446,22 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
   const [stats, setStats] = useState<any | null>(null);
   const [latest, setLatest] = useState<any | null>(null);
   const [running, setRunning] = useState(false);
+  const [sideFilter, setSideFilter] = useState<"all" | "long" | "short">("all");
+  const [listPage, setListPage] = useState(1);
+  const [listPageSize, setListPageSize] = useState(() => readStoredPageSize(20));
 
   const load = useCallback(() => {
+    const qs = new URLSearchParams({
+      page: String(listPage),
+      page_size: String(listPageSize),
+    });
+    if (sideFilter !== "all") qs.set("side", sideFilter);
     return Promise.all([
       fetch("/api/predictions/stats?days=30").then((r) => {
         if (!r.ok) throw new Error(r.statusText);
         return r.json();
       }),
-      fetch("/api/predictions/latest").then((r) => {
+      fetch(`/api/predictions/latest?${qs}`).then((r) => {
         if (!r.ok) throw new Error(r.statusText);
         return r.json();
       }),
@@ -1418,7 +1469,7 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
       setStats(s);
       setLatest(l);
     });
-  }, []);
+  }, [listPage, listPageSize, sideFilter]);
 
   useEffect(() => {
     void load().catch((e: Error) => onError(e.message));
@@ -1676,8 +1727,32 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
       </div>
 
       <Card>
-        <div className="border-b border-line px-4 py-2 text-[12px] text-muted">
-          明日预测清单 · {latest?.disclaimer || "模型预测仅供参考"}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2 text-[12px] text-muted">
+          <span>明日预测清单 · {latest?.disclaimer || "模型预测仅供参考"}</span>
+          <div className="flex overflow-hidden rounded-[6px] border border-line text-[11px]">
+            {(
+              [
+                { id: "all" as const, label: "全部" },
+                { id: "long" as const, label: "看多" },
+                { id: "short" as const, label: "看空" },
+              ] as const
+            ).map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                className={[
+                  "px-2 py-0.5",
+                  sideFilter === s.id ? "bg-elevated text-accent" : "text-muted",
+                ].join(" ")}
+                onClick={() => {
+                  setSideFilter(s.id);
+                  setListPage(1);
+                }}
+              >
+                {s.label}
+              </button>
+            ))}
+          </div>
         </div>
         {items.length === 0 ? (
           <p className="px-4 py-8 text-center text-[13px] text-muted">
@@ -1703,7 +1778,7 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
                   <TR key={it.id}>
                     <TD>
                       <Badge tone={it.side === "long" ? "up" : "down"}>
-                        {it.view || it.side}
+                        {it.view || (it.side === "short" ? "看空" : it.side === "long" ? "看多" : it.side)}
                       </Badge>
                     </TD>
                     <TD className="font-num">
@@ -1759,6 +1834,18 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
             </Table>
           </div>
         )}
+        <div className="border-t border-line px-3">
+          <Pagination
+            total={Number(latest?.total ?? items.length)}
+            page={listPage}
+            pageSize={listPageSize}
+            onPageChange={setListPage}
+            onPageSizeChange={(n) => {
+              setListPageSize(n);
+              setListPage(1);
+            }}
+          />
+        </div>
       </Card>
     </div>
       ) : null}

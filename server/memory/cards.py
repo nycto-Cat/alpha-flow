@@ -282,22 +282,27 @@ async def list_cards(
     symbol: str | None = None,
     id_prefix: str | None = None,
     q: str | None = None,
-    limit: int = 50,
-) -> list[dict[str, Any]]:
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    from sqlalchemy import func
+
     factory = get_session_factory()
+    lim = min(max(int(limit or 20), 1), 200)
+    off = max(int(offset or 0), 0)
     async with factory() as db:
-        stmt = select(AnalysisCard).order_by(AnalysisCard.created_at.desc()).limit(limit)
+        filters = []
         if symbol:
-            stmt = stmt.where(AnalysisCard.symbol == symbol.strip().upper())
+            filters.append(AnalysisCard.symbol == symbol.strip().upper())
         if id_prefix:
             pref = id_prefix.strip().lower()
             if pref:
-                stmt = stmt.where(AnalysisCard.id.like(f"{pref}%"))
+                filters.append(AnalysisCard.id.like(f"{pref}%"))
         if q:
             term = q.strip()
             if term:
                 like = f"%{term}%"
-                stmt = stmt.where(
+                filters.append(
                     or_(
                         AnalysisCard.title.ilike(like),
                         AnalysisCard.symbol.ilike(like),
@@ -305,8 +310,15 @@ async def list_cards(
                         AnalysisCard.id.ilike(f"{term.lower()}%"),
                     )
                 )
-        rows = (await db.execute(stmt)).scalars().all()
-        return [_enrich_card_dict(_card_dict(r)) for r in rows]
+        count_q = select(func.count()).select_from(AnalysisCard)
+        stmt = select(AnalysisCard).order_by(AnalysisCard.created_at.desc())
+        for f in filters:
+            count_q = count_q.where(f)
+            stmt = stmt.where(f)
+        total = int((await db.execute(count_q)).scalar() or 0)
+        rows = (await db.execute(stmt.offset(off).limit(lim))).scalars().all()
+        items = [_enrich_card_dict(_card_dict(r)) for r in rows]
+        return {"items": items, "count": len(items), "total": total, "limit": lim, "offset": off}
 
 
 async def get_card(card_id: str) -> dict[str, Any] | None:
@@ -317,7 +329,8 @@ async def get_card(card_id: str) -> dict[str, Any] | None:
 
 
 async def search_cards_by_symbol(symbol: str, *, limit: int = 10) -> list[dict[str, Any]]:
-    return await list_cards(symbol=symbol, limit=limit)
+    data = await list_cards(symbol=symbol, limit=limit)
+    return list(data.get("items") or [])
 
 
 def _resolve_stock_name(symbol: str | None, meta: dict[str, Any]) -> str | None:
@@ -531,10 +544,11 @@ async def recompute_growth() -> list[dict[str, Any]]:
             # T+1 predictions are scored on the separate「预测」dimension
             if meta.get("kind") == "t1_prediction":
                 continue
-            bucket = stats.setdefault(role, {"total": 0, "reviewed": 0, "hit": 0, "neutral": 0})
+            bucket = stats.setdefault(role, {"total": 0, "reviewed": 0, "hit": 0, "neutral": 0, "pending": 0})
             bucket["total"] += 1
             rr = card.review_result if isinstance(card.review_result, dict) else None
             if not rr:
+                bucket["pending"] += 1
                 continue
             hit = rr.get("hit")
             if hit is True:
@@ -550,17 +564,25 @@ async def recompute_growth() -> list[dict[str, Any]]:
         role_ids = set(stats) | set(demo_by_role) | set(by_id)
         out: list[dict[str, Any]] = []
         for role_id in sorted(role_ids):
-            st = stats.get(role_id, {"total": 0, "reviewed": 0, "hit": 0, "neutral": 0})
-            reviewed = st["reviewed"]
+            st = stats.get(
+                role_id, {"total": 0, "reviewed": 0, "hit": 0, "neutral": 0, "pending": 0}
+            )
+            reviewed = st["reviewed"]  # 可判定 = hit True/False
             hits = st["hit"]
+            neutral = st["neutral"]
+            pending = st["pending"]
+            checked = reviewed + neutral  # 已回检
             rate = (hits / reviewed) if reviewed else 0.0
             demo_n = demo_by_role.get(role_id, 0)
+            # total = 可判定 + 中性 + 未到期
             report = (
-                f"{role_id} 真实卡片 {st['total']} 张（已回检可判定 {reviewed}，命中 {hits}，"
-                f"中性未验证 {st['neutral']}）；命中率 {rate:.0%}。"
+                f"真实卡片 {st['total']}（已回检 {checked}：可判定 {reviewed} + "
+                f"中性 {neutral} · 命中 {hits}"
             )
-            if demo_n:
-                report += f" 另有演示期卡片 {demo_n} 张已隔离，不计入命中率。"
+            if pending:
+                report += f"｜未到期 {pending}"
+            report += "）｜另有隔离演示卡 "
+            report += f"{demo_n} 张、预测卡走预测维度"
             growth = by_id.get(role_id)
             if growth is None:
                 growth = RoleGrowth(
@@ -582,7 +604,9 @@ async def recompute_growth() -> list[dict[str, Any]]:
                     "cards_total": st["total"],
                     "cards_hit": hits,
                     "cards_reviewed": reviewed,
-                    "cards_neutral_unverified": st["neutral"],
+                    "cards_neutral_unverified": neutral,
+                    "cards_pending": pending,
+                    "cards_checked": checked,
                     "hit_rate": rate,
                     "demo_isolated": demo_n,
                     "report": report,

@@ -251,8 +251,18 @@ async def api_research_freshness() -> dict[str, Any]:
 
 
 @router.get("/predictions/latest")
-async def api_predictions_latest(limit: int = 40) -> dict[str, Any]:
-    return await latest_predictions(limit=limit)
+async def api_predictions_latest(
+    limit: int = 20,
+    offset: int = 0,
+    page: int | None = None,
+    page_size: int | None = None,
+    side: str | None = None,
+) -> dict[str, Any]:
+    lim = int(page_size if page_size is not None else limit)
+    off = int(offset)
+    if page is not None and page >= 1:
+        off = (page - 1) * lim
+    return await latest_predictions(limit=lim, offset=off, side=side)
 
 
 @router.get("/predictions/stats")
@@ -293,11 +303,19 @@ async def api_predictions_run(body: PredictionRunBody | None = None) -> dict[str
 
 
 @router.get("/predictions/replay")
-async def api_predictions_replay_list(limit: int = 50) -> dict[str, Any]:
+async def api_predictions_replay_list(
+    limit: int = 20,
+    offset: int = 0,
+    page: int | None = None,
+    page_size: int | None = None,
+) -> dict[str, Any]:
     from server.research import prediction_replay as pr
 
-    items = await pr.list_replay_runs(limit=limit)
-    return {"items": items, "count": len(items)}
+    lim = int(page_size if page_size is not None else limit)
+    off = int(offset)
+    if page is not None and page >= 1:
+        off = (page - 1) * lim
+    return await pr.list_replay_runs(limit=lim, offset=off)
 
 
 @router.get("/predictions/replay/ab/{ab_group_id}")
@@ -307,6 +325,16 @@ async def api_predictions_replay_ab(ab_group_id: str) -> dict[str, Any]:
     row = await pr.compare_ab_group(ab_group_id)
     if row is None:
         raise HTTPException(status_code=404, detail="ab group not found")
+    return row
+
+
+@router.delete("/predictions/replay/{run_id}")
+async def api_predictions_replay_delete(run_id: str) -> dict[str, Any]:
+    from server.research import prediction_replay as pr
+
+    row = await pr.delete_replay_run(run_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="replay run not found")
     return row
 
 

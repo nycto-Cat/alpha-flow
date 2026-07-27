@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import ReactECharts from "echarts-for-react";
 import { Badge, Banner, Button, Card, CardHeader, Drawer } from "../components/ui";
+import { Pagination, readStoredPageSize } from "../components/Pagination";
 import { Table, TBody, TD, TH, THead, TR } from "../components/ui/Table";
 import { useThemeTokens } from "../styles/tokens";
 import { CardsTab } from "./memory/CardsTab";
@@ -306,6 +307,9 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
 
   const [stats, setStats] = useState<any>(null);
   const [items, setItems] = useState<any[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(() => readStoredPageSize(20));
   const [filter, setFilter] = useState<SourceFilter>("");
   const [dragOver, setDragOver] = useState(false);
   const [selected, setSelected] = useState<any | null>(null);
@@ -314,8 +318,10 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
   const [rssLabel, setRssLabel] = useState("中新网财经");
 
   const refresh = useCallback(async () => {
-    const qs = new URLSearchParams();
-    qs.set("limit", "80");
+    const qs = new URLSearchParams({
+      page: String(page),
+      page_size: String(pageSize),
+    });
     if (filter) qs.set("source_type", filter);
     const [s, k] = await Promise.all([
       fetch("/api/memory/knowledge/stats").then((r) => r.json()),
@@ -323,7 +329,8 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
     ]);
     setStats(s);
     setItems(k.items || []);
-  }, [filter]);
+    setTotal(Number(k.total ?? k.count ?? 0));
+  }, [filter, page, pageSize]);
 
   useEffect(() => {
     void refresh().catch((e: Error) => onError(e.message));
@@ -550,6 +557,18 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
             ))}
           </TBody>
         </Table>
+        <div className="px-3">
+          <Pagination
+            total={total}
+            page={page}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={(n) => {
+              setPageSize(n);
+              setPage(1);
+            }}
+          />
+        </div>
       </Card>
 
       {(stats?.dead_letters || []).length ? (
@@ -707,28 +726,84 @@ function GrowthTab({ onError }: { onError: (e: string | null) => void }) {
   const pred = items.find((g) => g.group === "prediction" || g.dimension === "prediction");
   const demo = items.find((g) => g.group === "demo_isolated");
 
+  const cardDimLine = (g: any) => {
+    const total = Number(g.cards_total) || 0;
+    const judged = Number(g.cards_reviewed) || 0;
+    const neutral = Number(g.cards_neutral_unverified) || 0;
+    const pending = Number(g.cards_pending ?? Math.max(0, total - judged - neutral));
+    const checked = Number(g.cards_checked ?? judged + neutral);
+    const hits = Number(g.cards_hit) || 0;
+    const demoN = Number(g.demo_isolated) || 0;
+    let line = `真实卡片 ${total}（已回检 ${checked}：可判定 ${judged} + 中性 ${neutral} · 命中 ${hits}`;
+    if (pending > 0) line += `｜未到期 ${pending}`;
+    line += `）｜另有隔离演示卡 ${demoN} 张、预测卡走预测维度`;
+    return line;
+  };
+
+  const quantCard = real.find((g) => g.role_id === "quant_researcher");
+  const otherReal = real.filter((g) => g.role_id !== "quant_researcher");
+  const quantCardsEmpty = !quantCard || Number(quantCard.cards_total) === 0;
+
   return (
     <div className="space-y-4">
+      {/* quant：预测维度置顶；卡片维度为 0 时不展示 0% */}
+      {pred || quantCard ? (
+        <div className="space-y-3">
+          <h3 className="text-[13px] font-medium text-muted">量化研究员</h3>
+          {pred ? (
+            <article className="rounded-[8px] border border-accent-dim/40 bg-panel px-4 py-4">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-[14px] text-accent">预测维度</h3>
+                <Badge tone="info">T+1</Badge>
+              </div>
+              <p className="mt-2 font-num text-[28px] text-ink">
+                {((pred.hit_rate || 0) * 100).toFixed(0)}%
+              </p>
+              <p className="text-[12px] text-muted">
+                近30日可判定 {pred.cards_reviewed ?? pred.cards_total ?? "—"} · 命中 {pred.cards_hit}
+                {pred.mean_abs_icir != null
+                  ? ` · |ICIR| ${Number(pred.mean_abs_icir).toFixed(3)}`
+                  : ""}
+              </p>
+              <p className="mt-3 text-[13px] text-ink">{pred.report}</p>
+            </article>
+          ) : null}
+          <article className="rounded-[8px] border border-line bg-panel px-4 py-4">
+            <h3 className="text-[14px] text-accent">卡片维度</h3>
+            {quantCardsEmpty ? (
+              <p className="mt-2 text-[15px] text-ink">卡片维度暂无（成果在预测维度/因子库）</p>
+            ) : (
+              <>
+                <p className="mt-2 font-num text-[28px] text-ink">
+                  {((Number(quantCard.hit_rate) || 0) * 100).toFixed(0)}%
+                </p>
+                <p className="text-[12px] text-muted">
+                  {quantCard.report || cardDimLine(quantCard)}
+                </p>
+              </>
+            )}
+          </article>
+        </div>
+      ) : null}
+
       <div className="grid gap-3 md:grid-cols-2">
-        {real.length === 0 ? (
+        {otherReal.length === 0 && !quantCard && !pred ? (
           <p className="col-span-full py-12 text-center text-[13px] text-muted">
             暂无成长数据。产出分析卡片后按角色累计命中率（演示卡已隔离）。
           </p>
         ) : null}
-        {real.map((g) => (
+        {otherReal.map((g) => (
           <article
             key={`${g.role_id}:${g.dimension || "cards"}`}
             className="rounded-[8px] border border-line bg-panel px-4 py-4"
           >
             <h3 className="text-[14px] text-accent">{g.role_id}</h3>
             <p className="mt-2 font-num text-[28px] text-ink">
-              {((Number(g.hit_rate) || 0) * 100).toFixed(0)}%
+              {(Number(g.cards_reviewed) || 0) === 0 && (Number(g.cards_total) || 0) === 0
+                ? "—"
+                : `${((Number(g.hit_rate) || 0) * 100).toFixed(0)}%`}
             </p>
-            <p className="text-[12px] text-muted">
-              真实卡片 {g.cards_total} · 可判定回检 {g.cards_reviewed ?? "—"} · 命中 {g.cards_hit}
-              {g.cards_neutral_unverified ? ` · 中性未验证 ${g.cards_neutral_unverified}` : ""}
-            </p>
-            <p className="mt-3 text-[13px] text-ink">{g.report}</p>
+            <p className="text-[12px] text-muted">{g.report || cardDimLine(g)}</p>
           </article>
         ))}
       </div>
@@ -761,23 +836,6 @@ function GrowthTab({ onError }: { onError: (e: string | null) => void }) {
             ))}
           </div>
         </div>
-      ) : null}
-
-      {pred ? (
-        <article className="rounded-[8px] border border-accent-dim/40 bg-panel px-4 py-4">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-[14px] text-accent">量化研究员 · 预测维度</h3>
-            <Badge tone="info">T+1</Badge>
-          </div>
-          <p className="mt-2 font-num text-[28px] text-ink">
-            {((pred.hit_rate || 0) * 100).toFixed(0)}%
-          </p>
-          <p className="text-[12px] text-muted">
-            近30日可判定 {pred.cards_reviewed ?? pred.cards_total ?? "—"} · 命中 {pred.cards_hit}
-            {pred.mean_abs_icir != null ? ` · |ICIR| ${Number(pred.mean_abs_icir).toFixed(3)}` : ""}
-          </p>
-          <p className="mt-3 text-[13px] text-ink">{pred.report}</p>
-        </article>
       ) : null}
 
       {demo ? (

@@ -298,3 +298,193 @@ async def factor_series_for_family(
         return {}
 
     return {d: v for d, v in series.items() if start.isoformat() <= d <= end.isoformat()}
+
+
+def _series_from_loaded(
+    family: str,
+    window: int,
+    data: dict[str, Any],
+    *,
+    start: date,
+    end: date,
+) -> dict[str, float]:
+    net = data.get("net") or {}
+    if family == "flow_price_corr":
+        series = compute_flow_price_corr(
+            data.get("change_pct") or {},
+            data.get("main") or {},
+            data.get("est") or {},
+            net,
+            window=window,
+        )
+    elif family == "net_inflow_ratio":
+        series = compute_net_inflow_ratio(net, data.get("amount") or {}, window=window)
+    elif family == "inflow_streak":
+        series = compute_inflow_streak(net, data.get("amount") or {}, window=window)
+    elif family == "main_net_ratio":
+        series = compute_main_net_ratio(data.get("main") or {}, data.get("amount") or {}, window=window)
+    else:
+        return {}
+    return {d: v for d, v in series.items() if start.isoformat() <= d <= end.isoformat()}
+
+
+def bulk_load_stock_flow_universe(
+    symbols: list[str],
+    start: date,
+    end: date,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Bulk PG load for many stocks. Returns (by_symbol series, meta with estimate_share).
+
+    Sync path for walk-forward replay (avoids per-symbol round-trips).
+    """
+    from server.storage.db_sync import sync_session
+
+    bares = sorted({_bare(s) for s in symbols if _bare(s)})
+    if not bares:
+        return {}, {"estimate_share": None, "n_flow_rows": 0, "n_estimate_rows": 0}
+
+    pad_start = start - timedelta(days=40)
+    by_sym: dict[str, dict[str, Any]] = {
+        b: {"net": {}, "main": {}, "est": {}, "amount": {}, "change_pct": {}, "methods": {}}
+        for b in bares
+    }
+    n_est = 0
+    n_flow = 0
+    with sync_session() as db:
+        flow_rows = (
+            db.execute(
+                select(CapitalFlow).where(
+                    CapitalFlow.scope == SCOPE_STOCK,
+                    CapitalFlow.scope_key.in_(bares),
+                    CapitalFlow.trade_date >= pad_start,
+                    CapitalFlow.trade_date <= end,
+                )
+            )
+        ).scalars().all()
+        for r in flow_rows:
+            bare = str(r.scope_key)
+            bucket = by_sym.get(bare)
+            if not bucket:
+                continue
+            d = r.trade_date.isoformat()
+            bucket["net"][d] = float(r.net_inflow)
+            bucket["main"][d] = float(r.main_net_inflow) if r.main_net_inflow is not None else None
+            bucket["est"][d] = float(r.est_net_inflow) if r.est_net_inflow is not None else None
+            if r.amount is not None and float(r.amount) > 0:
+                bucket["amount"][d] = float(r.amount)
+            method = str(r.method or "")
+            bucket["methods"][d] = method
+            n_flow += 1
+            if "estimate" in method.lower() or method.lower().startswith("est"):
+                n_est += 1
+
+        daily_rows = (
+            db.execute(
+                select(
+                    StockDaily.symbol,
+                    StockDaily.trade_date,
+                    StockDaily.change_pct,
+                    StockDaily.close,
+                ).where(
+                    StockDaily.symbol.in_(bares),
+                    StockDaily.trade_date >= pad_start,
+                    StockDaily.trade_date <= end,
+                )
+            )
+        ).all()
+        closes_by: dict[str, dict[str, float]] = {b: {} for b in bares}
+        for sym, td, chg, close in daily_rows:
+            bare = str(sym)
+            bucket = by_sym.get(bare)
+            if not bucket:
+                continue
+            d = td.isoformat()
+            if chg is not None and chg == chg:
+                bucket["change_pct"][d] = float(chg)
+            if close is not None and float(close) > 0:
+                closes_by.setdefault(bare, {})[d] = float(close)
+
+    for bare, closes in closes_by.items():
+        bucket = by_sym[bare]
+        c_dates = sorted(closes.keys())
+        for i in range(1, len(c_dates)):
+            d = c_dates[i]
+            if d in bucket["change_pct"]:
+                continue
+            prev = closes[c_dates[i - 1]]
+            if prev > 0:
+                bucket["change_pct"][d] = (closes[d] / prev - 1.0) * 100.0
+
+    meta = {
+        "n_flow_rows": n_flow,
+        "n_estimate_rows": n_est,
+        "estimate_share": (round(n_est / n_flow, 4) if n_flow else None),
+        "n_symbols": len(bares),
+    }
+    return by_sym, meta
+
+
+def compute_cf_panels_for_specs(
+    specs: list[dict[str, Any]],
+    *,
+    start: date,
+    end: date,
+    universe: str = "CSI300",
+    max_instruments: int = 320,
+) -> tuple[dict[str, dict[str, dict[str, float]]], dict[str, Any]]:
+    """specs: [{id, family, window}]. Returns fid→{date→{sym→val}}, meta."""
+    from server.core.tools import run_tool
+    from server.research.composite import _to_a_code
+
+    uni = (universe or "CSI300").lower()
+    try:
+        tr = run_tool("list_instruments", {"market": uni})
+        raw = list((tr.data or {}).get("instruments") or [])[:max_instruments]
+    except Exception:  # noqa: BLE001
+        raw = []
+    symbols = [_to_a_code(str(x)) for x in raw]
+    symbols = [s for s in symbols if s]
+    if not symbols:
+        # Fallback: symbols present in capital_flows for range
+        from server.storage.db_sync import sync_session
+
+        with sync_session() as db:
+            rows = (
+                db.execute(
+                    select(CapitalFlow.scope_key)
+                    .where(
+                        CapitalFlow.scope == SCOPE_STOCK,
+                        CapitalFlow.trade_date >= start - timedelta(days=5),
+                        CapitalFlow.trade_date <= end,
+                    )
+                    .distinct()
+                    .limit(max_instruments)
+                )
+            ).all()
+            symbols = [str(r[0]) for r in rows if r and r[0]]
+
+    by_sym, load_meta = bulk_load_stock_flow_universe(symbols, start, end)
+    out: dict[str, dict[str, dict[str, float]]] = {}
+    for spec in specs:
+        fid = str(spec["id"])
+        fam = str(spec["family"])
+        window = int(spec["window"])
+        by_date: dict[str, dict[str, float]] = {}
+        for bare, data in by_sym.items():
+            series = _series_from_loaded(fam, window, data, start=start, end=end)
+            for d, val in series.items():
+                by_date.setdefault(d, {})[bare] = float(val)
+        out[fid] = by_date
+        logger.info(
+            "cf panel %s fam=%s win=%s dates=%s",
+            fid[:8],
+            fam,
+            window,
+            len(by_date),
+        )
+    meta = {
+        **load_meta,
+        "cf_factor_ids": [str(s["id"]) for s in specs],
+        "cf_families": sorted({str(s["family"]) for s in specs}),
+    }
+    return out, meta

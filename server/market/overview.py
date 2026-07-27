@@ -743,7 +743,8 @@ async def build_overview(
     # Phase B: cards / cases / boards / tags / graph in parallel
     async def _cards() -> tuple[list[Any], str | None]:
         try:
-            return await cards_mem.list_cards(symbol=sym, limit=20), None
+            payload = await cards_mem.list_cards(symbol=sym, limit=20)
+            return list(payload.get("items") or []), None
         except Exception as exc:  # noqa: BLE001
             return [], str(exc)
 

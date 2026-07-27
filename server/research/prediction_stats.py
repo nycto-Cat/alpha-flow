@@ -48,7 +48,12 @@ async def _hs300_ret(db: Any, d0: date, d1: date) -> float | None:
     return None
 
 
-async def latest_predictions(*, limit: int = 40) -> dict[str, Any]:
+async def latest_predictions(
+    *,
+    limit: int = 20,
+    offset: int = 0,
+    side: str | None = None,
+) -> dict[str, Any]:
     import logging
 
     from server.research.composite import _to_a_code, enrich_prediction_market_fields
@@ -61,7 +66,15 @@ async def latest_predictions(*, limit: int = 40) -> dict[str, Any]:
         ).scalars().all()
     pred_rows = [r for r in rows if (r.meta or {}).get("kind") == PRED_KIND]
     if not pred_rows:
-        return {"items": [], "prediction_date": None, "target_date": None, "count": 0}
+        return {
+            "items": [],
+            "prediction_date": None,
+            "target_date": None,
+            "count": 0,
+            "total": 0,
+            "limit": limit,
+            "offset": offset,
+        }
     latest_day = max(
         (_to_date((r.meta or {}).get("prediction_date")) or r.created_at.date() for r in pred_rows),
         default=None,
@@ -75,8 +88,8 @@ async def latest_predictions(*, limit: int = 40) -> dict[str, Any]:
         if latest_day and pd != latest_day:
             continue
         code = _to_a_code(str(r.symbol or ""))
-        side = str(meta.get("side") or "")
-        dedupe_key = (code, side)
+        side_v = str(meta.get("side") or "")
+        dedupe_key = (code, side_v)
         if dedupe_key in seen:
             continue
         seen.add(dedupe_key)
@@ -101,8 +114,14 @@ async def latest_predictions(*, limit: int = 40) -> dict[str, Any]:
                 "review_date": rr.get("review_date") if rr else None,
             }
         )
+    side_f = (side or "").strip().lower()
+    if side_f in ("long", "short"):
+        items = [x for x in items if str(x.get("side") or "").lower() == side_f]
     items.sort(key=lambda x: (0 if x.get("side") == "long" else 1, x.get("rank") or 99))
-    items = items[:limit]
+    total = len(items)
+    lim = max(1, min(int(limit or 20), 200))
+    off = max(0, int(offset or 0))
+    items = items[off : off + lim]
 
     # Refresh name / last / MA5 off the event loop (sync psycopg)
     if items:
@@ -133,6 +152,10 @@ async def latest_predictions(*, limit: int = 40) -> dict[str, Any]:
         "prediction_date": latest_day.isoformat() if latest_day else None,
         "target_date": target,
         "count": len(items),
+        "total": total,
+        "limit": lim,
+        "offset": off,
+        "side": side_f or None,
         "disclaimer": "模型预测仅供参考，不构成投资建议。",
     }
 
