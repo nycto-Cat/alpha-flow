@@ -21,6 +21,11 @@ class StatusBody(BaseModel):
     status: str = Field(..., description="confirmed|rejected|pending")
 
 
+class GroupStatusBody(BaseModel):
+    fact_ids: list[str] = Field(..., min_length=1)
+    status: str = Field(..., description="confirmed|rejected")
+
+
 @router.get("/supply-chain")
 async def api_list_supply_chain(
     symbol: str | None = None,
@@ -34,8 +39,16 @@ async def api_list_supply_chain(
 
 @router.get("/supply-chain/pending")
 async def api_list_pending(limit: int = 100) -> dict[str, Any]:
-    items = await sc.list_pending(limit=limit)
-    return {"items": items, "count": len(items)}
+    """Pending confirmation grouped by counterparty (multi-evidence per group)."""
+    return await sc.list_pending_groups(limit=limit)
+
+
+@router.post("/supply-chain/pending/group-status")
+async def api_set_group_status(body: GroupStatusBody) -> dict[str, Any]:
+    try:
+        return await sc.set_group_status(body.fact_ids, body.status)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/supply-chain/{fact_id}/status")

@@ -12,8 +12,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
+from server.market import instrument_registry as ireg
 from server.market.symbol_sources import normalize_symbol
 from server.storage.db import get_session_factory
 from server.storage.models import Board, BoardMember, CompanySupplyChain, KnowledgeItem
@@ -33,14 +34,57 @@ QUALITY_LABEL_ZH = {
     "research_est": "研报估算",
 }
 
+# Collapse common short names so「阿里」/「阿里云」count as one counterparty.
+_COUNTERPARTY_ALIASES = {
+    "阿里": "阿里云",
+    "阿里巴巴": "阿里云",
+    "阿里巴巴集团": "阿里云",
+    "字节": "字节跳动",
+    "头条": "字节跳动",
+    "抖音": "字节跳动",
+    "腾讯控股": "腾讯",
+    "腾讯公司": "腾讯",
+}
+
 _SECTION_HINTS = ("主要客户", "主要供应商", "前五大客户", "前五大供应商", "客户和供应商")
 _DAILY_SYMBOL_CAP = 50
+_EVIDENCE_SEP = "\n---\n"
+
+
+def normalize_counterparty(name: str) -> str:
+    """Canonical counterparty key for grouping / conflict (alias-aware)."""
+    n = re.sub(r"\s+", "", str(name or "").strip())
+    n = re.sub(r"(股份有限公司|有限责任公司|有限公司|集团股份|集团|控股)$", "", n)
+    if not n:
+        return ""
+    return _COUNTERPARTY_ALIASES.get(n, n)
+
+
+def preferred_counterparty_label(names: list[str]) -> str:
+    """Pick a readable display name (prefer longer / aliased canonical)."""
+    cleaned = [str(x).strip() for x in names if str(x).strip()]
+    if not cleaned:
+        return ""
+    canon = normalize_counterparty(cleaned[0])
+    # Prefer an original that equals canonical, else longest string.
+    exact = [x for x in cleaned if normalize_counterparty(x) == canon and x == canon]
+    if exact:
+        return max(exact, key=len)
+    same = [x for x in cleaned if normalize_counterparty(x) == canon]
+    return max(same or cleaned, key=len)
 
 
 def row_to_dict(row: CompanySupplyChain) -> dict[str, Any]:
+    sym = row.symbol
+    name = None
+    try:
+        name = ireg.stock_name(sym)
+    except Exception:  # noqa: BLE001
+        name = None
     return {
         "id": row.id,
-        "symbol": row.symbol,
+        "symbol": sym,
+        "name": name,
         "direction": row.direction,
         "counterparty": row.counterparty,
         "counterparty_symbol": row.counterparty_symbol,
@@ -88,7 +132,7 @@ def normalize_fact(raw: dict[str, Any], *, symbol: str, default_quality: str) ->
     return {
         "symbol": normalize_symbol(symbol),
         "direction": direction,
-        "counterparty": counterparty[:64],
+        "counterparty": normalize_counterparty(counterparty)[:64] or counterparty[:64],
         "counterparty_symbol": cp_sym_s,
         "relation_type": str(raw.get("relation_type") or "")[:32],
         "share_of_counterparty": (str(raw.get("share_of_counterparty") or "")[:32] or None),
@@ -311,67 +355,142 @@ async def llm_extract_facts(
     return out
 
 
-def conflict_key(fact: dict[str, Any]) -> tuple[str, str, str]:
+def conflict_key(fact: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Group by symbol + direction + canonical counterparty + relation."""
     return (
         str(fact.get("symbol") or ""),
-        str(fact.get("counterparty") or ""),
+        str(fact.get("direction") or ""),
+        normalize_counterparty(str(fact.get("counterparty") or "")),
         str(fact.get("relation_type") or ""),
     )
+
+
+def _evidence_chunks(text: str) -> list[str]:
+    parts = [p.strip() for p in str(text or "").split(_EVIDENCE_SEP)]
+    return [p for p in parts if p]
+
+
+def _merge_evidence(existing: str, new: str) -> str | None:
+    """Append new quote if not already present. None → no change needed."""
+    new_e = (new or "").strip()
+    if not new_e:
+        return None
+    chunks = _evidence_chunks(existing)
+    if new_e in chunks:
+        return None
+    # Also skip if new is substring of an existing chunk (or vice versa heavily)
+    for c in chunks:
+        if new_e in c or c in new_e:
+            return None
+    chunks.append(new_e)
+    merged = _EVIDENCE_SEP.join(chunks)
+    return merged[:8000] if len(merged) > 8000 else merged
 
 
 def decide_quality_conflict(
     new_quality: str,
     new_evidence: str,
     existing: list[tuple[str, str]],
-) -> tuple[bool, list[int]]:
-    """Pure conflict rule for (symbol, counterparty, relation_type).
+) -> tuple[str, list[int]]:
+    """Conflict rule for (symbol, direction, counterparty, relation_type).
 
-    Returns (insert_new, indices_of_existing_to_supersede).
-    Higher quality wins; equal quality + identical evidence → skip insert;
-    equal quality + different evidence → keep both (no supersede).
+    Returns (action, indices):
+      - skip, [] — do nothing
+      - merge, [peer_i] — append evidence into existing[peer_i]
+      - insert, [supersede...] — insert new row; supersede listed indices
     """
     new_rank = QUALITY_RANK.get(str(new_quality), 0)
     to_supersede: list[int] = []
+    same_rank_peers: list[int] = []
+    new_e = (new_evidence or "").strip()
     for i, (old_quality, old_evidence) in enumerate(existing):
         old_rank = QUALITY_RANK.get(str(old_quality), 0)
         if old_rank > new_rank:
-            return False, []
+            return "skip", []
         if old_rank < new_rank:
             to_supersede.append(i)
-        elif (old_evidence or "") == (new_evidence or ""):
-            return False, []
-    return True, to_supersede
+            continue
+        old_e = old_evidence or ""
+        if new_e == old_e.strip() or (new_e and new_e in _evidence_chunks(old_e)):
+            return "skip", []
+        if new_e and any(new_e in c or c in new_e for c in _evidence_chunks(old_e)):
+            return "skip", []
+        same_rank_peers.append(i)
+    if same_rank_peers:
+        return "merge", [same_rank_peers[0]]
+    return "insert", to_supersede
 
 
 async def persist_facts(facts: list[dict[str, Any]]) -> dict[str, Any]:
     """Insert facts with quality conflict resolution; sync confirmed to Neo4j."""
     if not facts:
-        return {"written": 0, "superseded": 0, "synced": 0}
+        return {"written": 0, "superseded": 0, "synced": 0, "merged": 0}
     factory = get_session_factory()
     written = 0
     superseded = 0
+    merged = 0
     to_sync: list[CompanySupplyChain] = []
     async with factory() as db:
         for fact in facts:
+            # Canonicalize counterparty before conflict lookup
+            fact = {
+                **fact,
+                "counterparty": normalize_counterparty(str(fact.get("counterparty") or ""))[
+                    :64
+                ]
+                or str(fact.get("counterparty") or "")[:64],
+            }
             key = conflict_key(fact)
             existing = list(
                 (
                     await db.execute(
                         select(CompanySupplyChain).where(
                             CompanySupplyChain.symbol == key[0],
-                            CompanySupplyChain.counterparty == key[1],
-                            CompanySupplyChain.relation_type == key[2],
+                            CompanySupplyChain.direction == key[1],
+                            CompanySupplyChain.counterparty == key[2],
+                            CompanySupplyChain.relation_type == key[3],
                             CompanySupplyChain.status.in_(["pending", "confirmed"]),
                         )
                     )
                 ).scalars().all()
             )
-            insert, idxs = decide_quality_conflict(
+            # Also match legacy rows whose counterparty aliases to the same key
+            if not existing:
+                legacy = list(
+                    (
+                        await db.execute(
+                            select(CompanySupplyChain).where(
+                                CompanySupplyChain.symbol == key[0],
+                                CompanySupplyChain.direction == key[1],
+                                CompanySupplyChain.relation_type == key[3],
+                                CompanySupplyChain.status.in_(["pending", "confirmed"]),
+                            )
+                        )
+                    ).scalars().all()
+                )
+                existing = [
+                    r for r in legacy if normalize_counterparty(r.counterparty) == key[2]
+                ]
+            action, idxs = decide_quality_conflict(
                 str(fact["quality"]),
                 str(fact["evidence_text"]),
                 [(o.quality, o.evidence_text or "") for o in existing],
             )
-            if not insert:
+            if action == "skip":
+                continue
+            if action == "merge":
+                peer = existing[idxs[0]]
+                merged_text = _merge_evidence(peer.evidence_text or "", str(fact["evidence_text"]))
+                if merged_text:
+                    peer.evidence_text = merged_text
+                    peer.counterparty = key[2]  # canonicalize
+                    if fact.get("share_of_counterparty") and not peer.share_of_counterparty:
+                        peer.share_of_counterparty = fact["share_of_counterparty"]
+                    if fact.get("share_of_revenue") and not peer.share_of_revenue:
+                        peer.share_of_revenue = fact["share_of_revenue"]
+                    if fact.get("source") and fact["source"] not in (peer.source or ""):
+                        peer.source = ((peer.source or "") + " | " + fact["source"])[:256]
+                    merged += 1
                 continue
             for i in idxs:
                 old = existing[i]
@@ -394,7 +513,7 @@ async def persist_facts(facts: list[dict[str, Any]]) -> dict[str, Any]:
             synced += 1
         except Exception as exc:  # noqa: BLE001
             logger.warning("neo4j supply sync fail %s: %s", row.id, exc)
-    return {"written": written, "superseded": superseded, "synced": synced}
+    return {"written": written, "superseded": superseded, "synced": synced, "merged": merged}
 
 
 def sync_fact_to_neo4j(row: CompanySupplyChain) -> None:
@@ -529,6 +648,109 @@ async def list_pending(*, limit: int = 100) -> list[dict[str, Any]]:
     return await list_facts(status="pending", limit=limit)
 
 
+async def list_pending_groups(*, limit: int = 100) -> dict[str, Any]:
+    """Pending facts grouped by (symbol, direction, canonical counterparty).
+
+    One confirmation unit = one counterparty relationship; multiple quotes are evidences.
+    """
+    # Fetch a wider flat set then group (aliases may split rows historically)
+    flat = await list_facts(status="pending", limit=min(max(limit * 5, 100), 500))
+    groups_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for it in flat:
+        sym = str(it.get("symbol") or "")
+        direction = str(it.get("direction") or "")
+        cp_key = normalize_counterparty(str(it.get("counterparty") or ""))
+        key = (sym, direction, cp_key)
+        ev_chunks = _evidence_chunks(str(it.get("evidence_text") or ""))
+        evidences = [
+            {
+                "fact_id": it["id"],
+                "evidence_text": chunk,
+                "source": it.get("source") or "",
+                "period": it.get("period"),
+            }
+            for chunk in (ev_chunks or [str(it.get("evidence_text") or "")])
+        ]
+        if key not in groups_map:
+            groups_map[key] = {
+                "group_id": f"{sym}:{direction}:{cp_key}",
+                "symbol": sym,
+                "name": it.get("name"),
+                "direction": direction,
+                "counterparty": preferred_counterparty_label(
+                    [str(it.get("counterparty") or ""), cp_key]
+                ),
+                "counterparty_symbol": it.get("counterparty_symbol"),
+                "relation_type": it.get("relation_type") or "",
+                "share_of_counterparty": it.get("share_of_counterparty"),
+                "share_of_revenue": it.get("share_of_revenue"),
+                "business_desc": it.get("business_desc"),
+                "period": it.get("period"),
+                "quality": it.get("quality"),
+                "quality_label": it.get("quality_label"),
+                "confidence": it.get("confidence"),
+                "fact_ids": [it["id"]],
+                "evidences": evidences,
+                "counterparty_variants": [str(it.get("counterparty") or "")],
+            }
+        else:
+            g = groups_map[key]
+            g["fact_ids"].append(it["id"])
+            g["counterparty_variants"].append(str(it.get("counterparty") or ""))
+            g["counterparty"] = preferred_counterparty_label(g["counterparty_variants"])
+            # Dedup evidence texts
+            seen = {e["evidence_text"] for e in g["evidences"]}
+            for e in evidences:
+                if e["evidence_text"] not in seen:
+                    g["evidences"].append(e)
+                    seen.add(e["evidence_text"])
+            if not g.get("share_of_counterparty") and it.get("share_of_counterparty"):
+                g["share_of_counterparty"] = it["share_of_counterparty"]
+            if not g.get("share_of_revenue") and it.get("share_of_revenue"):
+                g["share_of_revenue"] = it["share_of_revenue"]
+
+    groups = list(groups_map.values())[:limit]
+
+    # Coverage hint: how many symbols have any facts vs pending-only
+    factory = get_session_factory()
+    async with factory() as db:
+        n_sym_all = (
+            await db.execute(
+                select(func.count(func.distinct(CompanySupplyChain.symbol))).where(
+                    CompanySupplyChain.status.in_(["pending", "confirmed"])
+                )
+            )
+        ).scalar() or 0
+        n_pending_facts = (
+            await db.execute(
+                select(func.count()).where(CompanySupplyChain.status == "pending")
+            )
+        ).scalar() or 0
+        n_confirmed = (
+            await db.execute(
+                select(func.count()).where(CompanySupplyChain.status == "confirmed")
+            )
+        ).scalar() or 0
+
+    return {
+        "groups": groups,
+        "count": len(groups),
+        "meta": {
+            "pending_groups": len(groups),
+            "pending_facts": int(n_pending_facts),
+            "confirmed_facts": int(n_confirmed),
+            "symbols_with_facts": int(n_sym_all),
+            "note": (
+                "仅「研报估算」(research_est) 需人工确认；"
+                "法定披露 / 互动易写入后自动确认。"
+                f"库内已有 {int(n_sym_all)} 只股票的供应链事实，"
+                f"其中待确认 {len(groups)} 组（{int(n_pending_facts)} 条原始行）。"
+                "抽取范围：自选 + 持仓 + 热门板块成分（每日任务上限约 50 只）。"
+            ),
+        },
+    }
+
+
 async def set_fact_status(fact_id: str, status: str) -> dict[str, Any] | None:
     if status not in ("confirmed", "rejected", "pending"):
         raise ValueError("invalid status")
@@ -546,3 +768,64 @@ async def set_fact_status(fact_id: str, status: str) -> dict[str, Any] | None:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("neo4j sync on confirm fail: %s", exc)
         return row_to_dict(row)
+
+
+async def set_group_status(fact_ids: list[str], status: str) -> dict[str, Any]:
+    """Confirm/reject a counterparty group: one Neo4j edge, merge evidences onto primary."""
+    if status not in ("confirmed", "rejected"):
+        raise ValueError("invalid status")
+    ids = [str(x) for x in fact_ids if x]
+    if not ids:
+        raise ValueError("fact_ids required")
+    factory = get_session_factory()
+    primary: CompanySupplyChain | None = None
+    updated = 0
+    async with factory() as db:
+        rows = list(
+            (
+                await db.execute(
+                    select(CompanySupplyChain).where(CompanySupplyChain.id.in_(ids))
+                )
+            ).scalars().all()
+        )
+        if not rows:
+            return {"ok": False, "updated": 0, "error": "no facts found"}
+        # Prefer longest evidence as primary
+        rows.sort(key=lambda r: len(r.evidence_text or ""), reverse=True)
+        primary = rows[0]
+        all_chunks: list[str] = []
+        sources: list[str] = []
+        for r in rows:
+            for c in _evidence_chunks(r.evidence_text or ""):
+                if c not in all_chunks:
+                    all_chunks.append(c)
+            if r.source and r.source not in sources:
+                sources.append(r.source)
+            if r.share_of_counterparty and not primary.share_of_counterparty:
+                primary.share_of_counterparty = r.share_of_counterparty
+            if r.share_of_revenue and not primary.share_of_revenue:
+                primary.share_of_revenue = r.share_of_revenue
+        primary.counterparty = normalize_counterparty(primary.counterparty) or primary.counterparty
+        primary.evidence_text = _EVIDENCE_SEP.join(all_chunks)[:8000]
+        primary.source = " | ".join(sources)[:256]
+        primary.status = status
+        updated += 1
+        for r in rows[1:]:
+            r.status = "superseded" if status == "confirmed" else status
+            updated += 1
+        await db.commit()
+        await db.refresh(primary)
+
+    if status == "confirmed" and primary is not None:
+        try:
+            sync_fact_to_neo4j(primary)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("neo4j sync on group confirm fail: %s", exc)
+
+    return {
+        "ok": True,
+        "updated": updated,
+        "primary_id": primary.id if primary else None,
+        "status": status,
+        "evidences": len(_evidence_chunks(primary.evidence_text or "")) if primary else 0,
+    }

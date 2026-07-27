@@ -13,6 +13,7 @@ import {
   TR,
 } from "../components/ui";
 import { CapitalFlowPanel } from "../components/CapitalFlowPanel";
+import { TagAssignPicker } from "../components/TagAssignPicker";
 import { formatCnDateTime, formatDataAsOf } from "../lib/dataAsOf";
 
 type StockRow = {
@@ -189,6 +190,10 @@ export function StocksPage() {
   );
   const [batchBusy, setBatchBusy] = useState(false);
   const [refreshStatus, setRefreshStatus] = useState<string>("idle");
+  const [tagPicker, setTagPicker] = useState<{
+    symbols: string[];
+    mode: "assign" | "remove";
+  } | null>(null);
 
   /** Strip unsupported chips once per capability signature — avoid load↔chip loops. */
   const strippedCapsKeyRef = useRef<string>("");
@@ -563,10 +568,15 @@ export function StocksPage() {
     }
   };
 
-  const assignTagToSymbols = async (symbols: string[], preset?: string) => {
+  const openTagPicker = (symbols: string[], mode: "assign" | "remove" = "assign") => {
     if (symbols.length === 0) return;
-    const tag = (preset ?? window.prompt("标签名称（不存在则自动创建）", ""))?.trim();
-    if (!tag) return;
+    setTagPicker({ symbols, mode });
+  };
+
+  const assignTagToSymbols = async (symbols: string[], tag: string) => {
+    if (symbols.length === 0) return;
+    const name = tag.trim();
+    if (!name) return;
     setBatchBusy(true);
     try {
       const res = await fetch("/api/tags/assign", {
@@ -574,7 +584,7 @@ export function StocksPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           symbols,
-          tag,
+          tag: name,
           reason: "行情中心手动打标",
           created_by: "user",
         }),
@@ -587,9 +597,37 @@ export function StocksPage() {
             (await res.text().catch(() => `HTTP ${res.status}`)),
         );
       }
-      window.alert(
-        `已为 ${Array.isArray(data.assigned) ? data.assigned.length : symbols.length} 只股票打上「${tag}」`,
-      );
+      setTagPicker(null);
+      await loadClassificationOpts();
+      await load({ quiet: true });
+    } catch (e) {
+      window.alert(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const removeTagFromSymbols = async (symbols: string[], tag: string) => {
+    if (symbols.length === 0) return;
+    const name = tag.trim();
+    if (!name) return;
+    if (!window.confirm(`从 ${symbols.length} 只股票移除标签「${name}」？`)) return;
+    setBatchBusy(true);
+    try {
+      const res = await fetch("/api/tags/remove", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ symbols, tag: name }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          (typeof data.detail === "string" && data.detail) ||
+            (typeof data.error === "string" && data.error) ||
+            (await res.text().catch(() => `HTTP ${res.status}`)),
+        );
+      }
+      setTagPicker(null);
       await loadClassificationOpts();
       await load({ quiet: true });
     } catch (e) {
@@ -884,9 +922,17 @@ export function StocksPage() {
               size="sm"
               variant="secondary"
               disabled={selected.size === 0 || batchBusy}
-              onClick={() => void assignTagToSymbols([...selected])}
+              onClick={() => openTagPicker([...selected], "assign")}
             >
               批量加标签 ({selected.size})
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={selected.size === 0 || batchBusy || tagOpts.length === 0}
+              onClick={() => openTagPicker([...selected], "remove")}
+            >
+              批量摘标签 ({selected.size})
             </Button>
             <Link
               to="/tags"
@@ -1145,22 +1191,32 @@ export function StocksPage() {
                     >
                       <div className="flex flex-wrap items-center gap-1">
                         {(row.tags || []).slice(0, 4).map((t) => (
-                          <span
+                          <button
                             key={t.id || t.name}
-                            className="rounded px-1 py-0.5 text-[10px] text-ink"
+                            type="button"
+                            title={`移除「${t.name}」`}
+                            disabled={batchBusy}
+                            className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] text-ink hover:opacity-80 disabled:opacity-50"
                             style={{
                               backgroundColor: t.color ? `${t.color}33` : undefined,
                               border: `1px solid ${t.color || "var(--line, #ccc)"}`,
                             }}
+                            onClick={() => void removeTagFromSymbols([row.symbol], t.name)}
                           >
                             {t.name}
-                          </span>
+                            <span className="text-muted">×</span>
+                          </button>
                         ))}
+                        {(row.tags || []).length > 4 ? (
+                          <span className="text-[10px] text-muted">
+                            +{(row.tags || []).length - 4}
+                          </span>
+                        ) : null}
                         <button
                           type="button"
                           className="rounded border border-dashed border-line px-1 text-[11px] text-accent hover:border-accent-dim"
                           title="打标签"
-                          onClick={() => void assignTagToSymbols([row.symbol])}
+                          onClick={() => openTagPicker([row.symbol], "assign")}
                         >
                           +
                         </button>
@@ -1255,6 +1311,32 @@ export function StocksPage() {
         {meta.source?.includes("demo") ? <DemoDataBanner /> : null}
       </aside>
       ) : null}
+
+      <TagAssignPicker
+        open={tagPicker != null}
+        tags={tagOpts}
+        mode={tagPicker?.mode ?? "assign"}
+        busy={batchBusy}
+        title={tagPicker?.mode === "remove" ? "移除标签" : "添加标签"}
+        subtitle={
+          tagPicker
+            ? tagPicker.symbols.length === 1
+              ? `标的 ${tagPicker.symbols[0]}`
+              : `已选 ${tagPicker.symbols.length} 只`
+            : undefined
+        }
+        onClose={() => {
+          if (!batchBusy) setTagPicker(null);
+        }}
+        onAssign={async (tagName) => {
+          if (!tagPicker) return;
+          if (tagPicker.mode === "remove") {
+            await removeTagFromSymbols(tagPicker.symbols, tagName);
+          } else {
+            await assignTagToSymbols(tagPicker.symbols, tagName);
+          }
+        }}
+      />
     </div>
   );
 }

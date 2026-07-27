@@ -90,32 +90,50 @@ class NormalizeFactTests(unittest.TestCase):
 
 class ConflictTests(unittest.TestCase):
     def test_higher_quality_supersedes_lower(self) -> None:
-        insert, idxs = decide_quality_conflict(
+        action, idxs = decide_quality_conflict(
             "official",
             "年报原文：封测份额约60%。",
             [("research_est", "研报估算约五成")],
         )
-        self.assertTrue(insert)
+        self.assertEqual(action, "insert")
         self.assertEqual(idxs, [0])
 
     def test_lower_quality_rejected(self) -> None:
-        insert, idxs = decide_quality_conflict(
+        action, idxs = decide_quality_conflict(
             "research_est",
             "研报估算约五成",
             [("official", "年报原文：封测份额约60%。")],
         )
-        self.assertFalse(insert)
+        self.assertEqual(action, "skip")
         self.assertEqual(idxs, [])
 
     def test_identical_evidence_skipped(self) -> None:
         evidence = "公司为长鑫提供封测。"
-        insert, idxs = decide_quality_conflict(
+        action, idxs = decide_quality_conflict(
             "official",
             evidence,
             [("official", evidence)],
         )
-        self.assertFalse(insert)
+        self.assertEqual(action, "skip")
         self.assertEqual(idxs, [])
+
+    def test_same_rank_different_evidence_merges(self) -> None:
+        action, idxs = decide_quality_conflict(
+            "research_est",
+            "产品已进入阿里、腾讯供应链",
+            [("research_est", "主要客户涵盖阿里云、字节跳动")],
+        )
+        self.assertEqual(action, "merge")
+        self.assertEqual(idxs, [0])
+
+
+class AliasTests(unittest.TestCase):
+    def test_normalize_counterparty_alias(self) -> None:
+        from server.knowledge.supply_chain_extract import normalize_counterparty
+
+        self.assertEqual(normalize_counterparty("阿里"), "阿里云")
+        self.assertEqual(normalize_counterparty("字节"), "字节跳动")
+        self.assertEqual(normalize_counterparty("腾讯"), "腾讯")
 
 
 if __name__ == "__main__":

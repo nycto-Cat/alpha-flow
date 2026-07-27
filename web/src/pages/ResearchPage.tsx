@@ -1766,9 +1766,17 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
   );
 }
 
-type SupplyChainPendingItem = {
-  id: string;
+type SupplyChainEvidence = {
+  fact_id: string;
+  evidence_text: string;
+  source?: string;
+  period?: string | null;
+};
+
+type SupplyChainPendingGroup = {
+  group_id: string;
   symbol: string;
+  name?: string | null;
   direction: string;
   counterparty: string;
   counterparty_symbol?: string | null;
@@ -1779,15 +1787,15 @@ type SupplyChainPendingItem = {
   period?: string | null;
   quality?: string;
   quality_label?: string;
-  evidence_text?: string;
-  source?: string;
-  confidence?: number;
+  fact_ids: string[];
+  evidences: SupplyChainEvidence[];
 };
 
 function SupplyChainPendingTab({ onError }: { onError: (e: string | null) => void }) {
-  const [items, setItems] = useState<SupplyChainPendingItem[]>([]);
+  const [groups, setGroups] = useState<SupplyChainPendingGroup[]>([]);
+  const [metaNote, setMetaNote] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -1795,7 +1803,8 @@ function SupplyChainPendingTab({ onError }: { onError: (e: string | null) => voi
       const res = await fetch("/api/supply-chain/pending?limit=100");
       if (!res.ok) throw new Error(await res.text());
       const data = await res.json();
-      setItems(Array.isArray(data.items) ? data.items : []);
+      setGroups(Array.isArray(data.groups) ? data.groups : []);
+      setMetaNote(typeof data.meta?.note === "string" ? data.meta.note : null);
       onError(null);
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
@@ -1808,21 +1817,21 @@ function SupplyChainPendingTab({ onError }: { onError: (e: string | null) => voi
     void load();
   }, [load]);
 
-  const setStatus = async (id: string, status: "confirmed" | "rejected") => {
-    setBusyId(id);
+  const setGroupStatus = async (g: SupplyChainPendingGroup, status: "confirmed" | "rejected") => {
+    setBusyKey(g.group_id);
     try {
-      const res = await fetch(`/api/supply-chain/${id}/status`, {
+      const res = await fetch("/api/supply-chain/pending/group-status", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status }),
+        body: JSON.stringify({ fact_ids: g.fact_ids, status }),
       });
       if (!res.ok) throw new Error(await res.text());
-      setItems((prev) => prev.filter((x) => x.id !== id));
+      setGroups((prev) => prev.filter((x) => x.group_id !== g.group_id));
       onError(null);
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusyId(null);
+      setBusyKey(null);
     }
   };
 
@@ -1833,62 +1842,82 @@ function SupplyChainPendingTab({ onError }: { onError: (e: string | null) => voi
           <div>
             <p className="text-[13px] font-medium text-ink">供应链待确认</p>
             <p className="text-[11px] text-muted">
-              research_est 进队列；确认后写入 Neo4j SUPPLIES_TO
+              按供货/采购对方聚合 · 多条原文为佐证 · 确认一次写入 Neo4j
             </p>
           </div>
           <Button variant="secondary" onClick={() => void load()} disabled={loading}>
             {loading ? "加载中…" : "刷新"}
           </Button>
         </div>
-        {items.length === 0 ? (
+        {metaNote ? (
+          <p className="border-b border-line px-4 py-2 text-[11px] leading-relaxed text-muted">
+            {metaNote}
+          </p>
+        ) : null}
+        {groups.length === 0 ? (
           <p className="px-4 py-8 text-center text-[12px] text-muted">
-            {loading ? "加载中…" : "暂无 pending 事实"}
+            {loading ? "加载中…" : "暂无待确认关系（研报估算才会进队列）"}
           </p>
         ) : (
           <ul className="divide-y divide-line">
-            {items.map((it) => (
-              <li key={it.id} className="px-4 py-3">
+            {groups.map((g) => (
+              <li key={g.group_id} className="px-4 py-3">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <Link className="font-num text-[13px] text-accent" to={`/stock/${it.symbol}`}>
-                        {it.symbol}
+                      <Link
+                        className="inline-flex items-baseline gap-1.5 text-[13px] text-accent hover:underline"
+                        to={`/stock/${g.symbol}`}
+                      >
+                        <span className="font-num">{g.symbol}</span>
+                        {g.name ? <span className="text-ink">{g.name}</span> : null}
                       </Link>
-                      <Badge tone="warn">{it.quality_label || it.quality || "研报估算"}</Badge>
+                      <Badge tone="warn">{g.quality_label || g.quality || "研报估算"}</Badge>
                       <span className="text-[12px] text-ink">
-                        {it.direction === "consume" ? "采购自" : "供应给"} {it.counterparty}
-                        {it.counterparty_symbol ? (
-                          <span className="ml-1 font-num text-muted">{it.counterparty_symbol}</span>
+                        {g.direction === "consume" ? "采购自" : "供应给"}{" "}
+                        <span className="font-medium">{g.counterparty}</span>
+                        {g.counterparty_symbol ? (
+                          <span className="ml-1 font-num text-muted">{g.counterparty_symbol}</span>
                         ) : null}
                       </span>
-                      <span className="text-[11px] text-muted">{it.relation_type || ""}</span>
-                      {it.period ? <span className="text-[11px] text-muted">{it.period}</span> : null}
+                      <span className="text-[11px] text-muted">{g.relation_type || ""}</span>
+                      <Badge tone="muted">{g.evidences?.length || 0} 条佐证</Badge>
                     </div>
                     <p className="mt-1 text-[11px] text-muted">
-                      占对方 {it.share_of_counterparty || "—"} · 占营收 {it.share_of_revenue || "—"}
-                      {it.business_desc ? ` · ${it.business_desc}` : ""}
+                      占对方 {g.share_of_counterparty || "—"} · 占营收 {g.share_of_revenue || "—"}
+                      {g.business_desc ? ` · ${g.business_desc}` : ""}
                     </p>
-                    <div className="mt-2 rounded border border-line bg-base px-3 py-2">
-                      <p className="text-[10px] text-muted">证据原文</p>
-                      <p className="mt-1 whitespace-pre-wrap text-[12px] text-ink">
-                        {it.evidence_text || "—"}
-                      </p>
-                      {it.source ? (
-                        <p className="mt-1 break-all text-[10px] text-muted">来源：{it.source}</p>
-                      ) : null}
+                    <div className="mt-2 space-y-2">
+                      <p className="text-[10px] text-muted">佐证原文</p>
+                      {(g.evidences || []).map((ev, idx) => (
+                        <div
+                          key={`${ev.fact_id}-${idx}`}
+                          className="rounded border border-line bg-base px-3 py-2"
+                        >
+                          <p className="whitespace-pre-wrap text-[12px] text-ink">
+                            {ev.evidence_text || "—"}
+                          </p>
+                          {ev.source ? (
+                            <p className="mt-1 break-all text-[10px] text-muted">
+                              来源：{ev.source}
+                              {ev.period ? ` · ${ev.period}` : ""}
+                            </p>
+                          ) : null}
+                        </div>
+                      ))}
                     </div>
                   </div>
                   <div className="flex shrink-0 gap-2">
                     <Button
-                      disabled={busyId === it.id}
-                      onClick={() => void setStatus(it.id, "confirmed")}
+                      disabled={busyKey === g.group_id}
+                      onClick={() => void setGroupStatus(g, "confirmed")}
                     >
-                      确认
+                      确认关系
                     </Button>
                     <Button
                       variant="secondary"
-                      disabled={busyId === it.id}
-                      onClick={() => void setStatus(it.id, "rejected")}
+                      disabled={busyKey === g.group_id}
+                      onClick={() => void setGroupStatus(g, "rejected")}
                     >
                       驳回
                     </Button>

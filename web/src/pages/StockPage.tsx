@@ -14,6 +14,7 @@ import {
   DemoDataBanner,
 } from "../components/ui";
 import { CapitalFlowMiniCard } from "../components/CapitalFlowMiniCard";
+import { TagAssignPicker, type TagPickOption } from "../components/TagAssignPicker";
 import { SupplyChainCard } from "./stock/SupplyChainCard";
 import { formatDataAsOf } from "../lib/dataAsOf";
 import { accentAlpha, useThemeTokens } from "../styles/tokens";
@@ -402,6 +403,9 @@ export function StockPage() {
     >;
     note_5m?: string;
   } | null>(null);
+  const [tagOpts, setTagOpts] = useState<TagPickOption[]>([]);
+  const [tagPickerOpen, setTagPickerOpen] = useState(false);
+  const [tagBusy, setTagBusy] = useState(false);
 
   const bareCode = (ov?.symbol || symbol).replace(/\D/g, "").slice(-6).padStart(6, "0");
 
@@ -494,6 +498,17 @@ export function StockPage() {
     }
   }, [symbol]);
 
+  const loadTagOpts = useCallback(async () => {
+    try {
+      const res = await fetch("/api/tags");
+      if (!res.ok) return;
+      const data = await res.json();
+      setTagOpts(Array.isArray(data.items) ? data.items : []);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
   const loadHistMinuteBars = useCallback(async () => {
     const code = (symbol || "").replace(/\D/g, "").slice(-6).padStart(6, "0");
     if (!code) return;
@@ -558,6 +573,10 @@ export function StockPage() {
   }, [loadCoverage]);
 
   useEffect(() => {
+    void loadTagOpts();
+  }, [loadTagOpts]);
+
+  useEffect(() => {
     void loadHistMinuteBars();
   }, [loadHistMinuteBars]);
 
@@ -582,16 +601,17 @@ export function StockPage() {
   const clsBoards = ov?.classification?.boards || [];
   const clsTags = ov?.classification?.tags || [];
 
-  const assignTagHere = async () => {
-    const tag = window.prompt("标签名称（不存在则自动创建）", "")?.trim();
-    if (!tag) return;
+  const assignTagHere = async (tag: string) => {
+    const name = tag.trim();
+    if (!name || !symbol) return;
+    setTagBusy(true);
     try {
       const res = await fetch("/api/tags/assign", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           symbols: [symbol],
-          tag,
+          tag: name,
           reason: "个股全景页手动打标",
           created_by: "user",
         }),
@@ -604,14 +624,19 @@ export function StockPage() {
             `HTTP ${res.status}`,
         );
       }
+      setTagPickerOpen(false);
+      await loadTagOpts();
       await load();
     } catch (e) {
       window.alert(e instanceof Error ? e.message : String(e));
+    } finally {
+      setTagBusy(false);
     }
   };
 
   const removeTagHere = async (tagName: string) => {
     if (!window.confirm(`移除标签「${tagName}」？`)) return;
+    setTagBusy(true);
     try {
       const res = await fetch("/api/tags/remove", {
         method: "POST",
@@ -619,9 +644,12 @@ export function StockPage() {
         body: JSON.stringify({ symbols: [symbol], tag: tagName }),
       });
       if (!res.ok) throw new Error(await res.text());
+      await loadTagOpts();
       await load();
     } catch (e) {
       window.alert(e instanceof Error ? e.message : String(e));
+    } finally {
+      setTagBusy(false);
     }
   };
 
@@ -1128,7 +1156,8 @@ export function StockPage() {
             <button
               type="button"
               className="rounded border border-dashed border-line px-1.5 py-0.5 text-[11px] text-accent hover:border-accent-dim"
-              onClick={() => void assignTagHere()}
+              disabled={tagBusy}
+              onClick={() => setTagPickerOpen(true)}
             >
               + 加标签
             </button>
@@ -1734,6 +1763,19 @@ export function StockPage() {
           </Card>
         </aside>
       </div>
+
+      <TagAssignPicker
+        open={tagPickerOpen}
+        tags={tagOpts}
+        mode="assign"
+        busy={tagBusy}
+        title="添加标签"
+        subtitle={symbol ? `标的 ${symbol}` : undefined}
+        onClose={() => {
+          if (!tagBusy) setTagPickerOpen(false);
+        }}
+        onAssign={(tagName) => void assignTagHere(tagName)}
+      />
     </div>
   );
 }

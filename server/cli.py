@@ -335,11 +335,28 @@ def cmd_start(args: argparse.Namespace) -> int:
         return 1
     print("  alembic / milvus collection / neo4j constraints ready")
 
-    # Ensure web dist exists for production static serve
+    # Ensure web dist is present and not older than web/src (preview serves dist only)
     web_dir = ROOT / "web"
     dist_dir = web_dir / "dist"
-    if not dist_dir.exists() or not any(dist_dir.iterdir()):
-        print("Building web frontend (vite build)...")
+    dist_index = dist_dir / "index.html"
+    src_dir = web_dir / "src"
+
+    def _web_dist_stale() -> bool:
+        if not dist_index.is_file():
+            return True
+        try:
+            dist_mtime = dist_index.stat().st_mtime
+        except OSError:
+            return True
+        if not src_dir.is_dir():
+            return False
+        for path in src_dir.rglob("*"):
+            if path.is_file() and path.stat().st_mtime > dist_mtime:
+                return True
+        return False
+
+    if _web_dist_stale():
+        print("Building web frontend (vite build; dist missing or older than web/src)...")
         npm = "npm.cmd" if IS_WIN else "npm"
         build = subprocess.run(
             [npm, "run", "build"],

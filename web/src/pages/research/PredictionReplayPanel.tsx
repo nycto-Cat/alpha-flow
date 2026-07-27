@@ -271,19 +271,24 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
             </p>
           </div>
           <div className="flex flex-wrap items-end gap-2">
-            <label className="text-[11px] text-muted">
+            <label className="flex items-center gap-1 text-[11px] text-muted">
               起
               <input
-                className="ml-1 rounded border border-line bg-base px-2 py-1 font-num text-[12px] text-ink"
+                type="date"
+                className="rounded border border-line bg-base px-2 py-1 font-num text-[12px] text-ink"
                 value={start}
+                max={end || undefined}
                 onChange={(e) => setStart(e.target.value)}
               />
             </label>
-            <label className="text-[11px] text-muted">
+            <label className="flex items-center gap-1 text-[11px] text-muted">
               止
               <input
-                className="ml-1 rounded border border-line bg-base px-2 py-1 font-num text-[12px] text-ink"
+                type="date"
+                className="rounded border border-line bg-base px-2 py-1 font-num text-[12px] text-ink"
                 value={end}
+                min={start || undefined}
+                max={new Date().toISOString().slice(0, 10)}
                 onChange={(e) => setEnd(e.target.value)}
               />
             </label>
