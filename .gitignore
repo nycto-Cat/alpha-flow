@@ -14,8 +14,10 @@ wheels/
 # Runtime
 data/*.pid
 data/*.meta
-data/logs/*.log
+data/logs/
 !data/logs/.gitkeep
+data/cache/
+data/**/*checkpoint*.json
 
 # Frontend
 web/node_modules/
