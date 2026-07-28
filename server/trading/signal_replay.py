@@ -9,7 +9,7 @@ from datetime import date
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import func, select
 
 from server.market.capital_flow import rank_flow
 from server.market.symbol_sources import normalize_symbol
@@ -32,6 +32,8 @@ MAX_RANGE_DAYS = 365 * 3
 FLOW_WINDOW_DAYS = 5
 COMPOSITE_TOP_N = 20
 FLOW_TOP_N = 20
+PROGRESS_INTERVAL = 5
+DEFAULT_INITIAL_CASH = 1_000_000.0
 
 
 @dataclass
@@ -39,6 +41,8 @@ class SimPosition:
     quantity: int = 0
     cost: float = 0.0
     buys_on_date: dict[str, int] = field(default_factory=dict)
+    entry_date: str | None = None
+    entry_price: float = 0.0
 
 
 @dataclass
@@ -145,6 +149,98 @@ def _sellable(pos: SimPosition, t: date) -> int:
     return max(0, pos.quantity - bought)
 
 
+def _record_lot_skip(skipped: list[dict[str, Any]], sym: str, price: float) -> None:
+    skipped.append(
+        {
+            "symbol": sym,
+            "price": round(float(price), 4),
+            "reason": "lot_unaffordable",
+            "need": round(float(price) * LOT_SIZE, 4),
+        }
+    )
+
+
+def _pool_items_ranked(pool: dict[str, Any]) -> list[str]:
+    """Full candidate pool sorted by score (desc), not truncated."""
+    items = [x for x in (pool.get("items") or []) if isinstance(x, dict)]
+    if items:
+        ranked = sorted(
+            items,
+            key=lambda x: (-float(x.get("score") or 0), str(x.get("symbol") or "")),
+        )
+        return [normalize_symbol(str(x.get("symbol") or "")) for x in ranked if x.get("symbol")]
+    return [normalize_symbol(s) for s in (pool.get("symbols") or [])]
+
+
+def _pool_symbols_ranked(pool: dict[str, Any], top_k: int) -> list[str]:
+    return _pool_items_ranked(pool)[:top_k]
+
+
+def _per_symbol_budget(equity: float, top_k: int, max_position_pct: float) -> float:
+    k = max(1, int(top_k))
+    return min(equity / k, equity * float(max_position_pct) / 100.0)
+
+
+def _lot_cost(price: float) -> float:
+    return float(buy_cash_needed(float(price), LOT_SIZE)["total_debit"])
+
+
+def build_affordable_targets(
+    pool: dict[str, Any],
+    prices: dict[str, float],
+    *,
+    equity: float,
+    top_k: int,
+    max_position_pct: float,
+    price_max: float | None = None,
+) -> tuple[list[str], list[dict[str, Any]], int, dict[str, Any]]:
+    """Select up to top_k affordable symbols from ranked pool (affordability-first)."""
+    k = max(1, int(top_k))
+    budget = _per_symbol_budget(equity, k, max_position_pct)
+    skipped_unaffordable: list[dict[str, Any]] = []
+    targets: list[str] = []
+    filtered_price_max = 0
+
+    for sym in _pool_items_ranked(pool):
+        price = prices.get(sym)
+        if price is None or price <= 0:
+            continue
+        if price_max is not None and float(price) > float(price_max):
+            filtered_price_max += 1
+            continue
+        lot_cost = _lot_cost(price)
+        if lot_cost <= budget + 1e-6:
+            if len(targets) < k:
+                targets.append(sym)
+        else:
+            skipped_unaffordable.append(
+                {
+                    "symbol": sym,
+                    "price": round(float(price), 4),
+                    "lot_cost": round(lot_cost, 4),
+                    "budget": round(budget, 4),
+                }
+            )
+
+    unfilled_slots = k - len(targets)
+    meta = {"filtered_price_max": filtered_price_max}
+    return targets, skipped_unaffordable, unfilled_slots, meta
+
+
+def _trading_days_held(entry: date, t: date, calendar: list[date]) -> int:
+    if t <= entry:
+        return 0
+    return sum(1 for d in calendar if entry < d <= t)
+
+
+def _sell_ret_pct(entry_price: float, qty: int, sell_price: float, sell_fee: float) -> float:
+    buy_cost = float(buy_cash_needed(entry_price, qty)["total_debit"])
+    proceeds = float(sell_cash_proceeds(sell_price, qty)["total_credit"])
+    if buy_cost <= 0:
+        return 0.0
+    return (proceeds - buy_cost) / buy_cost * 100.0
+
+
 def simulate_rebalance(
     portfolio: SimPortfolio,
     *,
@@ -153,9 +249,10 @@ def simulate_rebalance(
     trade_date: date,
     top_k: int,
     max_position_pct: float,
-) -> tuple[SimPortfolio, list[dict[str, Any]], float]:
+) -> tuple[SimPortfolio, list[dict[str, Any]], float, list[dict[str, Any]]]:
     """Mechanical equal-weight rebalance at trade_date close prices."""
     trades: list[dict[str, Any]] = []
+    skipped_buys: list[dict[str, Any]] = []
     sell_amount = 0.0
     k = max(1, int(top_k))
     target_list = [normalize_symbol(s) for s in targets[:k] if s]
@@ -163,7 +260,7 @@ def simulate_rebalance(
 
     equity = _portfolio_equity(portfolio, prices, {})
     if equity <= 0:
-        return portfolio, trades, sell_amount
+        return portfolio, trades, sell_amount, skipped_buys
 
     weight = min(1.0 / k, float(max_position_pct) / 100.0)
     target_mv = equity * weight
@@ -192,6 +289,7 @@ def simulate_rebalance(
                 "price": price,
                 "amount": proceeds["amount"],
                 "fee": round(float(proceeds["commission"]) + float(proceeds["tax"]), 4),
+                "reason": "rebalance",
             }
         )
 
@@ -208,18 +306,23 @@ def simulate_rebalance(
         current_mv = held * price
         need_mv = target_mv - current_mv
         if need_mv < price * LOT_SIZE:
+            if held == 0:
+                _record_lot_skip(skipped_buys, sym, price)
             continue
         budget = min(need_mv, portfolio.cash * 0.98)
         qty = _lot_floor(budget / price)
         if qty <= 0:
+            _record_lot_skip(skipped_buys, sym, price)
             continue
         need = buy_cash_needed(price, qty)
         if need["total_debit"] > portfolio.cash + 1e-6:
             qty = _lot_floor(portfolio.cash * 0.98 / (price * (1 + 0.00025)))
             if qty <= 0:
+                _record_lot_skip(skipped_buys, sym, price)
                 continue
             need = buy_cash_needed(price, qty)
             if need["total_debit"] > portfolio.cash + 1e-6:
+                _record_lot_skip(skipped_buys, sym, price)
                 continue
         portfolio.cash -= float(need["total_debit"])
         prev_qty = pos.quantity
@@ -236,6 +339,7 @@ def simulate_rebalance(
                 "price": price,
                 "amount": need["amount"],
                 "fee": need["commission"],
+                "reason": "rebalance",
             }
         )
 
@@ -269,12 +373,185 @@ def simulate_rebalance(
                 "amount": proceeds["amount"],
                 "fee": round(float(proceeds["commission"]) + float(proceeds["tax"]), 4),
                 "source": "trim",
+                "reason": "rebalance",
             }
         )
         if pos.quantity <= 0:
             portfolio.positions.pop(sym, None)
 
-    return portfolio, trades, sell_amount
+    return portfolio, trades, sell_amount, skipped_buys
+
+
+def simulate_rule_based(
+    portfolio: SimPortfolio,
+    *,
+    targets: list[str],
+    prices: dict[str, float],
+    trade_date: date,
+    calendar: list[date],
+    top_k: int,
+    max_position_pct: float,
+    hold_days_max: int,
+    take_profit_pct: float,
+    stop_loss_pct: float,
+    max_entries_per_day: int,
+) -> tuple[SimPortfolio, list[dict[str, Any]], float, list[dict[str, Any]]]:
+    """Rule-based short-term exits then limited new entries (as-of close on trade_date)."""
+    trades: list[dict[str, Any]] = []
+    skipped_buys: list[dict[str, Any]] = []
+    sell_amount = 0.0
+    k = max(1, int(top_k))
+
+    # a) Exit checks before entries
+    for sym, pos in list(portfolio.positions.items()):
+        if pos.quantity <= 0:
+            continue
+        price = prices.get(sym)
+        if price is None or price <= 0:
+            continue
+        qty = _lot_floor(_sellable(pos, trade_date))
+        if qty <= 0:
+            continue
+        entry_price = float(pos.entry_price or pos.cost or 0.0)
+        if entry_price <= 0:
+            continue
+        entry_d = date.fromisoformat(pos.entry_date) if pos.entry_date else trade_date
+        ret = (price - entry_price) / entry_price * 100.0
+        reason: str | None = None
+        if ret >= float(take_profit_pct):
+            reason = "take_profit"
+        elif ret <= -float(stop_loss_pct):
+            reason = "stop_loss"
+        elif _trading_days_held(entry_d, trade_date, calendar) >= int(hold_days_max):
+            reason = "expired"
+        if reason is None:
+            continue
+        proceeds = sell_cash_proceeds(price, qty)
+        sell_fee = round(float(proceeds["commission"]) + float(proceeds["tax"]), 4)
+        ret_pct = _sell_ret_pct(entry_price, qty, price, sell_fee)
+        hold_days = _trading_days_held(entry_d, trade_date, calendar)
+        portfolio.cash += float(proceeds["total_credit"])
+        sell_amount += float(proceeds["amount"])
+        pos.quantity -= qty
+        if pos.quantity <= 0:
+            portfolio.positions.pop(sym, None)
+        trades.append(
+            {
+                "side": "sell",
+                "symbol": sym,
+                "quantity": qty,
+                "price": price,
+                "amount": proceeds["amount"],
+                "fee": sell_fee,
+                "reason": reason,
+                "entry_price": round(entry_price, 4),
+                "entry_date": entry_d.isoformat(),
+                "ret_pct": round(ret_pct, 4),
+                "hold_days": hold_days,
+            }
+        )
+
+    # b) New entries from ranked pool (not already held)
+    held = {s for s, p in portfolio.positions.items() if p.quantity > 0}
+    candidates = [normalize_symbol(s) for s in targets if normalize_symbol(s) not in held]
+    entries_made = 0
+    equity = _portfolio_equity(portfolio, prices, {})
+    if equity <= 0:
+        return portfolio, trades, sell_amount, skipped_buys
+
+    weight = min(1.0 / k, float(max_position_pct) / 100.0)
+    target_mv = equity * weight
+
+    for sym in candidates:
+        if entries_made >= int(max_entries_per_day):
+            break
+        price = prices.get(sym)
+        if price is None or price <= 0:
+            continue
+        if target_mv < price * LOT_SIZE:
+            _record_lot_skip(skipped_buys, sym, price)
+            continue
+        budget = min(target_mv, portfolio.cash * 0.98)
+        qty = _lot_floor(budget / price)
+        if qty <= 0:
+            _record_lot_skip(skipped_buys, sym, price)
+            continue
+        need = buy_cash_needed(price, qty)
+        if need["total_debit"] > portfolio.cash + 1e-6:
+            qty = _lot_floor(portfolio.cash * 0.98 / (price * (1 + 0.00025)))
+            if qty <= 0:
+                _record_lot_skip(skipped_buys, sym, price)
+                continue
+            need = buy_cash_needed(price, qty)
+            if need["total_debit"] > portfolio.cash + 1e-6:
+                _record_lot_skip(skipped_buys, sym, price)
+                continue
+        portfolio.cash -= float(need["total_debit"])
+        pos = SimPosition()
+        pos.quantity = qty
+        pos.cost = price
+        pos.entry_date = trade_date.isoformat()
+        pos.entry_price = price
+        day_key = trade_date.isoformat()
+        pos.buys_on_date[day_key] = qty
+        portfolio.positions[sym] = pos
+        entries_made += 1
+        trades.append(
+            {
+                "side": "buy",
+                "symbol": sym,
+                "quantity": qty,
+                "price": price,
+                "amount": need["amount"],
+                "fee": need["commission"],
+                "reason": "entry",
+                "entry_price": round(price, 4),
+                "entry_date": trade_date.isoformat(),
+            }
+        )
+
+    return portfolio, trades, sell_amount, skipped_buys
+
+
+def compute_trade_stats(
+    daily: list[dict[str, Any]],
+    *,
+    initial_cash: float,
+) -> dict[str, Any]:
+    closed: list[dict[str, Any]] = []
+    total_fees = 0.0
+    exit_reason_dist: dict[str, int] = {}
+
+    for row in daily:
+        for tr in row.get("trades") or []:
+            total_fees += float(tr.get("fee") or 0)
+            if tr.get("side") == "sell" and tr.get("ret_pct") is not None:
+                closed.append(tr)
+                reason = str(tr.get("reason") or "unknown")
+                exit_reason_dist[reason] = exit_reason_dist.get(reason, 0) + 1
+
+    closed_trades = len(closed)
+    wins = [float(c["ret_pct"]) for c in closed if float(c["ret_pct"]) > 0]
+    losses = [float(c["ret_pct"]) for c in closed if float(c["ret_pct"]) <= 0]
+    win_rate = len(wins) / closed_trades if closed_trades else 0.0
+    avg_win = sum(wins) / len(wins) if wins else 0.0
+    avg_loss = sum(losses) / len(losses) if losses else 0.0
+    expectancy = win_rate * avg_win + (1.0 - win_rate) * avg_loss if closed_trades else 0.0
+    hold_vals = [float(c.get("hold_days") or 0) for c in closed]
+    avg_hold = sum(hold_vals) / len(hold_vals) if hold_vals else 0.0
+    fee_ratio = total_fees / initial_cash * 100.0 if initial_cash > 0 else 0.0
+
+    return {
+        "closed_trades": closed_trades,
+        "win_rate": round(win_rate, 6),
+        "avg_win": round(avg_win, 6),
+        "avg_loss": round(avg_loss, 6),
+        "expectancy_pct": round(expectancy, 6),
+        "avg_hold_days": round(avg_hold, 4),
+        "fee_ratio_pct": round(fee_ratio, 6),
+        "exit_reason_dist": exit_reason_dist,
+        "sample_too_small": closed_trades < 5,
+    }
 
 
 def summarize_replay(
@@ -352,8 +629,14 @@ async def run_signal_replay(
     end: date,
     top_k: int = 4,
     max_position_pct: float = 40.0,
-    initial_cash: float = 10000.0,
+    initial_cash: float = DEFAULT_INITIAL_CASH,
     universe: str = "CSI300",
+    exit_mode: str = "rebalance",
+    hold_days_max: int = 3,
+    take_profit_pct: float = 5.0,
+    stop_loss_pct: float = 2.5,
+    max_entries_per_day: int = 2,
+    price_max: float | None = None,
     run_id: str | None = None,
     persist: bool = True,
 ) -> dict[str, Any]:
@@ -374,13 +657,15 @@ async def run_signal_replay(
 
     bench_symbol = normalize_symbol(HS300_SYMBOL)
     bench_base: float | None = None
+    total_days = len(calendar)
+    last_flushed = 0
 
-    for t in calendar:
+    for idx, t in enumerate(calendar, start=1):
         needed = {bench_symbol} | set(portfolio.positions.keys())
         bundle = await build_market_bundle_asof(t, universe=universe, calendar=calendar)
         pool = build_candidate_pool(bundle)
-        pool_symbols = [normalize_symbol(s) for s in (pool.get("symbols") or [])]
-        needed |= set(pool_symbols[: max(1, int(top_k))])
+        ranked_syms = _pool_items_ranked(pool)
+        needed |= set(ranked_syms) | set(portfolio.positions.keys())
 
         day_closes = await _load_closes(needed, {t})
         for sym, by_d in day_closes.items():
@@ -392,15 +677,39 @@ async def run_signal_replay(
             if px is not None and px > 0:
                 prices[sym] = px
 
-        targets = pool_symbols
-        portfolio, trades, sell_amount = simulate_rebalance(
-            portfolio,
-            targets=targets,
-            prices=prices,
-            trade_date=t,
+        pre_equity = _portfolio_equity(portfolio, prices, last_close)
+        pool_symbols, skipped_unaffordable, unfilled_slots, day_meta = build_affordable_targets(
+            pool,
+            prices,
+            equity=pre_equity,
             top_k=top_k,
             max_position_pct=max_position_pct,
+            price_max=price_max,
         )
+
+        if exit_mode == "rule_based":
+            portfolio, trades, sell_amount, skipped_buys = simulate_rule_based(
+                portfolio,
+                targets=pool_symbols,
+                prices=prices,
+                trade_date=t,
+                calendar=calendar,
+                top_k=top_k,
+                max_position_pct=max_position_pct,
+                hold_days_max=hold_days_max,
+                take_profit_pct=take_profit_pct,
+                stop_loss_pct=stop_loss_pct,
+                max_entries_per_day=max_entries_per_day,
+            )
+        else:
+            portfolio, trades, sell_amount, skipped_buys = simulate_rebalance(
+                portfolio,
+                targets=pool_symbols,
+                prices=prices,
+                trade_date=t,
+                top_k=top_k,
+                max_position_pct=max_position_pct,
+            )
 
         equity = _portfolio_equity(portfolio, prices, last_close)
         positions_out = []
@@ -414,6 +723,8 @@ async def run_signal_replay(
                     "quantity": pos.quantity,
                     "cost": round(pos.cost, 4),
                     "close": close_px,
+                    "entry_date": pos.entry_date,
+                    "entry_price": round(pos.entry_price, 4) if pos.entry_price else None,
                 }
             )
 
@@ -424,6 +735,10 @@ async def run_signal_replay(
                 "cash": round(portfolio.cash, 4),
                 "positions": positions_out,
                 "trades": trades,
+                "skipped_buys": skipped_buys,
+                "skipped_unaffordable": skipped_unaffordable,
+                "unfilled_slots": unfilled_slots,
+                "meta": day_meta,
                 "pool": pool_symbols,
                 "sell_amount": round(sell_amount, 4),
             }
@@ -436,7 +751,22 @@ async def run_signal_replay(
             bench_eq = initial_cash * (bpx / bench_base) if bench_base else initial_cash
             bench_rows.append({"trade_date": t.isoformat(), "equity": round(bench_eq, 4), "close": bpx})
 
+        if run_id and persist and (
+            idx == 1 or idx == total_days or idx % PROGRESS_INTERVAL == 0
+        ):
+            batch = daily_rows[last_flushed:]
+            await checkpoint_run(
+                run_id,
+                batch,
+                done=idx,
+                total=total_days,
+                current_date=t,
+            )
+            last_flushed = len(daily_rows)
+
     summary = summarize_replay(daily_rows, initial_cash=initial_cash, bench_daily=bench_rows)
+    if exit_mode == "rule_based":
+        summary["trade_stats"] = compute_trade_stats(daily_rows, initial_cash=initial_cash)
     rid = run_id or uuid4().hex
     result = {
         "id": rid,
@@ -449,6 +779,12 @@ async def run_signal_replay(
             "max_position_pct": float(max_position_pct),
             "initial_cash": float(initial_cash),
             "universe": universe,
+            "exit_mode": exit_mode,
+            "hold_days_max": int(hold_days_max),
+            "take_profit_pct": float(take_profit_pct),
+            "stop_loss_pct": float(stop_loss_pct),
+            "max_entries_per_day": int(max_entries_per_day),
+            "price_max": float(price_max) if price_max is not None else None,
         },
         "status": "done",
         "summary": summary,
@@ -457,12 +793,45 @@ async def run_signal_replay(
         "n_daily": len(daily_rows),
     }
     if persist:
-        await persist_signal_replay(result)
+        remaining = daily_rows[last_flushed:]
+        await persist_signal_replay(result, daily_slice=remaining)
     return result
 
 
-async def persist_signal_replay(result: dict[str, Any]) -> str:
+def _daily_model(run_id: str, row_d: dict[str, Any]) -> SignalReplayDaily:
+    td = date.fromisoformat(str(row_d["trade_date"])[:10])
+    return SignalReplayDaily(
+        run_id=run_id,
+        trade_date=td,
+        equity=float(row_d["equity"]),
+        cash=float(row_d["cash"]),
+        positions=list(row_d.get("positions") or []),
+        trades=list(row_d.get("trades") or []),
+        skipped_buys=list(row_d.get("skipped_buys") or []),
+        skipped_unaffordable=list(row_d.get("skipped_unaffordable") or []),
+        unfilled_slots=int(row_d.get("unfilled_slots") or 0),
+        meta=dict(row_d.get("meta") or {}),
+        pool=list(row_d.get("pool") or []),
+    )
+
+
+async def upsert_signal_replay_daily(run_id: str, rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
+    factory = get_session_factory()
+    async with factory() as db:
+        for row_d in rows:
+            await db.merge(_daily_model(run_id, row_d))
+        await db.commit()
+
+
+async def persist_signal_replay(
+    result: dict[str, Any],
+    *,
+    daily_slice: list[dict[str, Any]] | None = None,
+) -> str:
     run_id = str(result["id"])
+    rows = daily_slice if daily_slice is not None else list(result.get("daily") or [])
     factory = get_session_factory()
     async with factory() as db:
         row = await db.get(SignalReplayRun, run_id)
@@ -479,20 +848,8 @@ async def persist_signal_replay(result: dict[str, Any]) -> str:
             row.params = dict(result.get("params") or {})
             row.status = str(result.get("status") or "done")
             row.summary = dict(result.get("summary") or {})
-        await db.execute(delete(SignalReplayDaily).where(SignalReplayDaily.run_id == run_id))
-        for row_d in result.get("daily") or []:
-            td = date.fromisoformat(str(row_d["trade_date"])[:10])
-            db.add(
-                SignalReplayDaily(
-                    run_id=run_id,
-                    trade_date=td,
-                    equity=float(row_d["equity"]),
-                    cash=float(row_d["cash"]),
-                    positions=list(row_d.get("positions") or []),
-                    trades=list(row_d.get("trades") or []),
-                    pool=list(row_d.get("pool") or []),
-                )
-            )
+        for row_d in rows:
+            await db.merge(_daily_model(run_id, row_d))
         await db.commit()
     return run_id
 
@@ -522,6 +879,55 @@ async def finish_run(run_id: str, *, status: str, summary: dict[str, Any]) -> No
         await db.commit()
 
 
+async def update_progress(
+    run_id: str,
+    *,
+    done: int,
+    total: int,
+    current_date: date,
+) -> None:
+    """Lightweight in-run progress for polling UI (does not touch daily rows)."""
+    factory = get_session_factory()
+    async with factory() as db:
+        row = await db.get(SignalReplayRun, run_id)
+        if row is None or row.status != "running":
+            return
+        summary = dict(row.summary or {})
+        summary["progress"] = {
+            "done": int(done),
+            "total": int(total),
+            "current_date": current_date.isoformat(),
+        }
+        row.summary = summary
+        await db.commit()
+
+
+async def checkpoint_run(
+    run_id: str,
+    daily_batch: list[dict[str, Any]],
+    *,
+    done: int,
+    total: int,
+    current_date: date,
+) -> None:
+    """Incremental daily upsert + progress (single commit for polling UI)."""
+    factory = get_session_factory()
+    async with factory() as db:
+        row = await db.get(SignalReplayRun, run_id)
+        if row is None or row.status != "running":
+            return
+        for row_d in daily_batch:
+            await db.merge(_daily_model(run_id, row_d))
+        summary = dict(row.summary or {})
+        summary["progress"] = {
+            "done": int(done),
+            "total": int(total),
+            "current_date": current_date.isoformat(),
+        }
+        row.summary = summary
+        await db.commit()
+
+
 async def execute_run_background(
     run_id: str,
     *,
@@ -531,6 +937,12 @@ async def execute_run_background(
     max_position_pct: float,
     initial_cash: float,
     universe: str,
+    exit_mode: str = "rebalance",
+    hold_days_max: int = 3,
+    take_profit_pct: float = 5.0,
+    stop_loss_pct: float = 2.5,
+    max_entries_per_day: int = 2,
+    price_max: float | None = None,
 ) -> None:
     try:
         result = await run_signal_replay(
@@ -540,6 +952,12 @@ async def execute_run_background(
             max_position_pct=max_position_pct,
             initial_cash=initial_cash,
             universe=universe,
+            exit_mode=exit_mode,
+            hold_days_max=hold_days_max,
+            take_profit_pct=take_profit_pct,
+            stop_loss_pct=stop_loss_pct,
+            max_entries_per_day=max_entries_per_day,
+            price_max=price_max,
             run_id=run_id,
             persist=True,
         )
@@ -566,6 +984,10 @@ def _daily_dict(row: SignalReplayDaily) -> dict[str, Any]:
         "cash": row.cash,
         "positions": list(row.positions or []),
         "trades": list(row.trades or []),
+        "skipped_buys": list(row.skipped_buys or []),
+        "skipped_unaffordable": list(row.skipped_unaffordable or []),
+        "unfilled_slots": int(row.unfilled_slots or 0),
+        "meta": dict(row.meta or {}),
         "pool": list(row.pool or []),
     }
 
@@ -576,7 +998,7 @@ async def list_signal_replay_runs(
     page_size: int = 20,
 ) -> dict[str, Any]:
     factory = get_session_factory()
-    lim = min(max(int(page_size or 20), 1), 50)
+    lim = min(max(int(page_size or 20), 1), 100)
     pg = max(int(page or 1), 1)
     off = (pg - 1) * lim
     async with factory() as db:
@@ -604,7 +1026,7 @@ async def get_signal_replay_run(
     page_size: int = 20,
 ) -> dict[str, Any] | None:
     factory = get_session_factory()
-    lim = min(max(int(page_size or 20), 1), 50)
+    lim = min(max(int(page_size or 20), 1), 100)
     pg = max(int(page or 1), 1)
     off = (pg - 1) * lim
     async with factory() as db:
@@ -656,7 +1078,7 @@ async def _equity_series(run_id: str) -> dict[str, Any]:
                 .order_by(SignalReplayDaily.trade_date.asc())
             )
         ).all()
-    initial = float(params.get("initial_cash") or 10000.0)
+    initial = float(params.get("initial_cash") or DEFAULT_INITIAL_CASH)
     equity_series = [{"trade_date": r[0].isoformat(), "equity": float(r[1])} for r in rows]
     bench_series: list[dict[str, Any]] = []
     if rows:

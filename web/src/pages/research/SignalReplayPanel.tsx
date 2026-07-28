@@ -1,11 +1,25 @@
 /**
  * Signal-layer mechanical replay (candidate pool as-of + equal-weight TopK, no LLM).
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactECharts from "echarts-for-react";
 import { Pagination, readStoredPageSize } from "../../components/Pagination";
 import { Badge, Button, Card } from "../../components/ui";
 import { useThemeTokens } from "../../styles/tokens";
+
+type ExitMode = "rebalance" | "rule_based";
+
+type TradeStats = {
+  closed_trades?: number;
+  win_rate?: number;
+  avg_win?: number;
+  avg_loss?: number;
+  expectancy_pct?: number;
+  avg_hold_days?: number;
+  fee_ratio_pct?: number;
+  exit_reason_dist?: Record<string, number>;
+  sample_too_small?: boolean;
+};
 
 type SignalRun = {
   id: string;
@@ -17,6 +31,12 @@ type SignalRun = {
     initial_cash?: number;
     max_position_pct?: number;
     universe?: string;
+    exit_mode?: ExitMode;
+    hold_days_max?: number;
+    take_profit_pct?: number;
+    stop_loss_pct?: number;
+    max_entries_per_day?: number;
+    price_max?: number | null;
   };
   status?: string;
   summary?: {
@@ -29,6 +49,12 @@ type SignalRun = {
     turnover?: number;
     n_days?: number;
     error?: string;
+    trade_stats?: TradeStats;
+    progress?: {
+      done: number;
+      total: number;
+      current_date?: string;
+    };
   };
   equity_series?: { trade_date: string; equity: number }[];
   benchmark_series?: { trade_date: string; equity: number }[];
@@ -49,13 +75,50 @@ type SignalDaily = {
     price: number;
     amount?: number;
     fee?: number;
+    reason?: string;
+    entry_price?: number;
+    entry_date?: string;
+    ret_pct?: number;
+    hold_days?: number;
   }[];
+  skipped_buys?: {
+    symbol: string;
+    price: number;
+    reason: string;
+    need: number;
+  }[];
+  skipped_unaffordable?: {
+    symbol: string;
+    price: number;
+    lot_cost: number;
+    budget: number;
+  }[];
+  unfilled_slots?: number;
+  meta?: { filtered_price_max?: number };
   pool?: string[];
 };
 
 function pct(v: number | null | undefined): string {
   if (v == null || Number.isNaN(v)) return "—";
   return `${(v * 100).toFixed(2)}%`;
+}
+
+function pctNum(v: number | null | undefined): string {
+  if (v == null || Number.isNaN(v)) return "—";
+  return `${v.toFixed(2)}%`;
+}
+
+function tradeReasonBadge(reason?: string): { label: string; tone: "fresh" | "down" | "muted" } | null {
+  switch (reason) {
+    case "take_profit":
+      return { label: "止盈", tone: "fresh" };
+    case "stop_loss":
+      return { label: "止损", tone: "down" };
+    case "expired":
+      return { label: "到期", tone: "muted" };
+    default:
+      return null;
+  }
 }
 
 export function SignalReplayPanel({ onError }: { onError: (e: string | null) => void }) {
@@ -69,11 +132,24 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
   const [start, setStart] = useState("2025-10-01");
   const [end, setEnd] = useState("2026-07-24");
   const [topK, setTopK] = useState(4);
-  const [initialCash, setInitialCash] = useState(10000);
+  const [initialCash, setInitialCash] = useState(1_000_000);
+  const [exitMode, setExitMode] = useState<ExitMode>("rebalance");
+  const [holdDaysMax, setHoldDaysMax] = useState(3);
+  const [takeProfitPct, setTakeProfitPct] = useState(5);
+  const [stopLossPct, setStopLossPct] = useState(2.5);
+  const [maxEntriesPerDay, setMaxEntriesPerDay] = useState(2);
+  const [priceMax, setPriceMax] = useState<string>("");
   const [runningId, setRunningId] = useState<string | null>(null);
+  const [runProgress, setRunProgress] = useState<{
+    done: number;
+    total: number;
+    current_date?: string;
+  } | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [dailyPage, setDailyPage] = useState(1);
   const [dailyPageSize, setDailyPageSize] = useState(() => readStoredPageSize(20));
+  const selectedIdRef = useRef<string | null>(null);
+  selectedIdRef.current = selected?.id ?? null;
 
   const loadList = useCallback(async () => {
     setLoading(true);
@@ -120,10 +196,27 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
           const res = await fetch(`/api/research/signal-replay/${encodeURIComponent(runningId)}`);
           if (!res.ok) return;
           const data = (await res.json()) as SignalRun;
+          const prog = data.summary?.progress;
+          if (prog && prog.total > 0) {
+            setRunProgress(prog);
+            setRuns((prev) =>
+              prev.map((r) =>
+                r.id === runningId
+                  ? { ...r, status: data.status, summary: { ...r.summary, progress: prog } }
+                  : r,
+              ),
+            );
+          }
+          if (selectedIdRef.current === runningId) {
+            await openRun(runningId);
+          }
           if (data.status === "done" || data.status === "failed") {
             setRunningId(null);
+            setRunProgress(null);
             await loadList();
-            await openRun(runningId);
+            if (selectedIdRef.current === runningId) {
+              await openRun(runningId);
+            }
           }
         } catch {
           /* ignore poll errors */
@@ -143,6 +236,12 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
           end,
           top_k: topK,
           initial_cash: initialCash,
+          exit_mode: exitMode,
+          hold_days_max: holdDaysMax,
+          take_profit_pct: takeProfitPct,
+          stop_loss_pct: stopLossPct,
+          max_entries_per_day: maxEntriesPerDay,
+          ...(priceMax.trim() ? { price_max: Number(priceMax) } : {}),
         }),
       });
       if (!res.ok) throw new Error(await res.text());
@@ -150,6 +249,7 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
       const rid = String(data.run_id || "");
       if (!rid) throw new Error("missing run_id");
       setRunningId(rid);
+      setRunProgress(null);
       await loadList();
       onError(null);
     } catch (e) {
@@ -213,6 +313,28 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
   }, [selected, tokens]);
 
   const summary = selected?.summary;
+  const detailProgress =
+    selected?.status === "running"
+      ? selected.summary?.progress || runProgress
+      : null;
+  const progressPct =
+    detailProgress && detailProgress.total > 0
+      ? Math.min(100, Math.round((detailProgress.done / detailProgress.total) * 100))
+      : runProgress && runProgress.total > 0
+        ? Math.min(100, Math.round((runProgress.done / runProgress.total) * 100))
+        : 0;
+  const dailyRows =
+    selected?.daily?.length ? selected.daily : selected?.recent_daily || [];
+  const showDailySection =
+    Boolean(selected?.status === "running" || dailyRows.length > 0);
+  const showEquityChart = (selected?.equity_series?.length || 0) >= 1;
+  const tradeStats = summary?.trade_stats;
+  const payoffRatio =
+    tradeStats?.avg_win != null &&
+    tradeStats?.avg_loss != null &&
+    tradeStats.avg_loss < 0
+      ? tradeStats.avg_win / Math.abs(tradeStats.avg_loss)
+      : null;
 
   return (
     <div className="space-y-4 rounded-[8px] border border-line bg-panel/40 p-4">
@@ -220,6 +342,7 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
         <h3 className="text-[14px] font-medium text-ink">信号层回放</h3>
         <p className="mt-1 text-[12px] text-muted">
           候选池 as-of 逐日重建（composite ∩ 非流出 ∩ 无背离）+ 等权 TopK 机械交易，无 LLM。
+          默认 universe 为 CSI300（蓝筹池高价股密度大）；小本金（1–10 万）建议配合股价上限或更宽股票池使用。
         </p>
       </div>
 
@@ -253,21 +376,133 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
             className="ml-1 w-16 rounded border border-line bg-elevated px-2 py-1 font-num text-ink"
           />
         </label>
+        <div className="flex flex-col gap-0.5">
+          <label className="text-[12px] text-muted">
+            初始资金
+            <input
+              type="number"
+              min={1000}
+              step={10000}
+              value={initialCash}
+              onChange={(e) => setInitialCash(Number(e.target.value))}
+              className="ml-1 w-28 rounded border border-line bg-elevated px-2 py-1 font-num text-ink"
+            />
+          </label>
+          <p className="text-[11px] leading-snug text-muted">
+            入场按评分向下遍历，优先选可负担标的（单票预算=资金/top_k）；买不起的高分股让位给后续可买股票
+          </p>
+        </div>
         <label className="text-[12px] text-muted">
-          初始资金
+          股价上限
           <input
             type="number"
-            min={1000}
-            step={1000}
-            value={initialCash}
-            onChange={(e) => setInitialCash(Number(e.target.value))}
-            className="ml-1 w-24 rounded border border-line bg-elevated px-2 py-1 font-num text-ink"
+            min={0.01}
+            step={1}
+            placeholder="不限"
+            value={priceMax}
+            onChange={(e) => setPriceMax(e.target.value)}
+            className="ml-1 w-20 rounded border border-line bg-elevated px-2 py-1 font-num text-ink"
           />
+          <span className="ml-1 text-[11px]">元/股，留空不限</span>
+        </label>
+        {initialCash <= 100_000 ? (
+          <p className="w-full text-[11px] text-muted">小本金（如 1 万）可填 25 过滤高价股</p>
+        ) : null}
+        <label className="text-[12px] text-muted">
+          退出模式
+          <select
+            value={exitMode}
+            onChange={(e) => setExitMode(e.target.value as ExitMode)}
+            className="ml-1 rounded border border-line bg-elevated px-2 py-1 text-ink"
+          >
+            <option value="rebalance">每日再平衡</option>
+            <option value="rule_based">短线规则</option>
+          </select>
         </label>
         <Button size="sm" disabled={Boolean(runningId)} onClick={() => void kickOff()}>
           {runningId ? "运行中…" : "启动回放"}
         </Button>
       </div>
+
+      {exitMode === "rule_based" ? (
+        <div className="flex flex-wrap items-end gap-3 rounded-[8px] border border-line bg-panel/60 px-3 py-2">
+          <label className="text-[12px] text-muted">
+            止盈%
+            <input
+              type="number"
+              min={0.1}
+              step={0.5}
+              value={takeProfitPct}
+              onChange={(e) => setTakeProfitPct(Number(e.target.value))}
+              className="ml-1 w-16 rounded border border-line bg-elevated px-2 py-1 font-num text-ink"
+            />
+          </label>
+          <label className="text-[12px] text-muted">
+            止损%
+            <input
+              type="number"
+              min={0.1}
+              step={0.5}
+              value={stopLossPct}
+              onChange={(e) => setStopLossPct(Number(e.target.value))}
+              className="ml-1 w-16 rounded border border-line bg-elevated px-2 py-1 font-num text-ink"
+            />
+          </label>
+          <label className="text-[12px] text-muted">
+            持有上限(日)
+            <input
+              type="number"
+              min={1}
+              max={60}
+              value={holdDaysMax}
+              onChange={(e) => setHoldDaysMax(Number(e.target.value))}
+              className="ml-1 w-16 rounded border border-line bg-elevated px-2 py-1 font-num text-ink"
+            />
+          </label>
+          <label className="text-[12px] text-muted">
+            日开仓上限
+            <input
+              type="number"
+              min={1}
+              max={20}
+              value={maxEntriesPerDay}
+              onChange={(e) => setMaxEntriesPerDay(Number(e.target.value))}
+              className="ml-1 w-16 rounded border border-line bg-elevated px-2 py-1 font-num text-ink"
+            />
+          </label>
+        </div>
+      ) : null}
+
+      {runningId ? (
+        <div className="rounded-[8px] border border-line bg-panel px-3 py-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+            <span className="text-ink">
+              {runProgress
+                ? `回放进度：第 ${runProgress.done}/${runProgress.total} 天`
+                : "回放启动中…"}
+            </span>
+            {runProgress?.current_date ? (
+              <span className="font-num text-muted">{runProgress.current_date}</span>
+            ) : null}
+          </div>
+          <div
+            className="mt-2 h-2 overflow-hidden rounded-full bg-elevated"
+            role="progressbar"
+            aria-valuenow={runProgress?.done ?? 0}
+            aria-valuemin={0}
+            aria-valuemax={runProgress?.total ?? 100}
+            aria-label="信号层回放进度"
+          >
+            <div
+              className="h-full rounded-full bg-accent transition-[width] duration-300"
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+          {runProgress ? (
+            <p className="mt-1 font-num text-[11px] text-muted">{progressPct}%</p>
+          ) : null}
+        </div>
+      ) : null}
 
       <Card className="p-3">
         <div className="mb-2 flex items-center justify-between">
@@ -297,7 +532,9 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                         r.status === "done" ? "fresh" : r.status === "failed" ? "down" : "muted"
                       }
                     >
-                      {r.status || "—"}
+                      {r.status === "running" && r.summary?.progress
+                        ? `${r.summary.progress.done}/${r.summary.progress.total}`
+                        : r.status || "—"}
                     </Badge>
                   </td>
                   <td className="py-1.5 pr-2 text-right font-num">
@@ -350,13 +587,50 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
       {selected ? (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-2">
-            <Badge tone={selected.status === "done" ? "fresh" : "muted"}>
-              {selected.status}
+            <Badge
+              tone={
+                selected.status === "done"
+                  ? "fresh"
+                  : selected.status === "failed"
+                    ? "down"
+                    : "muted"
+              }
+            >
+              {selected.status === "running" && detailProgress
+                ? `running ${detailProgress.done}/${detailProgress.total}`
+                : selected.status}
             </Badge>
             <span className="text-[12px] text-muted font-num">
               {selected.params?.start} — {selected.params?.end}
             </span>
           </div>
+
+          {selected.status === "running" && detailProgress ? (
+            <div className="rounded-[8px] border border-line bg-panel px-3 py-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                <span className="text-ink">
+                  回放进度：第 {detailProgress.done}/{detailProgress.total} 天
+                </span>
+                {detailProgress.current_date ? (
+                  <span className="font-num text-muted">{detailProgress.current_date}</span>
+                ) : null}
+              </div>
+              <div
+                className="mt-2 h-2 overflow-hidden rounded-full bg-elevated"
+                role="progressbar"
+                aria-valuenow={detailProgress.done}
+                aria-valuemin={0}
+                aria-valuemax={detailProgress.total}
+                aria-label="信号层回放进度"
+              >
+                <div
+                  className="h-full rounded-full bg-accent transition-[width] duration-300"
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+              <p className="mt-1 font-num text-[11px] text-muted">{progressPct}% · 以下为已写入部分结果</p>
+            </div>
+          ) : null}
 
           {selected.status === "failed" && selected.summary?.error ? (
             <p className="rounded border border-down/30 bg-down/10 px-3 py-2 text-[12px] text-down">
@@ -382,16 +656,58 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
             </div>
           ) : null}
 
-          {(selected.equity_series?.length || 0) > 1 ? (
+          {selected.params?.exit_mode === "rule_based" && tradeStats && selected.status === "done" ? (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-[13px] font-medium text-ink">每笔交易统计</p>
+                {tradeStats.sample_too_small ? (
+                  <Badge tone="warn">样本过少（&lt;5笔）</Badge>
+                ) : null}
+              </div>
+              <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                {[
+                  ["已平仓", String(tradeStats.closed_trades ?? 0)],
+                  ["胜率", pct(tradeStats.win_rate)],
+                  ["期望值", pctNum(tradeStats.expectancy_pct)],
+                  ["盈亏比", payoffRatio != null ? payoffRatio.toFixed(2) : "—"],
+                  ["均持有(日)", tradeStats.avg_hold_days?.toFixed(1) ?? "—"],
+                  ["费用占比", pctNum(tradeStats.fee_ratio_pct)],
+                ].map(([label, val]) => (
+                  <article key={label} className="rounded-[8px] border border-line bg-panel px-3 py-2">
+                    <p className="text-[11px] text-muted">{label}</p>
+                    <p className="font-num mt-1 text-[18px] text-ink">{val}</p>
+                  </article>
+                ))}
+              </div>
+              {tradeStats.exit_reason_dist ? (
+                <p className="text-[12px] text-muted">
+                  退出分布：
+                  {Object.entries(tradeStats.exit_reason_dist)
+                    .map(([k, n]) => `${k} ${n}`)
+                    .join(" · ") || "—"}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+
+          {showEquityChart ? (
             <Card className="p-3">
-              <p className="mb-2 text-[13px] font-medium text-ink">净值曲线 vs 沪深300</p>
+              <p className="mb-2 text-[13px] font-medium text-ink">
+                净值曲线 vs 沪深300
+                {selected.status === "running" ? (
+                  <span className="ml-2 text-[11px] font-normal text-muted">（进行中）</span>
+                ) : null}
+              </p>
               <ReactECharts option={chartOption} style={{ height: 280 }} notMerge lazyUpdate />
             </Card>
           ) : null}
 
-          {(selected.recent_daily?.length || selected.daily?.length) ? (
+          {showDailySection ? (
             <Card className="p-3">
               <p className="mb-2 text-[13px] font-medium text-ink">逐日持仓与成交</p>
+              {dailyRows.length === 0 ? (
+                <p className="py-6 text-center text-[12px] text-muted">回放进行中，等待首批数据写入…</p>
+              ) : (
               <div className="max-h-[480px] overflow-y-auto">
                 <table className="w-full text-left text-[12px]">
                   <thead className="sticky top-0 bg-panel text-muted">
@@ -404,7 +720,7 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                     </tr>
                   </thead>
                   <tbody>
-                    {(selected.daily?.length ? selected.daily : selected.recent_daily || []).map(
+                    {(dailyRows).map(
                       (d) => (
                         <tr key={d.trade_date} className="border-b border-line/60 align-top">
                           <td className="py-1.5 pr-2 font-num">{d.trade_date}</td>
@@ -416,12 +732,50 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                             {(d.pool || []).length > 6 ? ` +${(d.pool || []).length - 6}` : ""}
                           </td>
                           <td className="py-1.5 pr-2 text-[11px]">
-                            {(d.trades || []).map((t, i) => (
-                              <div key={`${d.trade_date}-${i}`}>
-                                {t.side} {t.symbol} ×{t.quantity} @{t.price}
+                            {(d.trades || []).map((t, i) => {
+                              const rb = tradeReasonBadge(t.reason);
+                              return (
+                                <div key={`${d.trade_date}-${i}`} className="flex flex-wrap items-center gap-1">
+                                  <span>
+                                    {t.side} {t.symbol} ×{t.quantity} @{t.price}
+                                    {t.ret_pct != null ? (
+                                      <span className="ml-1 font-num text-muted">
+                                        ({t.ret_pct > 0 ? "+" : ""}
+                                        {t.ret_pct.toFixed(2)}%)
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                  {rb ? <Badge tone={rb.tone}>{rb.label}</Badge> : null}
+                                </div>
+                              );
+                            })}
+                            {(d.skipped_unaffordable || []).map((s, i) => (
+                              <div
+                                key={`${d.trade_date}-unaff-${i}`}
+                                className="text-warn"
+                                title="单票预算不足一手"
+                              >
+                                买不起 {s.symbol} @{s.price}（需≥{s.lot_cost.toLocaleString("zh-CN")}，预算
+                                {s.budget.toLocaleString("zh-CN")}）
                               </div>
                             ))}
-                            {(d.trades || []).length === 0 ? "—" : null}
+                            {(d.skipped_buys || []).map((s, i) => (
+                              <div
+                                key={`${d.trade_date}-skip-${i}`}
+                                className="text-warn"
+                                title="执行阶段预算不足一手（兜底）"
+                              >
+                                跳过 {s.symbol} @{s.price}（需≥{s.need.toLocaleString("zh-CN")}）
+                              </div>
+                            ))}
+                            {(d.unfilled_slots ?? 0) > 0 ? (
+                              <div className="text-muted">未填满 {d.unfilled_slots} 个仓位</div>
+                            ) : null}
+                            {(d.trades || []).length === 0 &&
+                            (d.skipped_buys || []).length === 0 &&
+                            (d.skipped_unaffordable || []).length === 0
+                              ? "—"
+                              : null}
                           </td>
                           <td className="py-1.5 text-[11px]">
                             {(d.positions || []).map((p) => (
@@ -437,7 +791,8 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                   </tbody>
                 </table>
               </div>
-              {selected.daily_total != null && selected.daily_total > (selected.daily?.length || 0) ? (
+              )}
+              {selected.daily_total != null && selected.daily_total > dailyRows.length ? (
                 <Pagination
                   page={dailyPage}
                   pageSize={dailyPageSize}

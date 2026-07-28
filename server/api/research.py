@@ -412,8 +412,14 @@ class SignalReplayBody(BaseModel):
     end: str
     top_k: int = Field(4, ge=1, le=20)
     max_position_pct: float = Field(40.0, ge=5.0, le=100.0)
-    initial_cash: float = Field(10000.0, gt=0)
+    initial_cash: float = Field(1_000_000.0, gt=0)
     universe: str = "CSI300"
+    exit_mode: str = Field("rebalance", pattern="^(rebalance|rule_based)$")
+    hold_days_max: int = Field(3, ge=1, le=60)
+    take_profit_pct: float = Field(5.0, gt=0, le=100.0)
+    stop_loss_pct: float = Field(2.5, gt=0, le=100.0)
+    max_entries_per_day: int = Field(2, ge=1, le=20)
+    price_max: float | None = Field(None, gt=0)
 
 
 @router.post("/research/signal-replay")
@@ -441,6 +447,12 @@ async def api_signal_replay_start(body: SignalReplayBody) -> dict[str, Any]:
         "max_position_pct": float(body.max_position_pct),
         "initial_cash": float(body.initial_cash),
         "universe": body.universe or "CSI300",
+        "exit_mode": body.exit_mode,
+        "hold_days_max": int(body.hold_days_max),
+        "take_profit_pct": float(body.take_profit_pct),
+        "stop_loss_pct": float(body.stop_loss_pct),
+        "max_entries_per_day": int(body.max_entries_per_day),
+        "price_max": float(body.price_max) if body.price_max is not None else None,
     }
     await sr.create_run_record(run_id, params=params)
     asyncio.create_task(
@@ -452,6 +464,12 @@ async def api_signal_replay_start(body: SignalReplayBody) -> dict[str, Any]:
             max_position_pct=float(body.max_position_pct),
             initial_cash=float(body.initial_cash),
             universe=body.universe or "CSI300",
+            exit_mode=body.exit_mode,
+            hold_days_max=int(body.hold_days_max),
+            take_profit_pct=float(body.take_profit_pct),
+            stop_loss_pct=float(body.stop_loss_pct),
+            max_entries_per_day=int(body.max_entries_per_day),
+            price_max=float(body.price_max) if body.price_max is not None else None,
         )
     )
     return {"run_id": run_id}
@@ -460,7 +478,7 @@ async def api_signal_replay_start(body: SignalReplayBody) -> dict[str, Any]:
 @router.get("/research/signal-replay")
 async def api_signal_replay_list(
     page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=10, le=50),
+    page_size: int = Query(20, ge=10, le=100),
 ) -> dict[str, Any]:
     from server.trading import signal_replay as sr
 
@@ -471,7 +489,7 @@ async def api_signal_replay_list(
 async def api_signal_replay_detail(
     run_id: str,
     page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=10, le=50),
+    page_size: int = Query(20, ge=10, le=100),
 ) -> dict[str, Any]:
     from server.trading import signal_replay as sr
 

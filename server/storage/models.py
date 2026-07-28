@@ -860,6 +860,10 @@ class SignalReplayDaily(Base):
     cash: Mapped[float] = mapped_column(Float, nullable=False)
     positions: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
     trades: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    skipped_buys: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    skipped_unaffordable: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    unfilled_slots: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     pool: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
 
 

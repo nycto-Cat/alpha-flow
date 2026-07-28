@@ -10,7 +10,11 @@ from server.trading.signal_replay import (
     SimPortfolio,
     SimPosition,
     _sellable,
+    _trading_days_held,
+    build_affordable_targets,
+    compute_trade_stats,
     simulate_rebalance,
+    simulate_rule_based,
     summarize_replay,
 )
 
@@ -27,7 +31,7 @@ class TestSignalReplaySim(unittest.TestCase):
         portfolio = SimPortfolio(cash=10000.0)
         pool_targets = ["600519"]
         prices = {"600519": 40.0}
-        portfolio, trades, _ = simulate_rebalance(
+        portfolio, trades, _, skipped = simulate_rebalance(
             portfolio,
             targets=pool_targets,
             prices=prices,
@@ -36,8 +40,27 @@ class TestSignalReplaySim(unittest.TestCase):
             max_position_pct=40.0,
         )
         self.assertTrue(any(tr["side"] == "buy" for tr in trades))
+        self.assertEqual(skipped, [])
         pos = portfolio.positions["600519"]
         self.assertEqual(_sellable(pos, t), 0)
+
+    def test_rebalance_records_lot_skip(self) -> None:
+        t = date(2026, 7, 28)
+        portfolio = SimPortfolio(cash=5000.0)
+        prices = {"600519": 2000.0}
+        portfolio, trades, _, skipped = simulate_rebalance(
+            portfolio,
+            targets=["600519"],
+            prices=prices,
+            trade_date=t,
+            top_k=1,
+            max_position_pct=100.0,
+        )
+        self.assertEqual(trades, [])
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]["symbol"], "600519")
+        self.assertEqual(skipped[0]["reason"], "lot_unaffordable")
+        self.assertEqual(skipped[0]["need"], 200000.0)
 
     def test_summarize_replay_metrics(self) -> None:
         daily = [
@@ -56,6 +79,216 @@ class TestSignalReplaySim(unittest.TestCase):
         self.assertIn("max_drawdown", s)
 
 
+class TestSignalReplayAffordableTargets(unittest.TestCase):
+    def test_affordable_first_selects_lower_ranked_cheaper_stocks(self) -> None:
+        pool = {
+            "items": [
+                {"symbol": "600519", "score": 5.0},
+                {"symbol": "000001", "score": 4.0},
+                {"symbol": "000002", "score": 3.0},
+                {"symbol": "000003", "score": 2.0},
+                {"symbol": "000004", "score": 1.0},
+            ],
+            "symbols": ["600519", "000001", "000002", "000003", "000004"],
+            "rejected": [],
+            "meta": {},
+        }
+        prices = {
+            "600519": 1480.0,
+            "000001": 20.0,
+            "000002": 15.0,
+            "000003": 30.0,
+            "000004": 10.0,
+        }
+        targets, skipped, unfilled, meta = build_affordable_targets(
+            pool,
+            prices,
+            equity=5000.0,
+            top_k=2,
+            max_position_pct=100.0,
+        )
+        self.assertEqual(targets, ["000001", "000002"])
+        skipped_syms = {s["symbol"] for s in skipped}
+        self.assertEqual(skipped_syms, {"600519", "000003"})
+        self.assertEqual(unfilled, 0)
+        self.assertEqual(meta["filtered_price_max"], 0)
+
+    def test_all_unaffordable_yields_unfilled_slots(self) -> None:
+        pool = {
+            "items": [
+                {"symbol": "600519", "score": 2.0},
+                {"symbol": "600036", "score": 1.0},
+            ],
+            "symbols": ["600519", "600036"],
+            "rejected": [],
+            "meta": {},
+        }
+        prices = {"600519": 1480.0, "600036": 1200.0}
+        targets, skipped, unfilled, _meta = build_affordable_targets(
+            pool,
+            prices,
+            equity=5000.0,
+            top_k=2,
+            max_position_pct=100.0,
+        )
+        self.assertEqual(targets, [])
+        self.assertEqual(len(skipped), 2)
+        self.assertEqual(unfilled, 2)
+
+    def test_price_max_filters_before_affordability(self) -> None:
+        pool = {
+            "items": [
+                {"symbol": "000001", "score": 2.0},
+                {"symbol": "000002", "score": 1.0},
+            ],
+            "symbols": ["000001", "000002"],
+            "rejected": [],
+            "meta": {},
+        }
+        prices = {"000001": 30.0, "000002": 20.0}
+        targets, _skipped, unfilled, meta = build_affordable_targets(
+            pool,
+            prices,
+            equity=10_000.0,
+            top_k=2,
+            max_position_pct=100.0,
+            price_max=25.0,
+        )
+        self.assertEqual(targets, ["000002"])
+        self.assertEqual(unfilled, 1)
+        self.assertEqual(meta["filtered_price_max"], 1)
+
+
+class TestSignalReplayRuleBased(unittest.TestCase):
+    def _held_position(self, entry: date, *, price: float = 100.0, qty: int = 100) -> SimPortfolio:
+        portfolio = SimPortfolio(cash=500_000.0)
+        pos = SimPosition(
+            quantity=qty,
+            cost=price,
+            entry_date=entry.isoformat(),
+            entry_price=price,
+            buys_on_date={entry.isoformat(): qty},
+        )
+        portfolio.positions["600519"] = pos
+        return portfolio
+
+    def test_take_profit_exit(self) -> None:
+        t1, t2 = date(2026, 7, 28), date(2026, 7, 29)
+        portfolio = self._held_position(t1)
+        _, trades, _, _ = simulate_rule_based(
+            portfolio,
+            targets=[],
+            prices={"600519": 106.0},
+            trade_date=t2,
+            calendar=[t1, t2],
+            top_k=1,
+            max_position_pct=100.0,
+            hold_days_max=3,
+            take_profit_pct=5.0,
+            stop_loss_pct=2.5,
+            max_entries_per_day=2,
+        )
+        sells = [t for t in trades if t["side"] == "sell"]
+        self.assertEqual(len(sells), 1)
+        self.assertEqual(sells[0]["reason"], "take_profit")
+
+    def test_stop_loss_exit(self) -> None:
+        t1, t2 = date(2026, 7, 28), date(2026, 7, 29)
+        portfolio = self._held_position(t1)
+        _, trades, _, _ = simulate_rule_based(
+            portfolio,
+            targets=[],
+            prices={"600519": 97.0},
+            trade_date=t2,
+            calendar=[t1, t2],
+            top_k=1,
+            max_position_pct=100.0,
+            hold_days_max=3,
+            take_profit_pct=5.0,
+            stop_loss_pct=2.5,
+            max_entries_per_day=2,
+        )
+        sells = [t for t in trades if t["side"] == "sell"]
+        self.assertEqual(len(sells), 1)
+        self.assertEqual(sells[0]["reason"], "stop_loss")
+
+    def test_expired_exit(self) -> None:
+        t1, t2, t3, t4 = date(2026, 7, 28), date(2026, 7, 29), date(2026, 7, 30), date(2026, 7, 31)
+        cal = [t1, t2, t3, t4]
+        portfolio = self._held_position(t1)
+        self.assertEqual(_trading_days_held(t1, t4, cal), 3)
+        _, trades, _, _ = simulate_rule_based(
+            portfolio,
+            targets=[],
+            prices={"600519": 101.0},
+            trade_date=t4,
+            calendar=cal,
+            top_k=1,
+            max_position_pct=100.0,
+            hold_days_max=3,
+            take_profit_pct=5.0,
+            stop_loss_pct=2.5,
+            max_entries_per_day=2,
+        )
+        sells = [t for t in trades if t["side"] == "sell"]
+        self.assertEqual(len(sells), 1)
+        self.assertEqual(sells[0]["reason"], "expired")
+
+    def test_entry_day_not_sellable(self) -> None:
+        t1 = date(2026, 7, 28)
+        portfolio = self._held_position(t1)
+        _, trades, _, _ = simulate_rule_based(
+            portfolio,
+            targets=[],
+            prices={"600519": 110.0},
+            trade_date=t1,
+            calendar=[t1],
+            top_k=1,
+            max_position_pct=100.0,
+            hold_days_max=3,
+            take_profit_pct=5.0,
+            stop_loss_pct=2.5,
+            max_entries_per_day=2,
+        )
+        self.assertEqual(trades, [])
+        self.assertEqual(_sellable(portfolio.positions["600519"], t1), 0)
+
+
+class TestSignalReplayTradeStats(unittest.TestCase):
+    def test_trade_stats_expectancy(self) -> None:
+        daily = [
+            {
+                "trades": [
+                    {"side": "buy", "fee": 5.0},
+                    {"side": "sell", "fee": 10.0, "ret_pct": 5.0, "reason": "take_profit", "hold_days": 2},
+                ]
+            },
+            {
+                "trades": [
+                    {"side": "sell", "fee": 10.0, "ret_pct": -2.5, "reason": "stop_loss", "hold_days": 1},
+                ]
+            },
+            {
+                "trades": [
+                    {"side": "sell", "fee": 10.0, "ret_pct": 4.0, "reason": "take_profit", "hold_days": 3},
+                ]
+            },
+        ]
+        stats = compute_trade_stats(daily, initial_cash=100_000.0)
+        self.assertEqual(stats["closed_trades"], 3)
+        self.assertAlmostEqual(stats["win_rate"], 2 / 3, places=4)
+        avg_win = (5.0 + 4.0) / 2
+        avg_loss = -2.5
+        expected = (2 / 3) * avg_win + (1 / 3) * avg_loss
+        self.assertAlmostEqual(stats["expectancy_pct"], expected, places=2)
+        self.assertAlmostEqual(stats["avg_win"], avg_win, places=2)
+        self.assertAlmostEqual(stats["avg_loss"], avg_loss, places=2)
+        self.assertTrue(stats["sample_too_small"])
+        self.assertEqual(stats["exit_reason_dist"]["take_profit"], 2)
+        self.assertEqual(stats["exit_reason_dist"]["stop_loss"], 1)
+        self.assertAlmostEqual(stats["fee_ratio_pct"], 35.0 / 100_000 * 100, places=4)
+
+
 class TestSignalReplayNoSnapshot(unittest.TestCase):
     def test_module_has_no_stock_snapshots_import(self) -> None:
         from pathlib import Path
@@ -64,6 +297,74 @@ class TestSignalReplayNoSnapshot(unittest.TestCase):
         text = path.read_text(encoding="utf-8")
         self.assertNotIn("StockSnapshot", text)
         self.assertNotIn("from server.storage.models import StockSnapshot", text)
+
+
+class TestSignalReplayProgress(unittest.IsolatedAsyncioTestCase):
+    async def test_update_progress(self) -> None:
+        from uuid import uuid4
+
+        from server.storage.models import SignalReplayDaily, SignalReplayRun
+        from server.trading import signal_replay as sr
+
+        factory = sr.get_session_factory()
+        running_id = f"progress-test-{uuid4().hex[:8]}"
+        done_id = f"progress-done-{uuid4().hex[:8]}"
+        async with factory() as db:
+            db.add(
+                SignalReplayRun(
+                    id=running_id,
+                    params={"start": "2026-07-01", "end": "2026-07-10"},
+                    status="running",
+                    summary={},
+                )
+            )
+            db.add(
+                SignalReplayRun(
+                    id=done_id,
+                    params={},
+                    status="done",
+                    summary={"annual_return": 0.1},
+                )
+            )
+            await db.commit()
+
+        await sr.update_progress(running_id, done=3, total=10, current_date=date(2026, 7, 3))
+        await sr.update_progress(done_id, done=1, total=5, current_date=date(2026, 7, 1))
+
+        await sr.checkpoint_run(
+            running_id,
+            [
+                {
+                    "trade_date": "2026-07-01",
+                    "equity": 1_000_000.0,
+                    "cash": 900_000.0,
+                    "positions": [],
+                    "trades": [],
+                    "skipped_buys": [],
+                    "skipped_unaffordable": [],
+                    "unfilled_slots": 0,
+                    "meta": {},
+                    "pool": ["600519"],
+                }
+            ],
+            done=1,
+            total=10,
+            current_date=date(2026, 7, 1),
+        )
+
+        async with factory() as db:
+            running = await db.get(SignalReplayRun, running_id)
+            finished = await db.get(SignalReplayRun, done_id)
+            daily = await db.get(SignalReplayDaily, (running_id, date(2026, 7, 1)))
+            assert running is not None and finished is not None
+            self.assertEqual(running.summary["progress"]["done"], 1)
+            self.assertIsNotNone(daily)
+            self.assertEqual(float(daily.equity), 1_000_000.0)
+            self.assertNotIn("progress", finished.summary)
+            await db.delete(daily)
+            await db.delete(running)
+            await db.delete(finished)
+            await db.commit()
 
 
 class TestSignalReplayDeterministic(unittest.IsolatedAsyncioTestCase):
@@ -80,7 +381,7 @@ class TestSignalReplayDeterministic(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(sr, "trading_days_between", return_value=calendar),
             patch.object(sr, "build_market_bundle_asof", new=AsyncMock(return_value={})),
-            patch("server.trading.candidate_pool.build_candidate_pool", return_value=pool),
+            patch("server.trading.signal_replay.build_candidate_pool", return_value=pool),
             patch.object(
                 sr,
                 "_load_closes",
@@ -109,6 +410,146 @@ class TestSignalReplayDeterministic(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(r1["daily"], r2["daily"])
         self.assertEqual(r1["summary"], r2["summary"])
+
+    async def test_rule_based_smoke(self) -> None:
+        from server.trading import signal_replay as sr
+
+        days = [date(2026, 7, d) for d in range(1, 23)]
+        pool = {
+            "items": [
+                {"symbol": "600519", "score": 2.0},
+                {"symbol": "600036", "score": 1.0},
+            ],
+            "symbols": ["600519", "600036"],
+            "rejected": [],
+            "meta": {},
+        }
+
+        async def _bundle(*_a, **_k):
+            return {}
+
+        closes: dict[str, dict[str, float]] = {"600519": {}, "600036": {}, "000300": {}}
+        for d in days:
+            key = d.isoformat()
+            closes["600519"][key] = 100.0 + (d.day % 5)
+            closes["600036"][key] = 50.0
+            closes["000300"][key] = 4000.0
+
+        with (
+            patch.object(sr, "trading_days_between", return_value=days),
+            patch.object(sr, "build_market_bundle_asof", new=AsyncMock(return_value={})),
+            patch("server.trading.signal_replay.build_candidate_pool", return_value=pool),
+            patch.object(sr, "_load_closes", new=AsyncMock(return_value=closes)),
+            patch.object(sr, "persist_signal_replay", new=AsyncMock(return_value="x")),
+        ):
+            result = await sr.run_signal_replay(
+                start=days[0],
+                end=days[-1],
+                top_k=2,
+                initial_cash=1_000_000.0,
+                exit_mode="rule_based",
+                hold_days_max=3,
+                take_profit_pct=5.0,
+                stop_loss_pct=2.5,
+                max_entries_per_day=2,
+                persist=False,
+            )
+        self.assertEqual(result["params"]["exit_mode"], "rule_based")
+        self.assertIn("trade_stats", result["summary"])
+        self.assertEqual(len(result["daily"]), len(days))
+
+    async def test_affordable_smoke_with_price_max(self) -> None:
+        from server.trading import signal_replay as sr
+
+        days = [date(2026, 7, d) for d in range(1, 23)]
+        pool = {
+            "items": [
+                {"symbol": "600519", "score": 3.0},
+                {"symbol": "000001", "score": 2.0},
+                {"symbol": "000002", "score": 1.0},
+            ],
+            "symbols": ["600519", "000001", "000002"],
+            "rejected": [],
+            "meta": {},
+        }
+
+        closes: dict[str, dict[str, float]] = {
+            "600519": {},
+            "000001": {},
+            "000002": {},
+            "000300": {},
+        }
+        for d in days:
+            key = d.isoformat()
+            closes["600519"][key] = 1480.0
+            closes["000001"][key] = 20.0
+            closes["000002"][key] = 15.0
+            closes["000300"][key] = 4000.0
+
+        with (
+            patch.object(sr, "trading_days_between", return_value=days),
+            patch.object(sr, "build_market_bundle_asof", new=AsyncMock(return_value={})),
+            patch("server.trading.signal_replay.build_candidate_pool", return_value=pool),
+            patch.object(sr, "_load_closes", new=AsyncMock(return_value=closes)),
+            patch.object(sr, "persist_signal_replay", new=AsyncMock(return_value="x")),
+        ):
+            result = await sr.run_signal_replay(
+                start=days[0],
+                end=days[-1],
+                top_k=4,
+                initial_cash=10_000.0,
+                price_max=25.0,
+                persist=False,
+            )
+
+        buy_count = sum(
+            1 for row in result["daily"] for tr in row.get("trades") or [] if tr.get("side") == "buy"
+        )
+        self.assertGreater(buy_count, 0)
+        for row in result["daily"]:
+            for skip in row.get("skipped_unaffordable") or []:
+                self.assertLessEqual(float(skip["price"]), 25.0)
+
+    async def test_large_cash_compatible_with_affordable_top_rank(self) -> None:
+        from server.trading import signal_replay as sr
+
+        t1, t2 = date(2026, 7, 28), date(2026, 7, 29)
+        calendar = [t1, t2]
+        pool = {"items": [{"symbol": "600519", "score": 1.0}], "symbols": ["600519"], "rejected": [], "meta": {}}
+
+        with (
+            patch.object(sr, "trading_days_between", return_value=calendar),
+            patch.object(sr, "build_market_bundle_asof", new=AsyncMock(return_value={})),
+            patch("server.trading.signal_replay.build_candidate_pool", return_value=pool),
+            patch.object(
+                sr,
+                "_load_closes",
+                new=AsyncMock(
+                    return_value={
+                        "600519": {t1.isoformat(): 100.0, t2.isoformat(): 101.0},
+                        "000300": {t1.isoformat(): 4000.0, t2.isoformat(): 4010.0},
+                    }
+                ),
+            ),
+            patch.object(sr, "persist_signal_replay", new=AsyncMock(return_value="x")),
+        ):
+            r1 = await sr.run_signal_replay(
+                start=t1,
+                end=t2,
+                top_k=1,
+                initial_cash=1_000_000.0,
+                persist=False,
+            )
+            r2 = await sr.run_signal_replay(
+                start=t1,
+                end=t2,
+                top_k=1,
+                initial_cash=1_000_000.0,
+                persist=False,
+            )
+        self.assertEqual(r1["daily"], r2["daily"])
+        self.assertEqual(r1["summary"], r2["summary"])
+        self.assertTrue(any(tr["side"] == "buy" for tr in r1["daily"][0]["trades"]))
 
 
 if __name__ == "__main__":
