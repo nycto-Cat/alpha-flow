@@ -810,6 +810,23 @@ async def list_decisions(*, account_id: str | None = None, days: int = 60) -> li
                         "price": e.get("price"),
                         "rationale": e.get("rationale") or "",
                         "note": e.get("note"),
+                        "status": "executed",
+                    }
+                )
+            for b in r.blocked or []:
+                if not isinstance(b, dict):
+                    continue
+                actions.append(
+                    {
+                        "side": b.get("side"),
+                        "symbol": b.get("symbol"),
+                        "quantity": b.get("quantity"),
+                        "price": None,
+                        "rationale": b.get("rationale") or "",
+                        "note": None,
+                        "status": "blocked",
+                        "block_code": b.get("code"),
+                        "block_reason": b.get("reason"),
                     }
                 )
             for h in r.holds or []:
@@ -823,6 +840,7 @@ async def list_decisions(*, account_id: str | None = None, days: int = 60) -> li
                         "price": None,
                         "rationale": h.get("rationale") or "观望",
                         "note": None,
+                        "status": "hold",
                     }
                 )
             if not actions:
@@ -839,11 +857,18 @@ async def list_decisions(*, account_id: str | None = None, days: int = 60) -> li
                             "note": None,
                         }
                     )
+            meta = r.meta if isinstance(r.meta, dict) else {}
+            expert_meta = meta.get("expert_consult") if isinstance(meta.get("expert_consult"), dict) else {}
+            risk_review = meta.get("risk_review") if isinstance(meta.get("risk_review"), dict) else {}
+            if not risk_review and isinstance(decision.get("risk_review"), dict):
+                risk_review = decision.get("risk_review")
             items.append(
                 {
                     "date": r.trade_date.isoformat(),
                     "summary": decision.get("summary") or "自动交易决策",
                     "actions": actions,
+                    "risk_review": risk_review,
+                    "expert_summaries": expert_meta.get("summaries") if expert_meta else {},
                 }
             )
         return items

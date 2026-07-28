@@ -36,7 +36,12 @@ DECISION_SCHEMA_HINT = """只输出 JSON（不要 markdown）：
 }
 约束：actions 可为空数组，但若当日无交易必须含一条 side=hold 且 rationale 非空；
 quantity_pct 为相对可用资金(买入)或持仓(卖出)的百分比；
-symbol 必须选自下方候选池；池外买入仅当 pool_override=true 且 rationale 超过 200 字。"""
+symbol 必须选自下方候选池；池外买入仅当 pool_override=true 且 rationale 超过 200 字。
+rationale 要求：
+- buy：必须含四要素（用中文连贯表述，非分点也可）——①池内对比（为什么选它而不是池内其他，至少引用得分/行业/估值PE/资金流/技术位置ma5之一）；②买入逻辑（至少2个独立证据维度）；③仓位逻辑（quantity_pct 与目标进度、单票仓位上限、当前持仓结构的关系）；④失效条件（出现什么情况说明判断错误、将触发卖出审查）。
+- sell：必须说明止盈/止损/调仓的定性 + 成本与现价对比（用持仓行的 pnl）。
+- hold：必须说明为什么现在不动作（不能只是「观望」）。
+引用数值必须与候选池/持仓中给出的数字原样一致（含小数点），不得换算或放大。"""
 
 
 def _cfg_int(cfg: dict[str, Any], key: str, default: int) -> int:
@@ -53,6 +58,99 @@ async def _latest_auto_log_created_at() -> datetime | None:
             await db.execute(select(AutoTradeLog).order_by(AutoTradeLog.created_at.desc()).limit(1))
         ).scalar_one_or_none()
         return row.created_at if row else None
+
+
+async def _load_last_decision(quotes: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    """Latest AutoTradeLog snapshot for prompt review; None if no history."""
+    factory = get_session_factory()
+    async with factory() as db:
+        row = (
+            await db.execute(select(AutoTradeLog).order_by(AutoTradeLog.created_at.desc()).limit(1))
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        decision = row.decision if isinstance(row.decision, dict) else {}
+        executed_out: list[dict[str, Any]] = []
+        for e in row.executed or []:
+            if not isinstance(e, dict):
+                continue
+            code = normalize_symbol(str(e.get("symbol") or ""))
+            side = str(e.get("side") or "").lower()
+            try:
+                px = float(e.get("price")) if e.get("price") is not None else None
+            except (TypeError, ValueError):
+                px = None
+            item: dict[str, Any] = {
+                "symbol": code or e.get("symbol"),
+                "side": side,
+                "quantity": e.get("quantity"),
+                "price": px,
+            }
+            if side == "buy" and code and px and px > 0:
+                last = (quotes.get(code) or {}).get("last")
+                try:
+                    last_f = float(last) if last is not None else None
+                except (TypeError, ValueError):
+                    last_f = None
+                if last_f is not None and last_f > 0:
+                    item["pnl_pct"] = round((last_f - px) / px * 100.0, 2)
+                    item["last"] = last_f
+            executed_out.append(item)
+        trade_date = row.trade_date.isoformat() if row.trade_date else None
+        return {
+            "trade_date": trade_date,
+            "summary": decision.get("summary"),
+            "executed": executed_out,
+        }
+
+
+def _fmt_pnl_pct(last: Any, cost: Any) -> str:
+    try:
+        c = float(cost)
+        l = float(last)
+    except (TypeError, ValueError):
+        return "未知"
+    if c <= 0:
+        return "未知"
+    pct = (l - c) / c * 100.0
+    sign = "+" if pct >= 0 else ""
+    return f"{sign}{pct:.1f}%"
+
+
+def _fmt_score(score: Any) -> str:
+    if score is None:
+        return "未知"
+    try:
+        return f"{float(score):.3f}"
+    except (TypeError, ValueError):
+        return "未知"
+
+
+def _format_last_decision_block(last_decision: dict[str, Any] | None) -> str:
+    if not last_decision:
+        return ""
+    td = str(last_decision.get("trade_date") or "")
+    # MM-DD for display
+    td_short = td[5:10] if len(td) >= 10 else td
+    summary = last_decision.get("summary") or "—"
+    lines = [f"【上次决策回顾】{td_short or '—'} · {summary}"]
+    for e in last_decision.get("executed") or []:
+        if not isinstance(e, dict):
+            continue
+        side = e.get("side") or ""
+        sym = e.get("symbol") or ""
+        qty = e.get("quantity")
+        px = e.get("price")
+        base = f"上次({td_short}) {side} {sym} ×{qty} @{px}"
+        if side == "buy" and e.get("pnl_pct") is not None and e.get("last") is not None:
+            pnl = e["pnl_pct"]
+            sign = "+" if float(pnl) >= 0 else ""
+            lines.append(f"- {base} → 现价 {e['last']}（{sign}{float(pnl):.1f}%）")
+        else:
+            lines.append(f"- {base}")
+    if len(lines) == 1:
+        lines.append("- （上次无成交动作）")
+    return "\n".join(lines) + "\n"
 
 
 def _throttle_skip(
@@ -183,6 +281,7 @@ async def llm_decide(
     from server.config import get_settings
     from server.core.model_provider import ModelProvider, ModelProviderError
     from server.research.composite import enrich_prediction_market_fields
+    from server.trading.auto_consult import format_expert_consult_block
 
     settings = get_settings()
     provider = ModelProvider(settings)
@@ -225,10 +324,11 @@ async def llm_decide(
         m = pos_market.get(code) or {}
         name = m.get("name") if m.get("name") is not None else p.get("name")
         industry = m.get("industry") if m.get("industry") is not None else p.get("industry")
+        pnl_s = _fmt_pnl_pct(p.get("last"), p.get("cost"))
         pos_lines.append(
             f"- {code} {name or ''} industry={industry or '未知'} "
             f"qty={p.get('quantity')} sellable={p.get('sellable')} "
-            f"cost={p.get('cost')} last={p.get('last')}"
+            f"cost={p.get('cost')} last={p.get('last')} pnl={pnl_s}"
         )
     pool_lines = []
     for it in candidate_pool.get("items") or []:
@@ -243,13 +343,16 @@ async def llm_decide(
         pool_lines.append(
             f"- {it.get('symbol')} {it.get('name') or ''} "
             f"industry={it.get('industry') or '未知'} "
-            f"score={it.get('score')} rank={it.get('rank')} "
+            f"score={_fmt_score(it.get('score'))} rank={it.get('rank')} "
             f"close={it.get('latest_close')} "
             f"mcap亿={_mcap_yi(mcap)} "
             f"pe={pe if pe is not None else '未知'} "
             f"资金={flow_s} "
             f"ma5={ma5 if ma5 is not None else '未知'}"
         )
+    last_block = _format_last_decision_block(
+        bundle.get("last_decision") if isinstance(bundle.get("last_decision"), dict) else None
+    )
     user = (
         f"【目标进度】收益 {progress.get('current_return_pct')}% / 目标 {progress.get('target_return_pct')}%；"
         f"时间进度 {float(progress.get('time_progress') or 0)*100:.0f}%；"
@@ -261,15 +364,19 @@ async def llm_decide(
         f"【候选池】（代码生成，仅可从此池选股买入；含分数）\n"
         + ("\n".join(pool_lines) or "（空池，请 hold）")
         + "\n"
-        f"{DECISION_SCHEMA_HINT}"
+        + last_block
+        + format_expert_consult_block(
+            bundle.get("expert_consult") if isinstance(bundle.get("expert_consult"), dict) else None
+        )
+        + f"{DECISION_SCHEMA_HINT}"
     )
     system = (
-        "你是 AlphaFlow 模拟盘策略经理，仅根据候选池与持仓给出当日交易意图。"
-        "输出必须符合 JSON schema；每笔买卖必须有可核验的 rationale。"
-        "定位研究辅助，禁止收益承诺。"
-        "理由（rationale）只能基于候选池中给出的字段与工具数据；"
-        "禁止凭记忆补充行业、市值、业务等信息；"
+        "你是 AlphaFlow 模拟盘策略经理。基于候选池、持仓、目标进度、上次决策结果与专家会诊意见给出交易意图。"
+        "输出必须符合 JSON schema。定位研究辅助，禁止收益承诺。"
+        "理由（rationale）只能基于候选池与工具给出的字段，禁止凭记忆补充行业、市值、业务等信息；"
+        "引用数值必须原样引用（含小数点与单位），不得换算或放大。"
         "池内字段为 null 时不得在理由中断言该字段。"
+        "综合专家意见做决策；多角色冲突时须在 rationale 中说明取舍依据。"
     )
     try:
         data = await provider.complete_json(
@@ -327,6 +434,12 @@ async def _save_decision_card(*, symbol: str, side: str, rationale: str, meta: d
 async def run_auto_trade(*, as_of: date | None = None, force: bool = False) -> dict[str, Any]:
     """Main entry for builtin_auto_trade job (session + interval gated unless force)."""
     from server.plugins.akshare_bridge import is_cn_a_session
+    from server.trading.auto_consult import (
+        apply_risk_veto,
+        consult_meta_light,
+        review_decision,
+        run_expert_consult,
+    )
     from server.trading.candidate_pool import build_candidate_pool, clamp_quantity_pct
     from server.trading import mechanical as mech
 
@@ -381,6 +494,32 @@ async def run_auto_trade(*, as_of: date | None = None, force: bool = False) -> d
             **p,
             "last": (quotes.get(code) or {}).get("last") or p.get("last"),
         }
+    # Sync last into bundle positions for prompt pnl
+    for p in bundle.get("positions") or []:
+        code = normalize_symbol(str(p.get("symbol") or ""))
+        if code and code in positions_map:
+            p["last"] = positions_map[code].get("last")
+
+    # Also load quotes for symbols in last AutoTradeLog buys (for review pnl)
+    last_decision = await _load_last_decision(quotes)
+    if last_decision:
+        need: list[str] = []
+        for e in last_decision.get("executed") or []:
+            if not isinstance(e, dict):
+                continue
+            if str(e.get("side") or "").lower() != "buy":
+                continue
+            code = normalize_symbol(str(e.get("symbol") or ""))
+            if code and code not in quotes:
+                need.append(code)
+        if need:
+            extra = await _load_quotes(need, day)
+            quotes.update(extra)
+            last_decision = await _load_last_decision(quotes)
+    bundle["last_decision"] = last_decision
+
+    expert_consult = await run_expert_consult(candidate_pool, bundle, quotes=quotes)
+    bundle["expert_consult"] = expert_consult
 
     today_orders = await te.list_orders(days=1)
     today_count = sum(1 for o in today_orders if o.get("trade_date") == day.isoformat())
@@ -408,6 +547,17 @@ async def run_auto_trade(*, as_of: date | None = None, force: bool = False) -> d
     )
 
     decision = await llm_decide(bundle, progress, candidate_pool)
+    risk_review = await review_decision(
+        decision,
+        expert_consult,
+        bundle=bundle,
+        progress=progress,
+        candidate_pool=candidate_pool,
+    )
+    decision = apply_risk_veto(decision, risk_review)
+    if "risk_review" not in decision:
+        decision["risk_review"] = risk_review
+
     actions_raw = list(decision.get("actions") or [])
     if not actions_raw:
         actions_raw = [
@@ -482,6 +632,7 @@ async def run_auto_trade(*, as_of: date | None = None, force: bool = False) -> d
                     "quantity": order.quantity,
                     "code": verdict.code,
                     "reason": verdict.message,
+                    "rationale": order.rationale,
                     "source": order.source,
                     "pool_override": order.pool_override,
                 }
@@ -601,7 +752,12 @@ async def run_auto_trade(*, as_of: date | None = None, force: bool = False) -> d
         blocked=blocked,
         holds=holds,
         hold_cards=hold_cards,
-        meta_extra={"mechanical": mechanical_result, "clamps": clamps},
+        meta_extra={
+            "mechanical": mechanical_result,
+            "clamps": clamps,
+            "expert_consult": consult_meta_light(expert_consult),
+            "risk_review": risk_review,
+        },
     )
 
     push_body = _format_push(progress, executed, blocked, holds, decision)

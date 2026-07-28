@@ -80,6 +80,8 @@ type TabId = "positions" | "trades" | "equity" | "decisions" | "auto" | "experim
 type DecisionDay = {
   date: string;
   summary?: string;
+  risk_review?: { decision?: string; reason?: string };
+  expert_summaries?: Record<string, string>;
   actions?: {
     side?: string;
     symbol?: string;
@@ -87,8 +89,57 @@ type DecisionDay = {
     price?: number | null;
     rationale?: string;
     note?: string | null;
+    status?: string;
+    block_code?: string;
+    block_reason?: string;
   }[];
 };
+
+function ExpertSummaryLine({ summaries }: { summaries?: Record<string, string> }) {
+  const [open, setOpen] = useState(false);
+  const entries = Object.entries(summaries || {}).filter(([, v]) => v);
+  if (entries.length === 0) return null;
+  if (!open) {
+    return (
+      <button type="button" className="mt-1 text-[11px] text-accent hover:underline" onClick={() => setOpen(true)}>
+        专家摘要（{entries.length}）
+      </button>
+    );
+  }
+  return (
+    <div className="mt-2 rounded-[6px] border border-line bg-elevated/40 px-2 py-1.5 text-[11px] text-muted">
+      {entries.map(([k, v]) => (
+        <p key={k} className="mt-0.5 first:mt-0">
+          <span className="text-ink">{k}</span>: {v}
+        </p>
+      ))}
+      <button type="button" className="mt-1 text-accent hover:underline" onClick={() => setOpen(false)}>
+        收起
+      </button>
+    </div>
+  );
+}
+
+function ExpandableRationale({ text, collapsedChars = 80 }: { text: string; collapsedChars?: number }) {
+  const [open, setOpen] = useState(false);
+  const raw = (text || "").trim() || "—";
+  const needsToggle = raw.length > collapsedChars;
+  const shown = !needsToggle || open ? raw : `${raw.slice(0, collapsedChars)}…`;
+  return (
+    <span className="text-[12px] text-ink">
+      {shown}
+      {needsToggle ? (
+        <button
+          type="button"
+          className="ml-1 text-accent hover:underline"
+          onClick={() => setOpen((v) => !v)}
+        >
+          {open ? "收起" : "展开"}
+        </button>
+      ) : null}
+    </span>
+  );
+}
 
 type AutoProgress = {
   current_return_pct?: number;
@@ -119,11 +170,12 @@ type AutoConfig = {
 type AutoLog = {
   id: string;
   trade_date: string;
-  decision?: { summary?: string; actions?: any[]; candidate_pool?: any };
+  decision?: { summary?: string; actions?: any[]; candidate_pool?: any; risk_review?: { decision?: string; reason?: string } };
   executed?: any[];
   blocked?: any[];
   holds?: any[];
   progress?: AutoProgress;
+  meta?: { risk_review?: { decision?: string; reason?: string }; expert_consult?: { summaries?: Record<string, string> } };
 };
 
 type EquityCompare = {
@@ -1018,18 +1070,43 @@ export function PaperPage() {
               <article key={day.date} className="rounded-[8px] border border-line bg-panel px-4 py-3">
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
                   <h3 className="font-num text-[13px] text-accent">{day.date}</h3>
-                  <p className="text-[12px] text-muted">{day.summary || "—"}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {day.risk_review?.decision === "veto" ? (
+                      <Badge tone="up" title={day.risk_review.reason || "风控否决"}>
+                        风控否决
+                      </Badge>
+                    ) : null}
+                    <p className="text-[12px] text-muted">{day.summary || "—"}</p>
+                  </div>
                 </div>
-                <ul className="mt-2 space-y-1 text-[12px] text-ink">
-                  {(day.actions || []).map((a, i) => (
-                    <li key={i}>
-                      {a.side} {a.symbol || ""}
-                      {a.quantity != null ? ` ×${a.quantity}` : ""}
-                      {a.price != null ? ` @${a.price}` : ""}
-                      {" · "}
-                      {a.rationale || "—"}
-                    </li>
-                  ))}
+                <ExpertSummaryLine summaries={day.expert_summaries} />
+                <ul className="mt-2 space-y-2 text-[12px] text-ink">
+                  {(day.actions || []).map((a, i) => {
+                    const blocked = a.status === "blocked";
+                    return (
+                      <li key={i} className="leading-relaxed">
+                        <span className="font-num">
+                          {a.side} {a.symbol || ""}
+                          {a.quantity != null ? ` ×${a.quantity}` : ""}
+                          {a.price != null ? ` @${a.price}` : ""}
+                        </span>
+                        {blocked ? (
+                          <Badge tone="up" title={a.block_reason || a.block_code || "拒绝"}>
+                            {" "}
+                            {a.block_code || "blocked"}
+                          </Badge>
+                        ) : null}
+                        {" · "}
+                        <ExpandableRationale
+                          text={
+                            blocked
+                              ? [a.block_reason, a.rationale].filter(Boolean).join("；") || "—"
+                              : a.rationale || "—"
+                          }
+                        />
+                      </li>
+                    );
+                  })}
                 </ul>
               </article>
             ))}
@@ -1145,51 +1222,78 @@ export function PaperPage() {
             </p>
           ) : (
             <div className="space-y-3">
-              {autoLogs.map((log) => (
-                <article key={log.id} className="rounded-[8px] border border-line bg-panel px-4 py-3">
-                  <div className="flex flex-wrap items-baseline justify-between gap-2">
-                    <h3 className="font-num text-[13px] text-accent">{log.trade_date}</h3>
-                    <p className="text-[12px] text-muted">{log.decision?.summary || "—"}</p>
-                  </div>
-                  {(log.executed || []).length > 0 ? (
-                    <ul className="mt-2 space-y-1 text-[12px] text-ink">
-                      {(log.executed || []).map((e: any, i: number) => (
-                        <li key={i}>
-                          {e.side} {e.symbol} ×{e.quantity} @{e.price}
-                          {e.pool_override ? (
-                            <Badge tone="warn" title="池外覆盖买入">
-                              {" "}
-                              池外
-                            </Badge>
-                          ) : null}{" "}
-                          · {e.rationale}
-                          {e.card_id ? (
-                            <>
-                              {" "}
-                              ·{" "}
-                              <Link className="text-accent" to={`/memory?card=${e.card_id}`}>
-                                卡片 {String(e.card_id).slice(0, 8)}
-                              </Link>
-                            </>
-                          ) : null}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : null}
-                  {(log.blocked || []).length > 0 ? (
-                    <div className="mt-2 rounded-[6px] border border-warn/40 bg-warn/10 px-3 py-2 text-[12px]">
-                      <p className="text-warn">风控拦截</p>
-                      <ul className="mt-1 space-y-0.5 text-muted">
-                        {(log.blocked || []).map((b: any, i: number) => (
+              {autoLogs.map((log) => {
+                const risk =
+                  log.meta?.risk_review ||
+                  (log.decision?.risk_review as { decision?: string; reason?: string } | undefined);
+                const expertSummaries = log.meta?.expert_consult?.summaries;
+                return (
+                  <article key={log.id} className="rounded-[8px] border border-line bg-panel px-4 py-3">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <h3 className="font-num text-[13px] text-accent">{log.trade_date}</h3>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {risk?.decision === "veto" ? (
+                          <Badge tone="up" title={risk.reason || "风控否决"}>
+                            风控否决
+                          </Badge>
+                        ) : null}
+                        <p className="text-[12px] text-muted">{log.decision?.summary || "—"}</p>
+                      </div>
+                    </div>
+                    <ExpertSummaryLine summaries={expertSummaries} />
+                    {(log.executed || []).length > 0 ? (
+                      <ul className="mt-2 space-y-1 text-[12px] text-ink">
+                        {(log.executed || []).map((e: any, i: number) => (
                           <li key={i}>
-                            {b.side} {b.symbol}：{b.reason}（{b.code}）
+                            {e.side} {e.symbol} ×{e.quantity} @{e.price}
+                            {e.pool_override ? (
+                              <Badge tone="warn" title="池外覆盖买入">
+                                {" "}
+                                池外
+                              </Badge>
+                            ) : null}{" "}
+                            · <ExpandableRationale text={e.rationale || "—"} />
+                            {e.card_id ? (
+                              <>
+                                {" "}
+                                ·{" "}
+                                <Link className="text-accent" to={`/memory?card=${e.card_id}`}>
+                                  卡片 {String(e.card_id).slice(0, 8)}
+                                </Link>
+                              </>
+                            ) : null}
                           </li>
                         ))}
                       </ul>
-                    </div>
-                  ) : null}
-                </article>
-              ))}
+                    ) : null}
+                    {(log.blocked || []).length > 0 ? (
+                      <div className="mt-2 rounded-[6px] border border-warn/40 bg-warn/10 px-3 py-2 text-[12px]">
+                        <p className="text-warn">风控拦截</p>
+                        <ul className="mt-1 space-y-1 text-muted">
+                          {(log.blocked || []).map((b: any, i: number) => (
+                            <li key={i}>
+                              {b.side} {b.symbol}
+                              {b.code ? (
+                                <Badge tone="up" title={b.reason}>
+                                  {" "}
+                                  {b.code}
+                                </Badge>
+                              ) : null}
+                              ：{b.reason}
+                              {b.rationale ? (
+                                <>
+                                  {" "}
+                                  · <ExpandableRationale text={b.rationale} collapsedChars={60} />
+                                </>
+                              ) : null}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ) : null}
+                  </article>
+                );
+              })}
             </div>
           )}
         </div>

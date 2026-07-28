@@ -10,6 +10,7 @@ from server.market.symbol_sources import normalize_symbol
 from server.trading.engine import LOT_SIZE
 
 POOL_OVERRIDE_MIN_RATIONALE = 200
+MIN_RATIONALE_LEN = 50
 
 
 @dataclass
@@ -113,6 +114,15 @@ def guard_order(order: ProposedOrder, ctx: GuardContext) -> GuardVerdict:
 
     if not (order.rationale or "").strip() and not order.forced:
         return GuardVerdict(False, "empty_rationale", "决策 rationale 为空，拒绝执行")
+
+    if not order.forced and side in {"buy", "sell"}:
+        rationale_len = len((order.rationale or "").strip())
+        if rationale_len < MIN_RATIONALE_LEN:
+            return GuardVerdict(
+                False,
+                "rationale_too_short",
+                f"理由过短（{rationale_len}字<{MIN_RATIONALE_LEN}），决策依据不足，拒绝执行",
+            )
 
     code = normalize_symbol(order.symbol)
     if not code or len(code) != 6:

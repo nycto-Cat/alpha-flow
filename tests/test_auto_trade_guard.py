@@ -14,6 +14,13 @@ from server.trading.guard import (
     is_limit_up,
 )
 
+# >= MIN_RATIONALE_LEN so other gates can be asserted
+LONG_R = (
+    "池内对比引用得分与资金流，买入逻辑含估值与技术位置，"
+    "仓位按目标进度与单票上限配置，失效条件为跌破均线或资金转流出。"
+)
+assert len(LONG_R) >= 50
+
 
 def _ctx(**kwargs) -> GuardContext:
     base = GuardContext(
@@ -74,7 +81,7 @@ class TestGuardRules(unittest.TestCase):
                 symbol="600000",
                 side="buy",
                 quantity=100,
-                rationale="追涨",
+                rationale=LONG_R,
                 price=11.0,
             ),
             ctx,
@@ -100,7 +107,7 @@ class TestGuardRules(unittest.TestCase):
                 symbol="600000",
                 side="sell",
                 quantity=100,
-                rationale="止损",
+                rationale=LONG_R,
                 price=9.0,
             ),
             ctx,
@@ -111,7 +118,7 @@ class TestGuardRules(unittest.TestCase):
     def test_st_banned(self) -> None:
         ctx = _ctx()
         v = guard_order(
-            ProposedOrder(symbol="000001", side="buy", quantity=100, rationale="捡尸", price=5.0),
+            ProposedOrder(symbol="000001", side="buy", quantity=100, rationale=LONG_R, price=5.0),
             ctx,
         )
         self.assertFalse(v.ok)
@@ -123,7 +130,7 @@ class TestGuardRules(unittest.TestCase):
             positions={"600519": {"quantity": 100, "sellable": 100, "cost": 100}},
         )
         v = guard_order(
-            ProposedOrder(symbol="600000", side="buy", quantity=100, rationale="加仓", price=10.0),
+            ProposedOrder(symbol="600000", side="buy", quantity=100, rationale=LONG_R, price=10.0),
             ctx,
         )
         # need quote for 600000
@@ -136,7 +143,7 @@ class TestGuardRules(unittest.TestCase):
             "suspended": False,
         }
         v = guard_order(
-            ProposedOrder(symbol="600000", side="buy", quantity=100, rationale="加仓", price=10.0),
+            ProposedOrder(symbol="600000", side="buy", quantity=100, rationale=LONG_R, price=10.0),
             ctx,
         )
         self.assertFalse(v.ok)
@@ -146,7 +153,7 @@ class TestGuardRules(unittest.TestCase):
         ctx = _ctx(max_position_pct=10.0, total_assets=10000.0, cash=10000.0)
         # 100 * 50 = 5000 → 50% > 10%
         v = guard_order(
-            ProposedOrder(symbol="600519", side="buy", quantity=100, rationale="重仓", price=50.0),
+            ProposedOrder(symbol="600519", side="buy", quantity=100, rationale=LONG_R, price=50.0),
             ctx,
         )
         self.assertFalse(v.ok)
@@ -155,7 +162,7 @@ class TestGuardRules(unittest.TestCase):
     def test_daily_order_cap(self) -> None:
         ctx = _ctx(max_daily_orders=1, today_order_count=1)
         v = guard_order(
-            ProposedOrder(symbol="600519", side="buy", quantity=100, rationale="再买", price=10.0),
+            ProposedOrder(symbol="600519", side="buy", quantity=100, rationale=LONG_R, price=10.0),
             ctx,
         )
         self.assertFalse(v.ok)
@@ -164,7 +171,7 @@ class TestGuardRules(unittest.TestCase):
     def test_daily_order_cap_zero_unlimited(self) -> None:
         ctx = _ctx(max_daily_orders=0, today_order_count=100)
         v = guard_order(
-            ProposedOrder(symbol="600519", side="buy", quantity=100, rationale="不限次", price=10.0),
+            ProposedOrder(symbol="600519", side="buy", quantity=100, rationale=LONG_R, price=10.0),
             ctx,
         )
         self.assertNotEqual(v.code, "daily_order_cap")
@@ -178,6 +185,36 @@ class TestGuardRules(unittest.TestCase):
         )
         self.assertFalse(v.ok)
         self.assertEqual(v.code, "empty_rationale")
+
+    def test_rationale_too_short_buy(self) -> None:
+        ctx = _ctx()
+        short = "短理由凑不够五十字啊啊啊啊啊啊啊啊啊啊啊"  # < 50
+        self.assertLess(len(short), 50)
+        v = guard_order(
+            ProposedOrder(symbol="600519", side="buy", quantity=100, rationale=short, price=10.0),
+            ctx,
+        )
+        self.assertFalse(v.ok)
+        self.assertEqual(v.code, "rationale_too_short")
+
+    def test_rationale_long_enough_passes_length_gate(self) -> None:
+        ctx = _ctx()
+        ok_r = "x" * 60
+        v = guard_order(
+            ProposedOrder(symbol="600519", side="buy", quantity=100, rationale=ok_r, price=10.0),
+            ctx,
+        )
+        self.assertNotEqual(v.code, "rationale_too_short")
+        self.assertTrue(v.ok)
+
+    def test_hold_short_rationale_ok(self) -> None:
+        ctx = _ctx()
+        v = guard_order(
+            ProposedOrder(symbol="", side="hold", quantity=0, rationale="暂不动作因候选池证据不足"),
+            ctx,
+        )
+        self.assertTrue(v.ok)
+        self.assertEqual(v.code, "hold")
 
     def test_stop_loss_forced(self) -> None:
         ctx = _ctx(
@@ -224,7 +261,7 @@ class TestGuardRules(unittest.TestCase):
                 symbol="000002",
                 side="buy",
                 quantity=100,
-                rationale="追涨短理由",
+                rationale=LONG_R,
                 price=10.0,
             ),
             ctx,
@@ -254,6 +291,7 @@ class TestGuardRules(unittest.TestCase):
             ctx,
         )
         self.assertFalse(short.ok)
+        self.assertEqual(short.code, "outside_pool")
         long = guard_order(
             ProposedOrder(
                 symbol="000002",
@@ -275,7 +313,7 @@ class TestGuardRules(unittest.TestCase):
                 symbol="600519",
                 side="buy",
                 quantity=100,
-                rationale="池内买入",
+                rationale=LONG_R,
                 price=100.0,
             ),
             ctx,
@@ -365,6 +403,20 @@ class TestAutoTradePromptEnrich(unittest.IsolatedAsyncioTestCase):
                             "last": 1500,
                         }
                     ],
+                    "last_decision": {
+                        "trade_date": "2026-07-25",
+                        "summary": "试探性建仓",
+                        "executed": [
+                            {
+                                "symbol": "600803",
+                                "side": "buy",
+                                "quantity": 200,
+                                "price": 17.22,
+                                "last": 17.5,
+                                "pnl_pct": 1.6,
+                            }
+                        ],
+                    },
                 },
                 {
                     "current_return_pct": 0,
@@ -379,7 +431,7 @@ class TestAutoTradePromptEnrich(unittest.IsolatedAsyncioTestCase):
                             "symbol": "000001",
                             "name": "平安银行",
                             "industry": "银行",
-                            "score": 1.2,
+                            "score": 0.978,
                             "rank": 1,
                             "latest_close": 11.0,
                             "market_cap": 2e11,
@@ -400,7 +452,13 @@ class TestAutoTradePromptEnrich(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ma5=10.5", user)
         self.assertIn("industry=白酒", user)
         self.assertIn("贵州茅台", user)
-        self.assertIn("禁止凭记忆补充行业", system)
+        self.assertIn("pnl=+7.1%", user)
+        self.assertIn("score=0.978", user)
+        self.assertIn("【上次决策回顾】", user)
+        self.assertIn("buy 600803 ×200 @17.22", user)
+        self.assertIn("现价 17.5", user)
+        self.assertIn("不得换算或放大", system)
+        self.assertIn("池内对比", user)
 
 
 class TestAutoTradeGates(unittest.IsolatedAsyncioTestCase):
