@@ -5,6 +5,7 @@ import { Badge, Banner, Button, Card, CardHeader, Drawer } from "../components/u
 import { Pagination, readStoredPageSize } from "../components/Pagination";
 import { Table, TBody, TD, TH, THead, TR } from "../components/ui/Table";
 import { useThemeTokens } from "../styles/tokens";
+import { formatCnDateTime, formatCnDateTimeShort } from "../lib/dataAsOf";
 import { CardsTab } from "./memory/CardsTab";
 
 type TabId = "cards" | "graph" | "knowledge" | "episodic" | "growth";
@@ -394,7 +395,7 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
             <p className="text-[11px] uppercase tracking-wide text-muted">{s.source_type}</p>
             <p className="mt-1 font-num text-[22px] text-ink">{s.count}</p>
             <p className="text-[11px] text-muted">
-              最近 {s.last_ingested_at ? String(s.last_ingested_at).slice(0, 19) : "—"}
+              最近 {formatCnDateTime(s.last_ingested_at)}
             </p>
           </div>
         ))}
@@ -550,7 +551,7 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
                   {it.source}
                 </TD>
                 <TD mono className="text-[12px]">
-                  {String(it.data_asof || "").slice(0, 19)}
+                  {formatCnDateTime(it.data_asof)}
                 </TD>
                 <TD mono>{(it.symbols || []).join(",") || "—"}</TD>
               </TR>
@@ -620,11 +621,11 @@ function KnowledgeTab({ onError }: { onError: (e: string | null) => void }) {
               </div>
               <div>
                 <p className="text-[11px] uppercase tracking-wide text-muted">data_asof</p>
-                <p className="mt-1 font-num text-ink">{String(selected.data_asof || "—")}</p>
+                <p className="mt-1 font-num text-ink">{formatCnDateTime(selected.data_asof)}</p>
               </div>
               <div>
                 <p className="text-[11px] uppercase tracking-wide text-muted">入库时间</p>
-                <p className="mt-1 font-num text-ink">{String(selected.ingested_at || "—")}</p>
+                <p className="mt-1 font-num text-ink">{formatCnDateTime(selected.ingested_at)}</p>
               </div>
             </div>
             <div>
@@ -677,7 +678,7 @@ function EpisodicTab({ onError }: { onError: (e: string | null) => void }) {
           <div className="flex items-start justify-between gap-3">
             <div>
               <h3 className="text-[14px] text-ink">{e.title}</h3>
-              <p className="mt-1 text-[12px] text-muted">{String(e.created_at || "").slice(0, 19)}</p>
+              <p className="mt-1 text-[12px] text-muted">{formatCnDateTime(e.created_at)}</p>
             </div>
             <Button
               variant="ghost"
@@ -850,7 +851,7 @@ function GrowthTab({ onError }: { onError: (e: string | null) => void }) {
               {(demo.cards || []).map((c: any) => (
                 <li key={c.id}>
                   {c.symbol || "—"} · {c.title} · {c.created_by} ·{" "}
-                  {c.created_at ? String(c.created_at).slice(0, 16) : ""}
+                  {formatCnDateTimeShort(c.created_at)}
                 </li>
               ))}
             </ul>

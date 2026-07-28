@@ -21,6 +21,7 @@ import {
   sellFees,
 } from "../lib/tradingFees";
 import { getChartTheme } from "../styles/tokens";
+import { formatCnDate, formatCnDateTime } from "../lib/dataAsOf";
 
 type Position = {
   id: string;
@@ -1014,7 +1015,7 @@ export function PaperPage() {
                 {trades.map((t) => (
                   <TR key={t.id}>
                     <TD className="font-num text-[12px] text-muted">
-                      {(t.trade_time || t.trade_date || "").replace("T", " ").slice(0, 19)}
+                      {formatCnDateTime(t.trade_time || t.trade_date)}
                     </TD>
                     <TD className="font-num text-accent">{t.symbol}</TD>
                     <TD>
@@ -1384,9 +1385,9 @@ export function PaperPage() {
           <ul className="mt-3 max-h-64 space-y-1 overflow-auto text-[12px] text-muted">
             {(experiments?.rounds || []).map((r: any) => (
               <li key={r.round_id || r.started_at}>
-                <span className="font-num text-ink">{String(r.started_at || "").slice(0, 10)}</span>
+                <span className="font-num text-ink">{formatCnDate(r.started_at)}</span>
                 {" → "}
-                {r.ended_at ? String(r.ended_at).slice(0, 10) : "进行中"} · 收益{" "}
+                {r.ended_at ? formatCnDate(r.ended_at) : "进行中"} · 收益{" "}
                 {fmtPct(r.realized_return)} · {r.hit_target ? "达标" : "未达标"} · {r.reason}
               </li>
             ))}

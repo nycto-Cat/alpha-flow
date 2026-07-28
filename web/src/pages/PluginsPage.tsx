@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Badge, Banner, Button, Card, CardHeader } from "../components/ui";
+import { formatDataAsOf } from "../lib/dataAsOf";
 
 type PluginItem = {
   name: string;
@@ -168,7 +169,7 @@ export function PluginsPage() {
                         {p.name === "qlib_bridge" && p.freshness?.status === "fresh"
                           ? " · 截至最近交易日"
                           : p.freshness?.last_data_asof
-                            ? ` · 截至 ${String(p.freshness.last_data_asof).slice(0, 10)}`
+                            ? ` · ${formatDataAsOf(p.freshness.last_data_asof)}`
                             : ""}
                       </p>
                       <p

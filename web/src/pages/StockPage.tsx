@@ -16,7 +16,7 @@ import {
 import { CapitalFlowMiniCard } from "../components/CapitalFlowMiniCard";
 import { TagAssignPicker, type TagPickOption } from "../components/TagAssignPicker";
 import { SupplyChainCard } from "./stock/SupplyChainCard";
-import { formatDataAsOf } from "../lib/dataAsOf";
+import { formatDataAsOf, formatCnDate, formatCnDateTime, cnTodayYmd, cnDaysAgoYmd } from "../lib/dataAsOf";
 import { accentAlpha, useThemeTokens } from "../styles/tokens";
 
 type Block<T = Record<string, unknown>> = {
@@ -309,20 +309,11 @@ const PERIODS: { id: string; label: string }[] = [
 ];
 
 function todayYmd(): string {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+  return cnTodayYmd();
 }
 
 function daysAgoYmd(n: number): string {
-  const d = new Date();
-  d.setDate(d.getDate() - n);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+  return cnDaysAgoYmd(n);
 }
 
 function rollingMa(closes: number[], n: number): (number | null)[] {
@@ -1653,7 +1644,7 @@ export function StockPage() {
                       {String(d.title || d.expected_hint || "预约披露")}
                       {d.first_appointment || d.published_at ? (
                         <span className="ml-1 text-[10px] text-muted">
-                          {String(d.first_appointment || d.published_at).slice(0, 10)}
+                          {formatCnDate(String(d.first_appointment || d.published_at || ""))}
                         </span>
                       ) : null}
                     </li>
@@ -1707,7 +1698,7 @@ export function StockPage() {
                         </a>
                       </div>
                       <p className="mt-1 text-[10px] text-muted">
-                        {String(a.published_at || "").slice(0, 10)}
+                        {formatCnDate(String(a.published_at || ""))}
                         {pdf ? " · PDF" : ""}
                       </p>
                     </li>
@@ -1754,7 +1745,7 @@ export function StockPage() {
                       {String(n.title || "无标题")}
                     </a>
                     <p className="mt-1 text-[10px] text-muted">
-                      {String(n.published_at || "").slice(0, 19)}
+                      {formatCnDateTime(String(n.published_at || ""))}
                     </p>
                   </li>
                 ))}

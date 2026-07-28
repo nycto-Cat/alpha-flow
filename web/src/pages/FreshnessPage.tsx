@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { Badge, Banner, Button, Card, CardHeader } from "../components/ui";
+import { formatCnDateTime, formatDataAsOf } from "../lib/dataAsOf";
 
 const CATEGORIES: { id: string; label: string }[] = [
   { id: "quote", label: "行情" },
@@ -66,11 +67,6 @@ type Detail = {
   tips: string[];
   updated_at: string;
 };
-
-function fmtTs(v: string | null | undefined): string {
-  if (!v) return "—";
-  return v.replace("T", " ").slice(0, 19);
-}
 
 function statusTone(s: string): "fresh" | "stale" | "up" | "muted" {
   if (s === "fresh") return "fresh";
@@ -229,7 +225,7 @@ export function FreshnessPage() {
       {detail ? (
         <>
           <p className="text-[11px] text-muted">
-            更新于 {fmtTs(detail.updated_at)} · {detail.sources.length} 个源
+            更新于 {formatCnDateTime(detail.updated_at)} · {detail.sources.length} 个源
           </p>
 
           <div className="space-y-3">
@@ -274,8 +270,8 @@ export function FreshnessPage() {
                   </div>
                 ) : (
                   <div className="grid gap-3 px-4 py-3 sm:grid-cols-2 lg:grid-cols-4">
-                    <Meta label="最近成功" value={fmtTs(s.last_success_at)} />
-                    <Meta label="数据截至" value={fmtTs(s.last_data_asof)} />
+                    <Meta label="最近成功" value={formatCnDateTime(s.last_success_at)} />
+                    <Meta label="数据截至" value={formatDataAsOf(s.last_data_asof)} />
                     <Meta
                       label="数据年龄"
                       value={
@@ -321,7 +317,7 @@ export function FreshnessPage() {
                             className="rounded-[6px] border border-line bg-elevated/40 px-3 py-2 text-[12px]"
                           >
                             <div className="flex items-center justify-between gap-2">
-                              <span className="font-num text-muted">{fmtTs(h.at)}</span>
+                              <span className="font-num text-muted">{formatCnDateTime(h.at)}</span>
                               <Badge tone={statusTone(h.status || "muted")}>
                                 {h.status || "—"}
                               </Badge>
@@ -350,7 +346,7 @@ export function FreshnessPage() {
                           key={`${h.at}-${i}`}
                           className="flex items-center justify-between gap-2 text-[12px]"
                         >
-                          <span className="font-num text-muted">{fmtTs(h.at)}</span>
+                          <span className="font-num text-muted">{formatCnDateTime(h.at)}</span>
                           <Badge tone={statusTone(h.status)}>{h.status}</Badge>
                         </li>
                       ))}
@@ -377,8 +373,8 @@ export function FreshnessPage() {
                   <li key={k.id} className="px-4 py-3">
                     <p className="text-[13px] text-ink">{k.title}</p>
                     <p className="mt-1 text-[11px] text-muted">
-                      {k.source_type} · 截至 {fmtTs(k.data_asof)} · 入库{" "}
-                      {fmtTs(k.ingested_at)}
+                      {k.source_type} · {formatDataAsOf(k.data_asof)} · 入库{" "}
+                      {formatCnDateTime(k.ingested_at)}
                       {k.symbols?.length ? ` · ${k.symbols.slice(0, 4).join(", ")}` : ""}
                     </p>
                   </li>

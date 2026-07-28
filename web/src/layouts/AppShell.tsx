@@ -4,6 +4,7 @@ import {
   NotifyConnectionProvider,
   useNotifyConnection,
 } from "../hooks/useNotifyConnection";
+import { formatCnDate, formatDataAsOf } from "../lib/dataAsOf";
 
 /** Labels must match each page's <h1> title. */
 const NAV: { to: string; label: string; end?: boolean }[] = [
@@ -203,21 +204,13 @@ function FreshDot({
     tradingDay || age == null ? "" : age < 1 ? " · 刚刚" : ` · ${Math.round(age)} 分钟前`;
   let asofText = "";
   if (dataAsOf) {
-    const d = new Date(dataAsOf);
-    if (!Number.isNaN(d.getTime())) {
-      const mm = String(d.getMonth() + 1).padStart(2, "0");
-      const dd = String(d.getDate()).padStart(2, "0");
-      if (tradingDay) {
-        // Calendar coverage date — no clock time (bars are day-level)
-        asofText =
-          tone === "fresh"
-            ? " · 截至最近交易日"
-            : ` · 截至 ${mm}-${dd}`;
-      } else {
-        const hh = String(d.getHours()).padStart(2, "0");
-        const mi = String(d.getMinutes()).padStart(2, "0");
-        asofText = ` · 截至 ${mm}-${dd} ${hh}:${mi}`;
-      }
+    if (tradingDay) {
+      asofText =
+        tone === "fresh"
+          ? " · 截至最近交易日"
+          : ` · 截至 ${formatCnDate(dataAsOf).slice(5)}`;
+    } else {
+      asofText = ` · ${formatDataAsOf(dataAsOf)}`;
     }
   } else if (tradingDay && tone === "fresh") {
     asofText = " · 截至最近交易日";

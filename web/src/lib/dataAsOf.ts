@@ -89,6 +89,55 @@ export function formatCnDateTime(
   return `${yyyy}-${mm}-${dd} ${hh}:${mi}:${ss}`;
 }
 
+/** China-local calendar date: YYYY-MM-DD */
+export function formatCnDate(
+  value: string | Date | null | undefined,
+  empty = "—",
+): string {
+  if (value == null || value === "") return empty;
+  const raw = typeof value === "string" ? value.trim() : value;
+  if (typeof raw === "string" && /^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+  const d = typeof raw === "string" ? new Date(raw) : raw;
+  if (Number.isNaN(d.getTime())) {
+    const s = String(raw);
+    const m = s.match(/(\d{4})-(\d{2})-(\d{2})/);
+    if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+    return empty;
+  }
+  const { yyyy, mm, dd } = partsInChina(d);
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+/** Today's calendar date in Asia/Shanghai (YYYY-MM-DD). */
+export function cnTodayYmd(now = new Date()): string {
+  return formatCnDate(now);
+}
+
+/** N calendar days before today in Asia/Shanghai. */
+export function cnDaysAgoYmd(n: number, now = new Date()): string {
+  const { yyyy, mm, dd } = partsInChina(now);
+  const base = new Date(Date.UTC(Number(yyyy), Number(mm) - 1, Number(dd)));
+  base.setUTCDate(base.getUTCDate() - n);
+  return formatCnDate(base);
+}
+
+/** Compact China-local datetime for lists: MM-DD HH:mm */
+export function formatCnDateTimeShort(
+  value: string | Date | null | undefined,
+  empty = "—",
+): string {
+  if (value == null || value === "") return empty;
+  const d = typeof value === "string" ? new Date(value) : value;
+  if (Number.isNaN(d.getTime())) {
+    const s = String(value);
+    const m = s.match(/(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2})/);
+    if (m) return `${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
+    return empty;
+  }
+  const { mm, dd, hh, mi } = partsInChina(d);
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
 export function isDemoSource(source: string | null | undefined): boolean {
   return Boolean(source && String(source).startsWith("alphaflow.demo."));
 }

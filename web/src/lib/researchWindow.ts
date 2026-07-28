@@ -1,5 +1,7 @@
 /** Research / backtest date-window helpers (localStorage + presets). */
 
+import { cnTodayYmd } from "./dataAsOf";
+
 const LS_KEY = "alphaflow.backtest.window";
 
 export type DatePresetId = "1y" | "2y" | "3y" | "ytd" | "custom";
@@ -30,36 +32,25 @@ export function saveStoredWindow(w: StoredWindow): void {
   }
 }
 
-function iso(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+function isoFromParts(y: number, m: number, d: number): string {
+  return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
 }
 
 /** Client-side preset (calendar days); server snaps to trading calendar on submit. */
 export function presetRange(id: DatePresetId, today = new Date()): { start: string; end: string } {
-  const end = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  const end = cnTodayYmd(today);
+  const [y, mo, day] = end.split("-").map(Number);
   switch (id) {
-    case "1y": {
-      const s = new Date(end);
-      s.setFullYear(s.getFullYear() - 1);
-      return { start: iso(s), end: iso(end) };
-    }
-    case "2y": {
-      const s = new Date(end);
-      s.setFullYear(s.getFullYear() - 2);
-      return { start: iso(s), end: iso(end) };
-    }
-    case "3y": {
-      const s = new Date(end);
-      s.setFullYear(s.getFullYear() - 3);
-      return { start: iso(s), end: iso(end) };
-    }
+    case "1y":
+      return { start: isoFromParts(y - 1, mo, day), end };
+    case "2y":
+      return { start: isoFromParts(y - 2, mo, day), end };
+    case "3y":
+      return { start: isoFromParts(y - 3, mo, day), end };
     case "ytd":
-      return { start: `${end.getFullYear()}-01-01`, end: iso(end) };
+      return { start: `${y}-01-01`, end };
     case "custom":
-      return { start: iso(end), end: iso(end) };
+      return { start: end, end };
     default: {
       const _exhaustive: never = id;
       return _exhaustive;

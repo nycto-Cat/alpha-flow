@@ -7,7 +7,7 @@ import { Link } from "react-router-dom";
 import ReactECharts from "echarts-for-react";
 import { Badge, Banner, Button, Card, Drawer, Table, TBody, TD, TH, THead, TR } from "../components/ui";
 import { Pagination, readStoredPageSize } from "../components/Pagination";
-import { formatCnDateTime } from "../lib/dataAsOf";
+import { formatCnDate, formatCnDateTime } from "../lib/dataAsOf";
 import { accentAlpha, useThemeTokens } from "../styles/tokens";
 import { ReEvalDrawer } from "./research/ReEvalDrawer";
 import { RunBacktestDrawer } from "./research/RunBacktestDrawer";
@@ -221,7 +221,7 @@ function CasesTab({
                 </div>
                 <p className="mt-1 line-clamp-2 text-[13px] text-muted">{c.thesis || "（无核心逻辑）"}</p>
               </div>
-              <span className="text-[11px] text-muted">{c.created_at?.slice(0, 10)}</span>
+              <span className="text-[11px] text-muted">{formatCnDate(c.created_at)}</span>
             </button>
           ))
         )}

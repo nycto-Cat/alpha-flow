@@ -14,6 +14,7 @@ import {
   TR,
 } from "../components/ui";
 import { useNotifyConnection } from "../hooks/useNotifyConnection";
+import { formatCnClock, formatCnDateTimeShort } from "../lib/dataAsOf";
 
 type Proactive = {
   id: string;
@@ -540,7 +541,7 @@ export function DashboardPage() {
                 <p className="mt-1 line-clamp-3 text-[12px] text-muted">{m.body}</p>
                 <div className="mt-2 flex items-center justify-between gap-2">
                   <span className="text-[11px] text-muted">
-                    {String(m.created_at || "").slice(11, 19)} · {m.role_id}
+                    {formatCnClock(m.created_at)} · {m.role_id}
                   </span>
                   <div className="flex gap-2">
                     {m.session_id ? (
@@ -582,7 +583,7 @@ export function DashboardPage() {
                     <p className="text-[12px] text-ink">{m.title}</p>
                     <p className="mt-1 line-clamp-2 text-[11px] text-muted">{m.body}</p>
                     <span className="mt-1 block text-[10px] text-muted">
-                      {String(m.created_at || "").slice(0, 16)}
+                      {formatCnDateTimeShort(m.created_at)}
                     </span>
                   </li>
                 ))}

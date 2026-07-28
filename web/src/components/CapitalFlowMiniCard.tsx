@@ -6,6 +6,7 @@ import { useEffect, useMemo, useState } from "react";
 import ReactECharts from "echarts-for-react";
 import { Badge, Card, CardHeader } from "./ui";
 import { useThemeTokens } from "../styles/tokens";
+import { formatDataAsOf } from "../lib/dataAsOf";
 
 type FlowItem = {
   trade_date: string;
@@ -256,7 +257,7 @@ export function CapitalFlowMiniCard({ symbol }: { symbol: string }) {
     <Card className="hover:border-line">
       <CardHeader
         title="资金流向"
-        subtitle={asof ? `截至 ${asof}` : "个股资金流"}
+        subtitle={asof ? formatDataAsOf(asof) : "个股资金流"}
         action={
           <div className="flex flex-wrap items-center gap-1">
             {RANGE_OPTS.map((r) => (

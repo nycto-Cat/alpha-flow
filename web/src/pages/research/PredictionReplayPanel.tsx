@@ -6,6 +6,7 @@ import ReactECharts from "echarts-for-react";
 import { Pagination, readStoredPageSize } from "../../components/Pagination";
 import { Badge, Button, Card } from "../../components/ui";
 import { accentAlpha, useThemeTokens } from "../../styles/tokens";
+import { cnTodayYmd } from "../../lib/dataAsOf";
 
 type ReplayRun = {
   id: string;
@@ -322,7 +323,7 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
                 className="rounded border border-line bg-base px-2 py-1 font-num text-[12px] text-ink"
                 value={end}
                 min={start || undefined}
-                max={new Date().toISOString().slice(0, 10)}
+                max={cnTodayYmd()}
                 onChange={(e) => setEnd(e.target.value)}
               />
             </label>

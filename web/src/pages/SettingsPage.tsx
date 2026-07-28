@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Badge, Button, Card, CardHeader, Table, TBody, TD, TH, THead, TR } from "../components/ui";
+import { formatCnDateTimeShort } from "../lib/dataAsOf";
 import {
   applyTheme,
   DARK_THEME_IDS,
@@ -168,17 +169,6 @@ function ResearchSettingsCard() {
       </div>
     </Card>
   );
-}
-
-function fmtTs(iso?: string | null): string {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso.slice(0, 16);
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mi = String(d.getMinutes()).padStart(2, "0");
-  return `${mm}-${dd} ${hh}:${mi}`;
 }
 
 function NewsRssSettingsCard() {
@@ -424,7 +414,7 @@ function NewsRssSettingsCard() {
                         />
                       </TD>
                       <TD className="text-[11px] text-muted">
-                        <div>成功 {fmtTs(st.last_success_at)}</div>
+                        <div>成功 {formatCnDateTimeShort(st.last_success_at)}</div>
                         <div>
                           连续失败 {streak}
                           {streak >= 3 ? (

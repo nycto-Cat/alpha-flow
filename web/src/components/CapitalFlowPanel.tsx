@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import ReactECharts from "echarts-for-react";
 import { Badge } from "./ui";
 import { useThemeTokens } from "../styles/tokens";
+import { cnDaysAgoYmd, cnTodayYmd, formatDataAsOf } from "../lib/dataAsOf";
 
 type TrendLatest = {
   trade_date?: string;
@@ -72,17 +73,8 @@ const MARKET_KEY = "ALL";
 const ROT_DAY_OPTS = [1, 3, 5, 10] as const;
 const INFERENCE_HINT = "配对为统计推断，非账户级资金追踪";
 
-function isoDate(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
-
 function daysAgo(n: number): string {
-  const d = new Date();
-  d.setDate(d.getDate() - n);
-  return isoDate(d);
+  return cnDaysAgoYmd(n);
 }
 
 function fmtYi(v: number | null | undefined): string {
@@ -573,7 +565,7 @@ function RotationBlock() {
 export function CapitalFlowPanel() {
   const [preset, setPreset] = useState<RangePreset>("3M");
   const [start, setStart] = useState(() => daysAgo(90));
-  const [end, setEnd] = useState(() => isoDate(new Date()));
+  const [end, setEnd] = useState(() => cnTodayYmd());
 
   const [trend, setTrend] = useState<{
     latest?: TrendLatest | null;
@@ -604,7 +596,7 @@ export function CapitalFlowPanel() {
     const p = PRESETS.find((x) => x.id === id);
     if (!p) return;
     setStart(daysAgo(p.days));
-    setEnd(isoDate(new Date()));
+    setEnd(cnTodayYmd());
   }, []);
 
   const loadTrend = useCallback(async () => {
@@ -822,7 +814,11 @@ export function CapitalFlowPanel() {
             {fmtYi(latest?.market_net_inflow)}
           </div>
           <div className="mt-1 text-[11px] text-muted">
-            截至 {latest?.trade_date || trend?.data_asof || "—"}
+            {latest?.trade_date
+              ? `截至 ${latest.trade_date}`
+              : trend?.data_asof
+                ? formatDataAsOf(trend.data_asof)
+                : "截至 —"}
           </div>
         </div>
         <div className="rounded-[8px] border border-line bg-panel p-4">

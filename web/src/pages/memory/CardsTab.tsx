@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { Pagination, readStoredPageSize } from "../../components/Pagination";
 import { Badge, Button, Card, CardHeader, Drawer } from "../../components/ui";
 import { Table, TBody, TD, TH, THead, TR } from "../../components/ui/Table";
+import { formatCnDateTime, formatCnDateTimeShort } from "../../lib/dataAsOf";
 
 function ReviewMeta({ label, value }: { label: string; value: string }) {
   return (
@@ -298,7 +299,7 @@ export function CardsTab({
                   </TD>
                   <TD>{c.created_by}</TD>
                   <TD className="text-muted text-[12px]">
-                    {c.expires_at ? String(c.expires_at).slice(0, 16) : "—"}
+                    {formatCnDateTimeShort(c.expires_at)}
                   </TD>
                   <TD>{hitBadge(c)}</TD>
                 </TR>
@@ -353,11 +354,11 @@ export function CardsTab({
               />
               <ReviewMeta
                 label="创建时间"
-                value={detail.created_at ? String(detail.created_at).slice(0, 19) : "—"}
+                value={formatCnDateTime(detail.created_at)}
               />
               <ReviewMeta
                 label="到期时间"
-                value={detail.expires_at ? String(detail.expires_at).slice(0, 19) : "—"}
+                value={formatCnDateTime(detail.expires_at)}
               />
             </div>
             {detail.demo_polluted ? (
