@@ -9,6 +9,7 @@ from unittest.mock import patch
 from server.market.minute_bars import (
     _parse_ths_data_blob,
     _parse_ts_compact,
+    _prev_close_from_snapshot,
     _tx_amount,
     bars_to_rows,
     to_ths_line_code,
@@ -90,6 +91,341 @@ class TestTxFetchMock(unittest.TestCase):
         self.assertEqual(len(bars), 1)
         self.assertEqual(bars[0][0], datetime(2026, 7, 27, 15, 0))
         self.assertAlmostEqual(bars[0][5], 43074.0)
+
+
+class TestIntradaySpark(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        from server.market.minute_bars import _SPARK_CACHE
+
+        _SPARK_CACHE.clear()
+
+    def test_prev_close_from_snapshot(self) -> None:
+        self.assertAlmostEqual(_prev_close_from_snapshot(110.0, 10.0), 100.0)
+        self.assertIsNone(_prev_close_from_snapshot(None, 10.0))
+        self.assertIsNone(_prev_close_from_snapshot(100.0, None))
+
+    async def test_query_intraday_spark_empty(self) -> None:
+        from server.market.minute_bars import query_intraday_spark
+
+        out = await query_intraday_spark([])
+        self.assertEqual(
+            out,
+            {
+                "trade_date": "",
+                "items": {},
+                "meta": {"db_n": 0, "live_n": 0, "empty_n": 0, "cached": False},
+            },
+        )
+
+    async def test_query_intraday_spark_groups_bars(self) -> None:
+        from datetime import date
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        from server.market.minute_bars import query_intraday_spark
+
+        bars = [
+            SimpleNamespace(symbol="600519", ts=datetime(2026, 7, 28, 9, 35), close=100.0),
+            SimpleNamespace(symbol="600519", ts=datetime(2026, 7, 28, 9, 40), close=101.0),
+        ]
+        snap = SimpleNamespace(symbol="600519", latest=101.0, change_pct=1.0)
+
+        class _Scalars:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def all(self):
+                return self._rows
+
+        class _Result:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def scalars(self):
+                return _Scalars(self._rows)
+
+            def all(self):
+                return self._rows
+
+            def scalar_one_or_none(self):
+                return self._rows
+
+        call_idx = {"n": 0}
+
+        async def _execute(stmt):
+            call_idx["n"] += 1
+            n = call_idx["n"]
+            if n == 1:
+                return _Result(bars)
+            if n == 2:
+                return _Result([snap])
+            if n == 3:
+                return _Result(date(2026, 7, 27))
+            if n == 4:
+                return _Result([("600519", 100.0)])
+            return _Result([])
+
+        db = MagicMock()
+        db.execute = AsyncMock(side_effect=_execute)
+
+        class _Ctx:
+            async def __aenter__(self):
+                return db
+
+            async def __aexit__(self, *a):
+                return False
+
+        factory = MagicMock(return_value=_Ctx())
+        tx_mock = MagicMock()
+
+        with (
+            patch("server.market.minute_bars.get_session_factory", return_value=factory),
+            patch(
+                "server.market.capital_flow.resolve_trade_date",
+                new=AsyncMock(return_value=date(2026, 7, 28)),
+            ),
+            patch("server.market.minute_bars.fetch_minute_bars_tx", tx_mock),
+        ):
+            out = await query_intraday_spark(["600519"])
+
+        self.assertEqual(out["trade_date"], "2026-07-28")
+        self.assertIn("600519", out["items"])
+        item = out["items"]["600519"]
+        self.assertEqual(len(item["points"]), 2)
+        self.assertEqual(item["points"][0]["t"], "09:35")
+        self.assertAlmostEqual(item["prev_close"], 100.0)
+        self.assertEqual(out["meta"]["db_n"], 1)
+        self.assertEqual(out["meta"]["live_n"], 0)
+        self.assertEqual(out["meta"]["empty_n"], 0)
+        self.assertFalse(out["meta"]["cached"])
+        tx_mock.assert_not_called()
+
+    async def test_query_intraday_spark_live_fallback(self) -> None:
+        from datetime import date
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        from server.market.minute_bars import query_intraday_spark
+
+        snap = SimpleNamespace(symbol="600519", latest=101.0, change_pct=1.0)
+        live_bars = [
+            (datetime(2026, 7, 28, 9, 35), 100.0, 101.0, 99.5, 100.5, 1000.0, None),
+            (datetime(2026, 7, 28, 9, 40), 100.5, 101.5, 100.0, 101.0, 900.0, None),
+        ]
+
+        class _Scalars:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def all(self):
+                return self._rows
+
+        class _Result:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def scalars(self):
+                return _Scalars(self._rows)
+
+            def all(self):
+                return self._rows
+
+            def scalar_one_or_none(self):
+                return self._rows
+
+        call_idx = {"n": 0}
+
+        async def _execute(stmt):
+            call_idx["n"] += 1
+            n = call_idx["n"]
+            if n == 1:
+                return _Result([])
+            if n == 2:
+                return _Result([snap])
+            if n == 3:
+                return _Result(date(2026, 7, 27))
+            if n == 4:
+                return _Result([("600519", 100.0)])
+            return _Result([])
+
+        db = MagicMock()
+        db.execute = AsyncMock(side_effect=_execute)
+
+        class _Ctx:
+            async def __aenter__(self):
+                return db
+
+            async def __aexit__(self, *a):
+                return False
+
+        factory = MagicMock(return_value=_Ctx())
+
+        with (
+            patch("server.market.minute_bars.get_session_factory", return_value=factory),
+            patch(
+                "server.market.capital_flow.resolve_trade_date",
+                new=AsyncMock(return_value=date(2026, 7, 28)),
+            ),
+            patch(
+                "server.market.minute_bars.fetch_minute_bars_tx",
+                return_value=live_bars,
+            ) as tx_mock,
+        ):
+            out = await query_intraday_spark(["600519"])
+
+        self.assertIn("600519", out["items"])
+        self.assertEqual(len(out["items"]["600519"]["points"]), 2)
+        self.assertEqual(out["items"]["600519"]["points"][0]["t"], "09:35")
+        self.assertAlmostEqual(out["items"]["600519"]["points"][0]["c"], 100.5)
+        self.assertEqual(out["meta"]["db_n"], 0)
+        self.assertEqual(out["meta"]["live_n"], 1)
+        self.assertEqual(out["meta"]["empty_n"], 0)
+        tx_mock.assert_called_once_with("600519", "5")
+
+    async def test_query_intraday_spark_live_failure_empty(self) -> None:
+        from datetime import date
+        from unittest.mock import AsyncMock, MagicMock
+
+        from server.market.minute_bars import query_intraday_spark
+
+        class _Scalars:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def all(self):
+                return self._rows
+
+        class _Result:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def scalars(self):
+                return _Scalars(self._rows)
+
+            def all(self):
+                return self._rows
+
+            def scalar_one_or_none(self):
+                return self._rows
+
+        call_idx = {"n": 0}
+
+        async def _execute(stmt):
+            call_idx["n"] += 1
+            n = call_idx["n"]
+            if n == 1:
+                return _Result([])
+            if n == 2:
+                return _Result([])
+            if n == 3:
+                return _Result(date(2026, 7, 27))
+            return _Result([])
+
+        db = MagicMock()
+        db.execute = AsyncMock(side_effect=_execute)
+
+        class _Ctx:
+            async def __aenter__(self):
+                return db
+
+            async def __aexit__(self, *a):
+                return False
+
+        factory = MagicMock(return_value=_Ctx())
+
+        with (
+            patch("server.market.minute_bars.get_session_factory", return_value=factory),
+            patch(
+                "server.market.capital_flow.resolve_trade_date",
+                new=AsyncMock(return_value=date(2026, 7, 28)),
+            ),
+            patch(
+                "server.market.minute_bars.fetch_minute_bars_tx",
+                side_effect=RuntimeError("tx down"),
+            ),
+        ):
+            out = await query_intraday_spark(["600519"])
+
+        self.assertNotIn("600519", out["items"])
+        self.assertEqual(out["meta"]["live_n"], 0)
+        self.assertEqual(out["meta"]["empty_n"], 1)
+
+    async def test_query_intraday_spark_cache_hit(self) -> None:
+        from datetime import date
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        from server.market.minute_bars import query_intraday_spark
+
+        bars = [
+            SimpleNamespace(symbol="600519", ts=datetime(2026, 7, 28, 9, 35), close=100.0),
+        ]
+        snap = SimpleNamespace(symbol="600519", latest=100.0, change_pct=0.0)
+
+        class _Scalars:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def all(self):
+                return self._rows
+
+        class _Result:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def scalars(self):
+                return _Scalars(self._rows)
+
+            def all(self):
+                return self._rows
+
+            def scalar_one_or_none(self):
+                return self._rows
+
+        call_idx = {"n": 0}
+
+        async def _execute(stmt):
+            call_idx["n"] += 1
+            n = call_idx["n"]
+            if n == 1:
+                return _Result(bars)
+            if n == 2:
+                return _Result([snap])
+            if n == 3:
+                return _Result(date(2026, 7, 27))
+            if n == 4:
+                return _Result([("600519", 100.0)])
+            return _Result([])
+
+        db = MagicMock()
+        db.execute = AsyncMock(side_effect=_execute)
+
+        class _Ctx:
+            async def __aenter__(self):
+                return db
+
+            async def __aexit__(self, *a):
+                return False
+
+        factory = MagicMock(return_value=_Ctx())
+        tx_mock = MagicMock()
+
+        with (
+            patch("server.market.minute_bars.get_session_factory", return_value=factory),
+            patch(
+                "server.market.capital_flow.resolve_trade_date",
+                new=AsyncMock(return_value=date(2026, 7, 28)),
+            ),
+            patch("server.market.minute_bars.fetch_minute_bars_tx", tx_mock),
+        ):
+            first = await query_intraday_spark(["600519"])
+            second = await query_intraday_spark(["600519"])
+
+        self.assertFalse(first["meta"]["cached"])
+        self.assertTrue(second["meta"]["cached"])
+        self.assertEqual(first["items"], second["items"])
+        self.assertEqual(call_idx["n"], 4)
+        tx_mock.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -237,15 +237,16 @@ async def run_expert_consult(
     bundle: dict[str, Any],
     *,
     quotes: dict[str, dict[str, Any]] | None = None,
+    top_n: int = 5,
 ) -> dict[str, Any]:
     """Four parallel batch consults over the candidate pool."""
     from server.config import get_settings
     from server.core.model_provider import ModelProvider
 
     _ = quotes  # reserved for future quote enrichment
-    items = _pool_items(candidate_pool)
+    items = _pool_items(candidate_pool)[: max(3, min(10, int(top_n)))]
     if not items:
-        return {"experts": [], "by_symbol": {}, "summaries": {}}
+        return {"experts": [], "by_symbol": {}, "summaries": {}, "top_n": top_n}
 
     symbols = [str(it.get("symbol") or "") for it in items if it.get("symbol")]
     news = await _load_symbol_news(symbols)
@@ -279,6 +280,7 @@ async def run_expert_consult(
         "experts": list(results),
         "by_symbol": by_symbol,
         "summaries": summaries,
+        "top_n": top_n,
     }
 
 
@@ -286,6 +288,8 @@ def format_expert_consult_block(consult: dict[str, Any] | None) -> str:
     """Render expert consult for strategy manager user prompt."""
     if not consult:
         return ""
+    if consult.get("disabled"):
+        return "【专家会诊】会诊已关闭\n"
     summaries = consult.get("summaries") if isinstance(consult.get("summaries"), dict) else {}
     by_sym = consult.get("by_symbol") if isinstance(consult.get("by_symbol"), dict) else {}
     if not summaries and not by_sym:
@@ -315,10 +319,13 @@ def consult_meta_light(consult: dict[str, Any] | None) -> dict[str, Any]:
     """Lightweight meta for logs/API."""
     if not consult:
         return {}
+    if consult.get("disabled"):
+        return {"disabled": True}
     return {
         "summaries": dict(consult.get("summaries") or {}),
         "expert_count": len(consult.get("experts") or []),
         "symbol_count": len(consult.get("by_symbol") or {}),
+        "top_n": consult.get("top_n"),
     }
 
 

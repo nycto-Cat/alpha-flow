@@ -162,6 +162,8 @@ type AutoConfig = {
   take_profit_pct?: number;
   max_daily_orders?: number;
   min_interval_minutes?: number;
+  consult_enabled?: boolean;
+  consult_top_n?: number;
   universe?: string;
   mechanical_top_k?: number;
   qty_pct_min?: number;
@@ -1173,6 +1175,7 @@ export function PaperPage() {
                   ["take_profit_pct", "止盈 %", "number"],
                   ["max_daily_orders", "日订单上限（0 = 不限）", "number"],
                   ["min_interval_minutes", "自动决策最小间隔（分钟，0 = 每次触发都运行）", "number"],
+                  ["consult_top_n", "专家会诊 Top-N（3-10）", "number"],
                   ["mechanical_top_k", "机械基准 Top-K", "number"],
                   ["qty_pct_min", "下单比例下限 %", "number"],
                 ] as const
@@ -1197,6 +1200,20 @@ export function PaperPage() {
                   />
                 </label>
               ))}
+              <label className="flex items-center gap-2 self-end pb-2 text-[12px] text-muted">
+                <input
+                  type="checkbox"
+                  className="rounded border-line"
+                  checked={Boolean(autoDraft.consult_enabled ?? true)}
+                  onChange={(e) =>
+                    setAutoDraft((d) => ({
+                      ...d,
+                      consult_enabled: e.target.checked,
+                    }))
+                  }
+                />
+                启用专家会诊（关闭后决策 prompt 显示「会诊已关闭」）
+              </label>
             </div>
             <div className="mt-3 flex gap-2">
               <Button

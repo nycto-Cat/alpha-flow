@@ -117,6 +117,26 @@ async def api_refresh_stocks(archive: bool = Query(False)) -> dict[str, Any]:
     return {**status, **kicked}
 
 
+@router.get("/stocks/intraday-spark")
+async def api_intraday_spark(
+    symbols: str = Query(..., min_length=1, description="Comma-separated symbols, max 100"),
+    trade_date: str | None = Query(None, description="YYYY-MM-DD; default latest trade day"),
+) -> dict[str, Any]:
+    """Batch intraday 5m sparkline for screen table (symbols without bars omitted)."""
+    from datetime import date as date_type
+
+    from server.market import minute_bars as mb
+
+    syms = [s.strip() for s in symbols.split(",") if s.strip()][:100]
+    td: date_type | None = None
+    if trade_date:
+        try:
+            td = date_type.fromisoformat(trade_date[:10])
+        except ValueError as exc:
+            raise HTTPException(400, "invalid trade_date") from exc
+    return await mb.query_intraday_spark(syms, trade_date=td)
+
+
 @router.get("/stocks/{symbol}/minute-bars")
 async def api_stock_minute_bars(
     symbol: str,

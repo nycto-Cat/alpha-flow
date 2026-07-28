@@ -11,6 +11,7 @@ Sources:
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import re
 import time
@@ -684,6 +685,224 @@ def _default_window_days(n: int = 5) -> tuple[datetime, datetime]:
         datetime(start_d.year, start_d.month, start_d.day, 0, 0, 0),
         datetime(end_d.year, end_d.month, end_d.day, 23, 59, 59),
     )
+
+
+def _prev_close_from_snapshot(latest: float | None, change_pct: float | None) -> float | None:
+    """Derive昨收 from snapshot latest + change_pct when no prev_close column."""
+    if latest is None or change_pct is None:
+        return None
+    try:
+        lat = float(latest)
+        pct = float(change_pct)
+        denom = 1.0 + pct / 100.0
+        if denom == 0:
+            return None
+        return lat / denom
+    except (TypeError, ValueError):
+        return None
+
+
+def _spark_points_from_ts_close(rows: list[tuple[Any, float]]) -> list[dict[str, Any]]:
+    points: list[dict[str, Any]] = []
+    for ts, close in rows:
+        if isinstance(ts, datetime):
+            t = ts.strftime("%H:%M")
+        else:
+            t = str(ts)[11:16] if len(str(ts)) >= 16 else str(ts)
+        points.append({"t": t, "c": float(close)})
+    return points
+
+
+def _live_bars_to_points(bars: list[BarTuple], trade_date: date) -> list[dict[str, Any]]:
+    day_rows = sorted(
+        ((b[0], b[4]) for b in bars if b[0].date() == trade_date),
+        key=lambda x: x[0],
+    )
+    return _spark_points_from_ts_close(day_rows)
+
+
+_SPARK_CACHE: dict[tuple[date, tuple[str, ...]], tuple[dict[str, Any], float]] = {}
+_SPARK_CACHE_TTL_S = 60.0
+_SPARK_CACHE_MAX_KEYS = 200
+_LIVE_FETCH_TIMEOUT_S = 3.0
+_LIVE_FETCH_CONCURRENCY = 10
+
+
+def _spark_cache_get(key: tuple[date, tuple[str, ...]]) -> dict[str, Any] | None:
+    entry = _SPARK_CACHE.get(key)
+    if entry is None:
+        return None
+    result, written_at = entry
+    if time.time() - written_at > _SPARK_CACHE_TTL_S:
+        _SPARK_CACHE.pop(key, None)
+        return None
+    out = copy.deepcopy(result)
+    meta = dict(out.get("meta") or {})
+    meta["cached"] = True
+    out["meta"] = meta
+    return out
+
+
+def _spark_cache_put(key: tuple[date, tuple[str, ...]], result: dict[str, Any]) -> None:
+    if len(_SPARK_CACHE) > _SPARK_CACHE_MAX_KEYS:
+        sorted_keys = sorted(_SPARK_CACHE, key=lambda k: _SPARK_CACHE[k][1])
+        for old_key in sorted_keys[: len(sorted_keys) // 2]:
+            _SPARK_CACHE.pop(old_key, None)
+    stored = copy.deepcopy(result)
+    meta = dict(stored.get("meta") or {})
+    meta["cached"] = False
+    stored["meta"] = meta
+    _SPARK_CACHE[key] = (stored, time.time())
+
+
+async def _fetch_live_spark_points(symbol: str, trade_date: date) -> list[dict[str, Any]] | None:
+    try:
+        bars = await asyncio.wait_for(
+            asyncio.to_thread(fetch_minute_bars_tx, symbol, "5"),
+            timeout=_LIVE_FETCH_TIMEOUT_S,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("intraday spark live fetch fail %s: %s", symbol, exc)
+        return None
+    points = _live_bars_to_points(bars, trade_date)
+    return points or None
+
+
+async def query_intraday_spark(
+    symbols: list[str],
+    *,
+    trade_date: date | None = None,
+) -> dict[str, Any]:
+    """Batch intraday 5m sparkline points + prev_close for screen table."""
+    from server.market.capital_flow import resolve_trade_date
+
+    codes = [normalize_symbol(s) for s in symbols if s][:100]
+    if not codes:
+        return {
+            "trade_date": "",
+            "items": {},
+            "meta": {"db_n": 0, "live_n": 0, "empty_n": 0, "cached": False},
+        }
+
+    td = await resolve_trade_date(trade_date)
+    cache_key = (td, tuple(sorted(codes)))
+    cached = _spark_cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    day_start = datetime(td.year, td.month, td.day, 9, 30, 0)
+    day_end = datetime(td.year, td.month, td.day, 23, 59, 59)
+
+    factory = get_session_factory()
+    async with factory() as db:
+        bar_rows = (
+            await db.execute(
+                select(StockMinuteBar)
+                .where(
+                    StockMinuteBar.symbol.in_(codes),
+                    StockMinuteBar.period == "5",
+                    StockMinuteBar.ts >= day_start,
+                    StockMinuteBar.ts <= day_end,
+                )
+                .order_by(StockMinuteBar.symbol, StockMinuteBar.ts)
+            )
+        ).scalars().all()
+
+        snaps = (
+            await db.execute(select(StockSnapshot).where(StockSnapshot.symbol.in_(codes)))
+        ).scalars().all()
+
+        prev_td = (
+            await db.execute(
+                select(func.max(StockDaily.trade_date)).where(StockDaily.trade_date < td)
+            )
+        ).scalar_one_or_none()
+
+        daily_prev: dict[str, float] = {}
+        if prev_td is not None:
+            daily_rows = (
+                await db.execute(
+                    select(StockDaily.symbol, StockDaily.close).where(
+                        StockDaily.trade_date == prev_td,
+                        StockDaily.symbol.in_(codes),
+                        StockDaily.close.isnot(None),
+                    )
+                )
+            ).all()
+            daily_prev = {
+                normalize_symbol(sym): float(close)
+                for sym, close in daily_rows
+                if close is not None
+            }
+
+    prev_by_sym: dict[str, float | None] = {sym: None for sym in codes}
+    for snap in snaps:
+        sym = normalize_symbol(snap.symbol)
+        pc = _prev_close_from_snapshot(snap.latest, snap.change_pct)
+        if pc is None and sym in daily_prev:
+            pc = daily_prev[sym]
+        prev_by_sym[sym] = pc
+
+    for sym in codes:
+        if prev_by_sym.get(sym) is None and sym in daily_prev:
+            prev_by_sym[sym] = daily_prev[sym]
+
+    by_sym_bars: dict[str, list[StockMinuteBar]] = {}
+    for row in bar_rows:
+        sym = normalize_symbol(row.symbol)
+        by_sym_bars.setdefault(sym, []).append(row)
+
+    items: dict[str, dict[str, Any]] = {}
+    db_n = 0
+    for sym, bars in by_sym_bars.items():
+        if not bars:
+            continue
+        points = _spark_points_from_ts_close([(b.ts, b.close) for b in bars])
+        items[sym] = {
+            "points": points,
+            "prev_close": prev_by_sym.get(sym),
+        }
+        db_n += 1
+
+    missing = [sym for sym in codes if sym not in items]
+    live_n = 0
+    if missing:
+        sem = asyncio.Semaphore(_LIVE_FETCH_CONCURRENCY)
+
+        async def _fetch_one(sym: str) -> tuple[str, list[dict[str, Any]] | None]:
+            async with sem:
+                pts = await _fetch_live_spark_points(sym, td)
+                return sym, pts
+
+        live_results = await asyncio.gather(
+            *[_fetch_one(sym) for sym in missing],
+            return_exceptions=True,
+        )
+        for raw in live_results:
+            if isinstance(raw, BaseException):
+                continue
+            sym, points = raw
+            if not points:
+                continue
+            items[sym] = {
+                "points": points,
+                "prev_close": prev_by_sym.get(sym),
+            }
+            live_n += 1
+
+    empty_n = len(codes) - len(items)
+    result = {
+        "trade_date": td.isoformat(),
+        "items": items,
+        "meta": {
+            "db_n": db_n,
+            "live_n": live_n,
+            "empty_n": empty_n,
+            "cached": False,
+        },
+    }
+    _spark_cache_put(cache_key, result)
+    return copy.deepcopy(result)
 
 
 async def query_minute_bars(

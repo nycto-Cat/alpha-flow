@@ -32,6 +32,10 @@ class TestExpertConsultFormat(unittest.TestCase):
         self.assertIn("600519", block)
         self.assertIn("bullish", block)
 
+    def test_format_block_disabled(self) -> None:
+        block = format_expert_consult_block({"disabled": True})
+        self.assertIn("会诊已关闭", block)
+
     def test_apply_veto_replaces_actions(self) -> None:
         decision = {
             "summary": "买入",

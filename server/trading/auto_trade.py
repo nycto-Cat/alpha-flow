@@ -273,6 +273,16 @@ def _pct_to_shares(
     return min(q, int(base // LOT_SIZE) * LOT_SIZE)
 
 
+def _clamp_consult_top_n(n: int) -> int:
+    return max(3, min(10, int(n)))
+
+
+def _cfg_bool(cfg: dict[str, Any], key: str, default: bool) -> bool:
+    if key not in cfg or cfg.get(key) is None:
+        return default
+    return bool(cfg[key])
+
+
 async def llm_decide(
     bundle: dict[str, Any],
     progress: dict[str, Any],
@@ -518,7 +528,19 @@ async def run_auto_trade(*, as_of: date | None = None, force: bool = False) -> d
             last_decision = await _load_last_decision(quotes)
     bundle["last_decision"] = last_decision
 
-    expert_consult = await run_expert_consult(candidate_pool, bundle, quotes=quotes)
+    consult_enabled = _cfg_bool(cfg, "consult_enabled", True)
+    consult_top_n = _clamp_consult_top_n(_cfg_int(cfg, "consult_top_n", 5))
+    if consult_enabled:
+        expert_consult = await run_expert_consult(
+            candidate_pool, bundle, quotes=quotes, top_n=consult_top_n
+        )
+    else:
+        expert_consult = {
+            "disabled": True,
+            "experts": [],
+            "by_symbol": {},
+            "summaries": {},
+        }
     bundle["expert_consult"] = expert_consult
 
     today_orders = await te.list_orders(days=1)

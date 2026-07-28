@@ -13,6 +13,7 @@ import {
   TR,
 } from "../components/ui";
 import { CapitalFlowPanel } from "../components/CapitalFlowPanel";
+import { Sparkline } from "../components/Sparkline";
 import { TagAssignPicker } from "../components/TagAssignPicker";
 import { formatCnDateTime, formatDataAsOf } from "../lib/dataAsOf";
 
@@ -69,11 +70,13 @@ const COLS: {
   hint?: string;
   numeric?: boolean;
   limitedField?: string;
+  sortable?: boolean;
 }[] = [
   { key: "symbol", label: "代码", hint: "证券代码" },
   { key: "name", label: "名称", hint: "证券简称" },
   { key: "latest", label: "最新价", hint: "最近成交价（元）", numeric: true },
   { key: "change_pct", label: "涨跌幅", hint: "相对昨收的涨跌百分比", numeric: true },
+  { key: "intraday", label: "分时", sortable: false },
   { key: "volume", label: "成交量", hint: "成交股数", numeric: true },
   { key: "turnover", label: "成交额", hint: "成交金额（元）", numeric: true },
   {
@@ -117,6 +120,8 @@ type SourceCapabilities = {
   banner?: string | null;
   field_notes?: Record<string, string>;
 };
+
+type SparkItem = { points: { t: string; c: number }[]; prev_close: number | null };
 
 /** Exactly one UI phase at a time for the status strip. */
 type LoadPhase = "idle" | "initial" | "refreshing" | "failed";
@@ -168,6 +173,7 @@ export function StocksPage() {
   const [size] = useState(100);
   const [total, setTotal] = useState(0);
   const [items, setItems] = useState<StockRow[]>([]);
+  const [spark, setSpark] = useState<Record<string, SparkItem>>({});
   const [meta, setMeta] = useState<{
     snapshot_time: string | null;
     source: string;
@@ -201,6 +207,8 @@ export function StocksPage() {
   const hasLoadedOnceRef = useRef(false);
   const pbEnrichPollRef = useRef<number | null>(null);
   const pbEnrichTriesRef = useRef(0);
+  const sparkAbortRef = useRef<AbortController | null>(null);
+  const sparkDebounceRef = useRef<number | null>(null);
 
   const chipFilters = useMemo(() => {
     const f: Record<string, number | string> = {};
@@ -433,6 +441,48 @@ export function StocksPage() {
 
   useEffect(() => () => stopPolling(), [stopPolling]);
 
+  useEffect(() => {
+    if (pageTab !== "screen" || items.length === 0) {
+      setSpark({});
+      return;
+    }
+
+    const syms = items.map((i) => i.symbol).slice(0, 100);
+    if (sparkDebounceRef.current != null) {
+      window.clearTimeout(sparkDebounceRef.current);
+    }
+
+    sparkDebounceRef.current = window.setTimeout(() => {
+      sparkAbortRef.current?.abort();
+      const ac = new AbortController();
+      sparkAbortRef.current = ac;
+      const qs = new URLSearchParams({ symbols: syms.join(",") });
+      void (async () => {
+        try {
+          const res = await fetch(`/api/stocks/intraday-spark?${qs.toString()}`, {
+            signal: ac.signal,
+          });
+          if (!res.ok) {
+            if (!ac.signal.aborted) setSpark({});
+            return;
+          }
+          const data = (await res.json()) as { items?: Record<string, SparkItem> };
+          if (!ac.signal.aborted) setSpark(data.items || {});
+        } catch {
+          if (!ac.signal.aborted) setSpark({});
+        }
+      })();
+    }, 200);
+
+    return () => {
+      if (sparkDebounceRef.current != null) {
+        window.clearTimeout(sparkDebounceRef.current);
+        sparkDebounceRef.current = null;
+      }
+      sparkAbortRef.current?.abort();
+    };
+  }, [pageTab, items]);
+
   const needsPbEnrichPoll = useMemo(() => {
     const src = meta.source || "";
     const limitedSrc =
@@ -519,7 +569,7 @@ export function StocksPage() {
   };
 
   const toggleSort = (key: string) => {
-    if (key === "boards" || key === "tags") return;
+    if (key === "boards" || key === "tags" || key === "intraday") return;
     if (sort === key) {
       setOrder((o) => (o === "desc" ? "asc" : "desc"));
     } else {
@@ -1022,7 +1072,9 @@ export function StocksPage() {
                 {COLS.map((c) => {
                   const limited =
                     Boolean(c.limitedField) && unsupportedFields.has(c.limitedField!);
-                  const sortable = c.key !== "boards" && c.key !== "tags";
+                  const sortable =
+                    c.sortable !== false && c.key !== "boards" && c.key !== "tags";
+                  const intradayCol = c.key === "intraday";
                   return (
                     <TH
                       key={c.key}
@@ -1030,11 +1082,14 @@ export function StocksPage() {
                         c.numeric ? "text-right" : "",
                         sortable ? "cursor-pointer" : "",
                         limited ? "text-muted/55" : "",
+                        intradayCol ? "hidden w-[110px] min-w-[110px] max-w-[110px] sm:table-cell" : "",
                       ].join(" ")}
                       title={
-                        limited
-                          ? `${c.hint || c.label}（当前数据源暂不提供，后台补全中）`
-                          : c.hint || c.label
+                        intradayCol
+                          ? "当日分时（5分钟）"
+                          : limited
+                            ? `${c.hint || c.label}（当前数据源暂不提供，后台补全中）`
+                            : c.hint || c.label
                       }
                       onClick={() => sortable && toggleSort(c.key)}
                     >
@@ -1079,6 +1134,15 @@ export function StocksPage() {
                       {row.change_pct == null
                         ? "—"
                         : `${row.change_pct >= 0 ? "+" : ""}${fmtNum(row.change_pct)}%`}
+                    </TD>
+                    <TD
+                      className="hidden w-[110px] min-w-[110px] max-w-[110px] py-1 sm:table-cell"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <Sparkline
+                        points={spark[row.symbol]?.points ?? []}
+                        prevClose={spark[row.symbol]?.prev_close ?? null}
+                      />
                     </TD>
                     <TD className="text-right font-num">{fmtNum(row.volume, 0)}</TD>
                     <TD className="text-right font-num">{fmtNum(row.turnover, 0)}</TD>
