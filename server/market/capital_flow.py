@@ -1349,7 +1349,7 @@ async def rank_flow(
     scope = (scope or SCOPE_INDUSTRY).strip().lower()
     if scope not in (SCOPE_INDUSTRY, SCOPE_BOARD, SCOPE_STOCK):
         return {"ok": False, "error": f"scope must be industry|board|stock, got {scope}"}
-    top_n = max(1, min(int(top_n or 20), 100))
+    top_n = max(1, min(int(top_n or 20), 2000))
 
     # Snapshot filters only apply to stock scope
     if scope != SCOPE_STOCK:

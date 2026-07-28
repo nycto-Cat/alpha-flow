@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from server.plugins.backtest_engine import run_factor_backtest
@@ -402,3 +402,90 @@ async def api_predictions_replay_run(body: ReplayRunBody) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"replay failed: {exc}") from exc
     return {"ok": True, "result": result}
+
+
+# ---- Signal-layer mechanical replay (no LLM) ----
+
+
+class SignalReplayBody(BaseModel):
+    start: str
+    end: str
+    top_k: int = Field(4, ge=1, le=20)
+    max_position_pct: float = Field(40.0, ge=5.0, le=100.0)
+    initial_cash: float = Field(10000.0, gt=0)
+    universe: str = "CSI300"
+
+
+@router.post("/research/signal-replay")
+async def api_signal_replay_start(body: SignalReplayBody) -> dict[str, Any]:
+    from datetime import date as date_cls
+    from uuid import uuid4
+
+    from server.trading import signal_replay as sr
+
+    try:
+        start = date_cls.fromisoformat(body.start[:10])
+        end = date_cls.fromisoformat(body.end[:10])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"bad date: {exc}") from exc
+    if end < start:
+        raise HTTPException(status_code=422, detail="end before start")
+    if (end - start).days > sr.MAX_RANGE_DAYS:
+        raise HTTPException(status_code=422, detail=f"range exceeds {sr.MAX_RANGE_DAYS} days")
+
+    run_id = uuid4().hex
+    params = {
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "top_k": int(body.top_k),
+        "max_position_pct": float(body.max_position_pct),
+        "initial_cash": float(body.initial_cash),
+        "universe": body.universe or "CSI300",
+    }
+    await sr.create_run_record(run_id, params=params)
+    asyncio.create_task(
+        sr.execute_run_background(
+            run_id,
+            start=start,
+            end=end,
+            top_k=int(body.top_k),
+            max_position_pct=float(body.max_position_pct),
+            initial_cash=float(body.initial_cash),
+            universe=body.universe or "CSI300",
+        )
+    )
+    return {"run_id": run_id}
+
+
+@router.get("/research/signal-replay")
+async def api_signal_replay_list(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=10, le=50),
+) -> dict[str, Any]:
+    from server.trading import signal_replay as sr
+
+    return await sr.list_signal_replay_runs(page=page, page_size=page_size)
+
+
+@router.get("/research/signal-replay/{run_id}")
+async def api_signal_replay_detail(
+    run_id: str,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=10, le=50),
+) -> dict[str, Any]:
+    from server.trading import signal_replay as sr
+
+    row = await sr.get_signal_replay_run(run_id, page=page, page_size=page_size)
+    if row is None:
+        raise HTTPException(status_code=404, detail="signal replay run not found")
+    return row
+
+
+@router.delete("/research/signal-replay/{run_id}")
+async def api_signal_replay_delete(run_id: str) -> dict[str, Any]:
+    from server.trading import signal_replay as sr
+
+    row = await sr.delete_signal_replay_run(run_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="signal replay run not found")
+    return row

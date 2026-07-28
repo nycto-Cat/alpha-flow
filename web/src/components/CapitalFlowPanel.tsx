@@ -107,12 +107,14 @@ function labelTone(label: string | null | undefined): "fresh" | "warn" | "muted"
 
 function RankTable({
   title,
+  countLabel,
   items,
   loading,
   selected,
   onToggle,
 }: {
   title: string;
+  countLabel: string;
   items: RankItem[];
   loading?: boolean;
   selected: Set<string>;
@@ -125,14 +127,21 @@ function RankTable({
 
   return (
     <div className="rounded-[8px] border border-line bg-panel p-4">
-      <h3 className="mb-3 text-[14px] font-medium text-ink">{title}</h3>
+      <h3 className="mb-3 text-[14px] font-medium text-ink">
+        {title}
+        {!loading && sorted.length > 0 ? (
+          <span className="ml-2 text-[12px] font-normal text-muted">
+            共 {sorted.length} 个{countLabel}
+          </span>
+        ) : null}
+      </h3>
       <p className="mb-2 text-[11px] text-muted">点击行加入累计趋势图（最多 {MAX_TREND_KEYS} 条）</p>
       {loading ? (
         <p className="py-8 text-center text-[13px] text-muted">加载中…</p>
       ) : sorted.length === 0 ? (
         <p className="py-8 text-center text-[13px] text-muted">暂无资金流数据</p>
       ) : (
-        <div className="max-h-[420px] overflow-auto">
+        <div className="max-h-[480px] overflow-y-auto">
           <table className="w-full text-left text-[12px]">
             <thead className="sticky top-0 bg-panel text-muted">
               <tr className="border-b border-line">
@@ -620,7 +629,7 @@ export function CapitalFlowPanel() {
           scope,
           start,
           end,
-          top_n: "20",
+          top_n: "2000",
         });
         const r = await fetch(`/api/capital/rank?${qs}`);
         const data = await r.json();
@@ -634,7 +643,7 @@ export function CapitalFlowPanel() {
           seen.add(it.scope_key);
           merged.push(it);
         }
-        setItems(merged.slice(0, 24));
+        setItems(merged);
         if (typeof data.estimate_ratio === "number") setEstimateRatio(data.estimate_ratio);
         if (data.real_since) setRealSince(data.real_since);
       } catch (e) {
@@ -841,6 +850,7 @@ export function CapitalFlowPanel() {
       <div className="grid gap-4 xl:grid-cols-2">
         <RankTable
           title="行业资金流排行"
+          countLabel="行业"
           items={indItems}
           loading={indLoading}
           selected={cumScope === "industry" ? selectedSet : new Set()}
@@ -848,6 +858,7 @@ export function CapitalFlowPanel() {
         />
         <RankTable
           title="板块/标签资金流排行"
+          countLabel="板块"
           items={boardItems}
           loading={boardLoading}
           selected={cumScope === "board" ? selectedSet : new Set()}

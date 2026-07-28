@@ -13,6 +13,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    PrimaryKeyConstraint,
     String,
     Text,
     UniqueConstraint,
@@ -826,6 +827,40 @@ class TradeAccountDaily(Base):
     hs300_close: Mapped[float | None] = mapped_column(Float, nullable=True)
     hs300_return: Mapped[float | None] = mapped_column(Float, nullable=True)
     meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+
+
+class SignalReplayRun(Base):
+    """Signal-layer candidate-pool mechanical replay run."""
+
+    __tablename__ = "signal_replay_runs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    params: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="running")
+    summary: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+
+
+class SignalReplayDaily(Base):
+    """Per-day equity / trades for a signal replay run."""
+
+    __tablename__ = "signal_replay_daily"
+    __table_args__ = (
+        PrimaryKeyConstraint("run_id", "trade_date", name="pk_signal_replay_daily"),
+        Index("ix_signal_replay_daily_run_date", "run_id", "trade_date"),
+    )
+
+    run_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("signal_replay_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    equity: Mapped[float] = mapped_column(Float, nullable=False)
+    cash: Mapped[float] = mapped_column(Float, nullable=False)
+    positions: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    trades: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    pool: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
 
 
 class AutoTradeLog(Base):

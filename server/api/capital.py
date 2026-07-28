@@ -17,7 +17,7 @@ async def api_capital_rank(
     days: int | None = Query(None, description="1|3|5|10；与 start/end 二选一"),
     start: str | None = Query(None, description="YYYY-MM-DD；与 days 二选一"),
     end: str | None = Query(None, description="YYYY-MM-DD；与 days 二选一"),
-    top_n: int = Query(20, ge=1, le=100),
+    top_n: int = Query(20, ge=1, le=2000),
 ) -> dict[str, Any]:
     use_range = bool(start or end)
     if use_range and days is not None:
