@@ -150,7 +150,9 @@ def guard_order(order: ProposedOrder, ctx: GuardContext) -> GuardVerdict:
     if side == "sell" and is_limit_down(code, q):
         return GuardVerdict(False, "limit_down", f"{code} 跌停，禁止卖出")
 
-    if ctx.today_order_count + ctx.orders_accepted >= int(ctx.max_daily_orders):
+    if int(ctx.max_daily_orders) > 0 and ctx.today_order_count + ctx.orders_accepted >= int(
+        ctx.max_daily_orders
+    ):
         return GuardVerdict(False, "daily_order_cap", f"已达日订单上限 {ctx.max_daily_orders}")
 
     qty = float(order.quantity or 0)

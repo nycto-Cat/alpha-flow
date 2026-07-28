@@ -110,6 +110,7 @@ type AutoConfig = {
   stop_loss_pct?: number;
   take_profit_pct?: number;
   max_daily_orders?: number;
+  min_interval_minutes?: number;
   universe?: string;
   mechanical_top_k?: number;
   qty_pct_min?: number;
@@ -387,7 +388,7 @@ export function PaperPage() {
     const turningOn = !autoDraft.enabled;
     if (turningOn) {
       const ok = window.confirm(
-        "确认开启自动交易？将按目标收益与风控硬闸门在每个交易日 15:40 自动下单（默认关，可随时关闭）。",
+        "确认开启自动交易？将按目标收益与风控硬闸门在交易时段内周期性决策下单（间隔可调；默认关，可随时关闭）。",
       );
       if (!ok) return;
       await saveAutoConfig({ ...autoDraft, enabled: true }, true);
@@ -1093,7 +1094,8 @@ export function PaperPage() {
                   ["max_position_pct", "单票仓位 %", "number"],
                   ["stop_loss_pct", "止损 %", "number"],
                   ["take_profit_pct", "止盈 %", "number"],
-                  ["max_daily_orders", "日订单上限", "number"],
+                  ["max_daily_orders", "日订单上限（0 = 不限）", "number"],
+                  ["min_interval_minutes", "自动决策最小间隔（分钟，0 = 每次触发都运行）", "number"],
                   ["mechanical_top_k", "机械基准 Top-K", "number"],
                   ["qty_pct_min", "下单比例下限 %", "number"],
                 ] as const
@@ -1132,14 +1134,14 @@ export function PaperPage() {
                 保存设置
               </Button>
               <p className="self-center text-[11px] text-muted">
-                风控在代码层强制；15:40 任务执行。宇宙：{autoDraft.universe || "全A非ST"}
+                风控在代码层强制；交易时段内按间隔周期性执行。宇宙：{autoDraft.universe || "全A非ST"}
               </p>
             </div>
           </div>
 
           {autoLogs.length === 0 ? (
             <p className="rounded-[8px] border border-line bg-panel py-8 text-center text-[13px] text-muted">
-              暂无自动交易运行日志。开启后每个交易日 15:40 写入；完整决策见「决策日志」Tab。
+              暂无自动交易运行日志。开启后交易时段内按间隔写入；完整决策见「决策日志」Tab。
             </p>
           ) : (
             <div className="space-y-3">

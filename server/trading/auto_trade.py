@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
@@ -37,6 +37,48 @@ DECISION_SCHEMA_HINT = """只输出 JSON（不要 markdown）：
 约束：actions 可为空数组，但若当日无交易必须含一条 side=hold 且 rationale 非空；
 quantity_pct 为相对可用资金(买入)或持仓(卖出)的百分比；
 symbol 必须选自下方候选池；池外买入仅当 pool_override=true 且 rationale 超过 200 字。"""
+
+
+def _cfg_int(cfg: dict[str, Any], key: str, default: int) -> int:
+    """Read int config; preserve 0 (do not treat as missing)."""
+    if key not in cfg or cfg.get(key) is None or cfg.get(key) == "":
+        return int(default)
+    return int(cfg[key])
+
+
+async def _latest_auto_log_created_at() -> datetime | None:
+    factory = get_session_factory()
+    async with factory() as db:
+        row = (
+            await db.execute(select(AutoTradeLog).order_by(AutoTradeLog.created_at.desc()).limit(1))
+        ).scalar_one_or_none()
+        return row.created_at if row else None
+
+
+def _throttle_skip(
+    *,
+    min_interval_minutes: int,
+    last_at: datetime | None,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Return skipped payload when within min interval; else None."""
+    if min_interval_minutes <= 0 or last_at is None:
+        return None
+    now = now or datetime.now(timezone.utc)
+    last = last_at
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    elapsed = (now - last.astimezone(timezone.utc)).total_seconds()
+    need = float(min_interval_minutes) * 60.0
+    if elapsed >= need:
+        return None
+    next_after = last.astimezone(timezone.utc) + timedelta(minutes=min_interval_minutes)
+    return {
+        "ok": True,
+        "skipped": "throttled",
+        "next_after": next_after.isoformat(),
+        "min_interval_minutes": min_interval_minutes,
+    }
 
 
 async def _tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -283,13 +325,24 @@ async def _save_decision_card(*, symbol: str, side: str, rationale: str, meta: d
 
 
 async def run_auto_trade(*, as_of: date | None = None, force: bool = False) -> dict[str, Any]:
-    """Main entry for builtin_auto_trade job."""
+    """Main entry for builtin_auto_trade job (session + interval gated unless force)."""
+    from server.plugins.akshare_bridge import is_cn_a_session
     from server.trading.candidate_pool import build_candidate_pool, clamp_quantity_pct
     from server.trading import mechanical as mech
 
     cfg = await acfg.get_auto_config()
     if not cfg.get("enabled") and not force:
         return {"ok": True, "skipped": True, "reason": "auto_trade disabled"}
+
+    if not force and not is_cn_a_session():
+        return {"ok": True, "skipped": "off_hours"}
+
+    min_interval = _cfg_int(cfg, "min_interval_minutes", 30)
+    if not force and min_interval > 0:
+        last_at = await _latest_auto_log_created_at()
+        throttled = _throttle_skip(min_interval_minutes=min_interval, last_at=last_at)
+        if throttled:
+            return throttled
 
     day = as_of or cn_trade_date()
     await te.ensure_mechanical_account()
@@ -341,7 +394,7 @@ async def run_auto_trade(*, as_of: date | None = None, force: bool = False) -> d
         total_assets=max(equity, 1.0),
         max_positions=int(cfg.get("max_positions") or 4),
         max_position_pct=max_pos_pct,
-        max_daily_orders=int(cfg.get("max_daily_orders") or 4),
+        max_daily_orders=_cfg_int(cfg, "max_daily_orders", 0),
         today_order_count=today_count,
         positions=positions_map,
         quotes=quotes,

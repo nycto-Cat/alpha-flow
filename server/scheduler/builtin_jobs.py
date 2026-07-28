@@ -729,7 +729,7 @@ async def job_trade_settle(job_id: str, **_kw: Any) -> dict[str, Any]:
 
 
 async def job_auto_trade(job_id: str, **_kw: Any) -> dict[str, Any]:
-    """15:40 paper auto-trade (skip when trading.auto.enabled=false)."""
+    """Intraday paper auto-trade (skip when trading.auto.enabled=false / off_hours / throttled)."""
     from server.trading import auto_trade as at
 
     try:
@@ -745,10 +745,12 @@ async def job_auto_trade(job_id: str, **_kw: Any) -> dict[str, Any]:
             push_mode="timeline_only",
         )
     if result.get("skipped"):
+        skip = result.get("skipped")
+        reason = result.get("reason") or skip
         await append_run_log(
             job_id,
             status="ok",
-            message="auto_trade disabled — skipped",
+            message=f"auto_trade skipped — {reason}",
             detail=result,
         )
         return {**result, "skipped": True}
@@ -1260,10 +1262,10 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
     {
         "id": "builtin_auto_trade",
         "name": "模拟盘自动交易",
-        "cron": "40 15 * * mon-fri",
+        "cron": "*/15 9-14 * * mon-fri",
         "role_id": "strategy_manager",
         "handler": "auto_trade",
-        "prompt": "15:40 目标驱动自动交易（代码风控硬闸门 + 决策卡片留痕）；enabled=false 跳过",
+        "prompt": "交易时段内周期性目标驱动自动交易（间隔可调；代码风控硬闸门 + 决策卡片留痕）；enabled=false 跳过",
         "push_mode": "timeline_only",
     },
     {

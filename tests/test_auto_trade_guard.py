@@ -161,6 +161,15 @@ class TestGuardRules(unittest.TestCase):
         self.assertFalse(v.ok)
         self.assertEqual(v.code, "daily_order_cap")
 
+    def test_daily_order_cap_zero_unlimited(self) -> None:
+        ctx = _ctx(max_daily_orders=0, today_order_count=100)
+        v = guard_order(
+            ProposedOrder(symbol="600519", side="buy", quantity=100, rationale="不限次", price=10.0),
+            ctx,
+        )
+        self.assertNotEqual(v.code, "daily_order_cap")
+        self.assertTrue(v.ok)
+
     def test_empty_rationale_rejected(self) -> None:
         ctx = _ctx()
         v = guard_order(
@@ -392,6 +401,162 @@ class TestAutoTradePromptEnrich(unittest.IsolatedAsyncioTestCase):
         self.assertIn("industry=白酒", user)
         self.assertIn("贵州茅台", user)
         self.assertIn("禁止凭记忆补充行业", system)
+
+
+class TestAutoTradeGates(unittest.IsolatedAsyncioTestCase):
+    async def test_off_hours_skips_without_llm(self) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from server.trading import auto_trade as at
+
+        with (
+            patch.object(
+                at.acfg,
+                "get_auto_config",
+                new=AsyncMock(
+                    return_value={
+                        "enabled": True,
+                        "min_interval_minutes": 30,
+                        "max_daily_orders": 0,
+                    }
+                ),
+            ),
+            patch("server.plugins.akshare_bridge.is_cn_a_session", return_value=False),
+            patch.object(at, "collect_market_bundle", new=AsyncMock()) as collect,
+            patch.object(at, "llm_decide", new=AsyncMock()) as decide,
+        ):
+            result = await at.run_auto_trade(force=False)
+        self.assertEqual(result.get("skipped"), "off_hours")
+        collect.assert_not_called()
+        decide.assert_not_called()
+
+    async def test_throttled_within_interval(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, patch
+
+        from server.trading import auto_trade as at
+
+        last = datetime.now(timezone.utc) - timedelta(minutes=5)
+        with (
+            patch.object(
+                at.acfg,
+                "get_auto_config",
+                new=AsyncMock(
+                    return_value={
+                        "enabled": True,
+                        "min_interval_minutes": 30,
+                        "max_daily_orders": 0,
+                    }
+                ),
+            ),
+            patch("server.plugins.akshare_bridge.is_cn_a_session", return_value=True),
+            patch.object(at, "_latest_auto_log_created_at", new=AsyncMock(return_value=last)),
+            patch.object(at, "collect_market_bundle", new=AsyncMock()) as collect,
+            patch.object(at, "llm_decide", new=AsyncMock()) as decide,
+        ):
+            result = await at.run_auto_trade(force=False)
+        self.assertEqual(result.get("skipped"), "throttled")
+        self.assertIn("next_after", result)
+        collect.assert_not_called()
+        decide.assert_not_called()
+
+    async def test_force_skips_session_and_throttle_gates(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, patch
+
+        from server.trading import auto_trade as at
+
+        last = datetime.now(timezone.utc) - timedelta(minutes=1)
+        with (
+            patch.object(
+                at.acfg,
+                "get_auto_config",
+                new=AsyncMock(
+                    return_value={
+                        "enabled": False,
+                        "min_interval_minutes": 30,
+                        "max_daily_orders": 0,
+                        "max_positions": 4,
+                        "max_position_pct": 40,
+                        "qty_pct_min": 5,
+                        "stop_loss_pct": -8,
+                        "take_profit_pct": 15,
+                        "mechanical_top_k": 4,
+                    }
+                ),
+            ),
+            patch("server.plugins.akshare_bridge.is_cn_a_session", return_value=False),
+            patch.object(at, "_latest_auto_log_created_at", new=AsyncMock(return_value=last)),
+            patch.object(at.te, "ensure_mechanical_account", new=AsyncMock()),
+            patch.object(
+                at,
+                "collect_market_bundle",
+                new=AsyncMock(
+                    return_value={
+                        "account": {"cash": 10000, "total_assets": 10000},
+                        "positions": [],
+                        "rank_by_composite": {"data": {}},
+                        "capital_flow_rank": {"data": {}},
+                        "flow_divergence": {"data": {}},
+                    }
+                ),
+            ),
+            patch.object(at, "_load_quotes", new=AsyncMock(return_value={})),
+            patch(
+                "server.trading.mechanical.run_mechanical_rebalance",
+                new=AsyncMock(return_value={"executed": [], "top_k": 4}),
+            ),
+            patch.object(at.te, "list_orders", new=AsyncMock(return_value=[])),
+            patch.object(
+                at,
+                "llm_decide",
+                new=AsyncMock(
+                    return_value={
+                        "summary": "观望",
+                        "actions": [
+                            {"symbol": "", "side": "hold", "quantity_pct": 0, "rationale": "force观望"}
+                        ],
+                    }
+                ),
+            ) as decide,
+            patch.object(at.acfg, "maybe_close_round_on_progress", new=AsyncMock(side_effect=lambda c, **_k: c)),
+            patch.object(
+                at.acfg,
+                "progress_snapshot",
+                return_value={
+                    "current_return_pct": 0,
+                    "target_return_pct": 10,
+                    "return_progress": 0,
+                    "time_progress": 0,
+                    "days_remaining": 90,
+                },
+            ),
+            patch.object(at, "_persist_log", new=AsyncMock(return_value="log1")),
+            patch.object(at, "_save_decision_card", new=AsyncMock(return_value="card1")),
+        ):
+            result = await at.run_auto_trade(force=True)
+        self.assertTrue(result.get("ok"))
+        self.assertNotIn("skipped", result)
+        decide.assert_awaited()
+
+    def test_throttle_helper(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        from server.trading.auto_trade import _throttle_skip
+
+        now = datetime(2026, 7, 28, 6, 0, tzinfo=timezone.utc)
+        last = now - timedelta(minutes=10)
+        skipped = _throttle_skip(min_interval_minutes=30, last_at=last, now=now)
+        assert skipped is not None
+        self.assertEqual(skipped["skipped"], "throttled")
+        self.assertIsNone(_throttle_skip(min_interval_minutes=0, last_at=last, now=now))
+        self.assertIsNone(
+            _throttle_skip(
+                min_interval_minutes=30,
+                last_at=now - timedelta(minutes=31),
+                now=now,
+            )
+        )
 
 
 if __name__ == "__main__":

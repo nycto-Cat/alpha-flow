@@ -116,9 +116,10 @@ async def ensure_builtins(settings: Settings | None = None) -> None:
                     )
                 )
             else:
-                # keep user enabled + push_mode; refresh cron/name from spec if builtin
+                # keep user enabled + push_mode; refresh cron/name/prompt from spec if builtin
                 row.name = spec["name"]
                 row.cron = spec["cron"]
+                row.prompt = spec["prompt"]
                 row.handler = spec["handler"]
                 row.role_id = spec["role_id"]
                 row.builtin = True

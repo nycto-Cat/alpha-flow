@@ -20,7 +20,8 @@ DEFAULT_AUTO: dict[str, Any] = {
     "max_position_pct": 40.0,
     "stop_loss_pct": -8.0,
     "take_profit_pct": 15.0,
-    "max_daily_orders": 4,
+    "max_daily_orders": 0,  # 0 = unlimited
+    "min_interval_minutes": 30,  # 0 = run on every trigger
     "universe": "全A非ST",
     "mechanical_top_k": 4,
     "qty_pct_min": 5.0,
