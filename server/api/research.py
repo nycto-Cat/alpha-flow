@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -407,6 +408,56 @@ async def api_predictions_replay_run(body: ReplayRunBody) -> dict[str, Any]:
 # ---- Signal-layer mechanical replay (no LLM) ----
 
 
+def _parse_replay_date(raw: str, field: str) -> date:
+    text = str(raw or "").strip()
+    if not text:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{field} 不能为空，期望 YYYY-MM-DD",
+        )
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{field} 格式错误，期望 YYYY-MM-DD",
+        ) from None
+
+
+async def _latest_stock_trade_date() -> date:
+    from server.market import snapshots as snap
+
+    data = await snap.list_trade_dates(limit=1)
+    items = data.get("items") or []
+    if not items or not items[0].get("trade_date"):
+        raise HTTPException(
+            status_code=503,
+            detail="无法获取最近交易日（stock_daily 无数据）",
+        )
+    return date.fromisoformat(str(items[0]["trade_date"])[:10])
+
+
+async def _validate_signal_replay_dates(start: date, end: date) -> None:
+    from server.trading import signal_replay as sr
+
+    if end < start:
+        raise HTTPException(
+            status_code=422,
+            detail="结束日期不能早于起始日期",
+        )
+    if (end - start).days > sr.MAX_RANGE_DAYS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"回放区间不能超过 {sr.MAX_RANGE_DAYS} 天",
+        )
+    latest = await _latest_stock_trade_date()
+    if end > latest:
+        raise HTTPException(
+            status_code=422,
+            detail=f"结束日期不能晚于最近交易日 {latest.isoformat()}",
+        )
+
+
 class SignalReplayBody(BaseModel):
     start: str
     end: str
@@ -424,21 +475,14 @@ class SignalReplayBody(BaseModel):
 
 @router.post("/research/signal-replay")
 async def api_signal_replay_start(body: SignalReplayBody) -> dict[str, Any]:
-    from datetime import date as date_cls
     from uuid import uuid4
 
     from server.trading import signal_replay as sr
     from server.trading.replay_process import can_start_replay, spawn_replay
 
-    try:
-        start = date_cls.fromisoformat(body.start[:10])
-        end = date_cls.fromisoformat(body.end[:10])
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"bad date: {exc}") from exc
-    if end < start:
-        raise HTTPException(status_code=422, detail="end before start")
-    if (end - start).days > sr.MAX_RANGE_DAYS:
-        raise HTTPException(status_code=422, detail=f"range exceeds {sr.MAX_RANGE_DAYS} days")
+    start = _parse_replay_date(body.start, "start")
+    end = _parse_replay_date(body.end, "end")
+    await _validate_signal_replay_dates(start, end)
 
     if not await can_start_replay():
         raise HTTPException(
