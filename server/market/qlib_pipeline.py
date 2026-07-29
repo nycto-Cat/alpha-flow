@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
 import re
 import shutil
@@ -22,6 +23,8 @@ sched_log = logging.getLogger("alphaflow.scheduler")
 META_NAME = ".alphaflow_qlib_meta.json"
 INCLUDE_FIELDS = "open,high,low,close,volume,amount,vwap,factor"
 DEFAULT_START = "2008-01-01"
+_UPDATE_LOCK = threading.Lock()
+_UPDATE_LOCK_PATH: Path | None = None
 SOURCE_LABELS = {
     "akshare.kline.em": "东财",
     "akshare.kline.tx": "腾讯",
@@ -256,7 +259,7 @@ def build_symbol_csv(
         )
     out = pd.DataFrame(rows)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_suffix(".tmp.csv")
+    tmp = out_path.with_suffix(".csv.part")
     out.to_csv(tmp, index=False)
     tmp.replace(out_path)
     return {
@@ -387,7 +390,9 @@ def stage_universe(
         "source_votes": source_votes,
         "primary_source": primary_src,
         "stage_dir": str(stage),
-        "csv_files": len(list(stage.glob("*.csv"))),
+        "csv_files": len(
+            [p for p in stage.glob("*.csv") if p.is_file() and not p.name.endswith(".part")]
+        ),
     }
 
 
@@ -661,6 +666,57 @@ def run_full(
     }
 
 
+def _update_lock_path(root: Path) -> Path:
+    return root.parent / f"{root.name}.update.lock"
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _acquire_cross_process_update_lock(root: Path) -> bool:
+    global _UPDATE_LOCK_PATH
+    path = _update_lock_path(root)
+    if path.is_file():
+        try:
+            raw = path.read_text(encoding="utf-8").strip()
+            pid = int(raw.split()[0]) if raw else 0
+        except (OSError, ValueError):
+            pid = 0
+        if pid and _pid_alive(pid):
+            return False
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            return False
+    try:
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, f"{os.getpid()} {time.time():.0f}".encode())
+        os.close(fd)
+        _UPDATE_LOCK_PATH = path
+        return True
+    except FileExistsError:
+        return False
+
+
+def _release_cross_process_update_lock() -> None:
+    global _UPDATE_LOCK_PATH
+    path = _UPDATE_LOCK_PATH
+    _UPDATE_LOCK_PATH = None
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def run_update(
     *,
     universe: str = "all",
@@ -669,7 +725,34 @@ def run_update(
 ) -> dict[str, Any]:
     from server.market.no_proxy import disable_system_proxy_process_wide
 
-    disable_system_proxy_process_wide()
+    if not _UPDATE_LOCK.acquire(blocking=False):
+        return {"ok": False, "skipped": True, "message": "qlib 增量更新已在进行中（本进程），跳过本次"}
+
+    root = qlib_data_root()
+    if not _acquire_cross_process_update_lock(root):
+        _UPDATE_LOCK.release()
+        return {"ok": False, "skipped": True, "message": "qlib 增量更新已在进行中（其他进程），跳过本次"}
+
+    try:
+        return _run_update_impl(
+            universe=universe,
+            lookback_days=lookback_days,
+            workers=workers,
+            disable_proxy=disable_system_proxy_process_wide,
+        )
+    finally:
+        _release_cross_process_update_lock()
+        _UPDATE_LOCK.release()
+
+
+def _run_update_impl(
+    *,
+    universe: str,
+    lookback_days: int,
+    workers: int,
+    disable_proxy: Callable[[], None],
+) -> dict[str, Any]:
+    disable_proxy()
     root = qlib_data_root()
     if not root.exists() or not (root / "calendars" / "day.txt").is_file():
         return {

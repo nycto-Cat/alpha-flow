@@ -33,6 +33,8 @@ except Exception:  # noqa: BLE001
 
 def read_as_df(file_path: str | Path) -> pd.DataFrame:
     file_path = Path(file_path).expanduser()
+    if not file_path.is_file():
+        raise FileNotFoundError(str(file_path))
     suffix = file_path.suffix.lower()
     if suffix == ".csv":
         return pd.read_csv(file_path, low_memory=False)
@@ -76,9 +78,14 @@ class DumpDataBase:
         self.file_suffix = file_suffix
         self.symbol_field_name = symbol_field_name
         self.date_field_name = date_field_name
-        self.df_files = sorted(
-            data_path_p.glob(f"*{self.file_suffix}") if data_path_p.is_dir() else [data_path_p]
-        )
+        if data_path_p.is_dir():
+            self.df_files = sorted(
+                p
+                for p in data_path_p.glob(f"*{self.file_suffix}")
+                if p.is_file() and ".tmp." not in p.name and not p.name.endswith(".part")
+            )
+        else:
+            self.df_files = [data_path_p]
         if limit_nums is not None:
             self.df_files = self.df_files[: int(limit_nums)]
         self.qlib_dir = Path(qlib_dir).expanduser()
@@ -101,7 +108,11 @@ class DumpDataBase:
         return pd.Timestamp(datetime_d).strftime(self.DAILY_FORMAT)
 
     def _get_source_data(self, file_path: Path) -> pd.DataFrame:
-        df = read_as_df(file_path)
+        try:
+            df = read_as_df(file_path)
+        except FileNotFoundError:
+            logger.warning("qlib dump skip missing file: %s", file_path)
+            return pd.DataFrame()
         if self.date_field_name in df.columns:
             df[self.date_field_name] = pd.to_datetime(df[self.date_field_name])
         return df
@@ -306,8 +317,12 @@ class DumpDataUpdate(DumpDataBase):
     def _load_all_source_data(self) -> pd.DataFrame:
         frames: list[pd.DataFrame] = []
 
-        def _read(path: Path) -> pd.DataFrame:
-            df = read_as_df(path)
+        def _read(path: Path) -> pd.DataFrame | None:
+            try:
+                df = read_as_df(path)
+            except FileNotFoundError:
+                logger.warning("qlib dump skip missing file: %s", path)
+                return None
             if self.date_field_name in df.columns:
                 df[self.date_field_name] = pd.to_datetime(df[self.date_field_name])
             if self.symbol_field_name not in df.columns:
