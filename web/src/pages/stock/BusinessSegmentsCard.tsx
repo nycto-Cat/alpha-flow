@@ -25,12 +25,12 @@ type Props = {
 };
 
 function fmtPct(v: number | null | undefined): string {
-  if v == null || Number.isNaN(v)) return "—";
+  if (v == null || Number.isNaN(v)) return "—";
   return `${v.toFixed(2)}%`;
 }
 
 function fmtRev(v: number | null | undefined): string {
-  if v == null || Number.isNaN(v)) return "—";
+  if (v == null || Number.isNaN(v)) return "—";
   if (Math.abs(v) >= 1e8) return `${(v / 1e8).toFixed(2)}亿`;
   if (Math.abs(v) >= 1e4) return `${(v / 1e4).toFixed(0)}万`;
   return v.toLocaleString("zh-CN");
