@@ -659,12 +659,23 @@ async def evaluate_and_store_factor(
     if splits:
         for split_name in ("train", "valid", "test"):
             sp = splits.get(split_name) or {}
+            ic_raw = sp.get("ic")
+            icir_raw = sp.get("icir")
+            if ic_raw is None or icir_raw is None:
+                logger.warning(
+                    "跳过：因子 %s 指标缺失（split=%s ic=%s icir=%s）",
+                    fid,
+                    split_name,
+                    ic_raw,
+                    icir_raw,
+                )
+                continue
             result = await import_evaluation(
                 factor_id=fid,
                 start_date=str(metrics.get("start_date")),
                 end_date=str(metrics.get("end_date")),
-                ic=float(sp.get("ic") or 0),
-                icir=float(sp.get("icir") or 0),
+                ic=float(ic_raw),
+                icir=float(icir_raw),
                 ic_win_rate=float(sp.get("ic_win_rate") or 0),
                 layer_annual=list(sp.get("layer_annual") or []),
                 long_short_sharpe=float(sp.get("long_short_sharpe") or 0),
@@ -717,18 +728,24 @@ async def evaluate_and_store_factor(
     async with factory() as db:
         row = await db.get(Factor, fid)
         if row is not None and row.status not in (STATUS_PENDING_DATA, "pending_data"):
-            ic = float(metrics.get("ic") or 0)
-            icir = float(metrics.get("icir") or 0)
-            reverse = bool((row.meta or {}).get("reverse"))
-            icir_ok = (abs(icir) >= 0.3) if reverse else (icir >= 0.3)
-            if abs(ic) >= 0.02 and icir_ok:
-                row.status = STATUS_VALID
-            elif abs(ic) >= 0.005:
-                row.status = STATUS_DECAYED
+            ic_raw = metrics.get("ic")
+            icir_raw = metrics.get("icir")
+            if ic_raw is None or icir_raw is None:
+                logger.warning("跳过：因子 %s 状态更新指标缺失（ic/icir）", fid)
+                status_out = status
             else:
-                row.status = STATUS_FAILED
-            await db.commit()
-            status_out = row.status
+                ic = float(ic_raw)
+                icir = float(icir_raw)
+                reverse = bool((row.meta or {}).get("reverse"))
+                icir_ok = (abs(icir) >= 0.3) if reverse else (icir >= 0.3)
+                if abs(ic) >= 0.02 and icir_ok:
+                    row.status = STATUS_VALID
+                elif abs(ic) >= 0.005:
+                    row.status = STATUS_DECAYED
+                else:
+                    row.status = STATUS_FAILED
+                await db.commit()
+                status_out = row.status
         else:
             status_out = status
 
@@ -778,12 +795,23 @@ async def persist_expression_evaluation(
     if splits:
         for split_name in ("train", "valid", "test"):
             sp = splits.get(split_name) or {}
+            ic_raw = sp.get("ic")
+            icir_raw = sp.get("icir")
+            if ic_raw is None or icir_raw is None:
+                logger.warning(
+                    "跳过：因子 %s 指标缺失（split=%s ic=%s icir=%s）",
+                    fid,
+                    split_name,
+                    ic_raw,
+                    icir_raw,
+                )
+                continue
             result = await import_evaluation(
                 factor_id=fid,
                 start_date=str(metrics.get("start_date") or ""),
                 end_date=str(metrics.get("end_date") or ""),
-                ic=float(sp.get("ic") or 0),
-                icir=float(sp.get("icir") or 0),
+                ic=float(ic_raw),
+                icir=float(icir_raw),
                 ic_win_rate=float(sp.get("ic_win_rate") or 0),
                 layer_annual=list(sp.get("layer_annual") or []),
                 long_short_sharpe=float(sp.get("long_short_sharpe") or 0),
@@ -800,12 +828,16 @@ async def persist_expression_evaluation(
             if split_name == "test":
                 primary_id = str(result["evaluation"]["id"])
     else:
+        ic_raw = metrics.get("ic")
+        icir_raw = metrics.get("icir")
+        if ic_raw is None or icir_raw is None:
+            raise ValueError("evaluate_factor metrics missing ic/icir")
         result = await import_evaluation(
             factor_id=fid,
             start_date=str(metrics.get("start_date") or ""),
             end_date=str(metrics.get("end_date") or ""),
-            ic=float(metrics.get("ic") or 0),
-            icir=float(metrics.get("icir") or 0),
+            ic=float(ic_raw),
+            icir=float(icir_raw),
             ic_win_rate=float(metrics.get("ic_win_rate") or 0),
             layer_annual=list(metrics.get("layer_annual") or []),
             long_short_sharpe=float(metrics.get("long_short_sharpe") or 0),

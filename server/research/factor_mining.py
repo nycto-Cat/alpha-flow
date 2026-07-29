@@ -41,6 +41,45 @@ DUP_CORR = 0.7
 LLM_REWRITE_ROUNDS = 2
 ORIGIN_LLM = "llm_mined"
 ORIGIN_TEMPLATE = "auto_mined"
+MIN_VALID_FACTOR_RATIO = 0.5
+
+
+def _finite_metric(value: Any) -> float | None:
+    """Return float only for real numbers; None/NaN → None (never silent zero)."""
+    if value is None:
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    if out != out:  # NaN
+        return None
+    return out
+
+
+def _select_best_evaluation(evals: list[Any]) -> Any | None:
+    """Pick primary test eval; skip failed rows and NULL ic/icir."""
+    chosen = None
+    for e in evals:
+        meta = (getattr(e, "meta", None) or {}) if e is not None else {}
+        if meta.get("status") == "failed":
+            continue
+        if _finite_metric(getattr(e, "ic", None)) is None:
+            continue
+        if (meta.get("split") == "test") or meta.get("primary"):
+            return e
+        if chosen is None:
+            chosen = e
+    return chosen
+
+
+def _panel_factor_stats(panel: list[dict[str, Any]]) -> tuple[int, int]:
+    total = len(panel)
+    valid = 0
+    for row in panel:
+        if _finite_metric(row.get("factor")) is not None:
+            valid += 1
+    return valid, total
 
 
 async def _builtin_benchmark_ic(family: str) -> dict[str, Any] | None:
@@ -67,19 +106,18 @@ async def _builtin_benchmark_ic(family: str) -> dict[str, Any] | None:
                     .limit(15)
                 )
             ).scalars().all()
-            ev = None
-            for e in latest:
-                if (e.meta or {}).get("split") == "test" or (e.meta or {}).get("primary"):
-                    ev = e
-                    break
-            if ev is None and latest:
-                ev = latest[0]
+            ev = _select_best_evaluation(list(latest))
             if ev is None:
                 continue
-            a = abs(float(ev.ic))
+            ic_v = _finite_metric(ev.ic)
+            if ic_v is None:
+                logger.warning("跳过：因子 %s 指标缺失（ic）", f.id)
+                continue
+            a = abs(ic_v)
             if a > best_abs:
                 best_abs = a
-                best = {"id": f.id, "name": f.name, "ic": float(ev.ic), "icir": float(ev.icir)}
+                icir_v = _finite_metric(ev.icir)
+                best = {"id": f.id, "name": f.name, "ic": ic_v, "icir": icir_v}
         return best
 
 
@@ -284,7 +322,30 @@ def evaluate_expression(
         }
 
     panel, mode = _load_panel(expression, start=start, end=end, universe=universe, horizon=horizon)
-    dates = [str(r.get("date") or "")[:10] for r in panel if r.get("factor") is not None]
+    valid_n, total_n = _panel_factor_stats(panel)
+    if total_n == 0 or valid_n == 0:
+        return {
+            "ok": False,
+            "passed": False,
+            "error": "expression produced no valid factor values",
+            "expression": expression,
+            "dataset_mode": mode,
+            "valid_factor_rows": valid_n,
+            "panel_rows": total_n,
+        }
+    ratio = valid_n / total_n
+    if ratio < MIN_VALID_FACTOR_RATIO:
+        return {
+            "ok": False,
+            "passed": False,
+            "error": f"valid factor ratio {ratio:.1%} below {MIN_VALID_FACTOR_RATIO:.0%}",
+            "expression": expression,
+            "dataset_mode": mode,
+            "valid_factor_rows": valid_n,
+            "panel_rows": total_n,
+        }
+
+    dates = [str(r.get("date") or "")[:10] for r in panel if _finite_metric(r.get("factor")) is not None]
     train_d, val_d, test_d = _split_dates(dates)
 
     splits: dict[str, Any] = {}
@@ -302,6 +363,15 @@ def evaluate_expression(
         }
 
     test = splits["test"]
+    if int(test.get("n_days") or 0) <= 0:
+        return {
+            "ok": False,
+            "passed": False,
+            "error": "test segment has no IC series (insufficient labeled data)",
+            "expression": expression,
+            "dataset_mode": mode,
+            "splits": splits,
+        }
     reverse = False
     if is_alt_expression(expression):
         parsed = parse_alt_expression(expression) or {}
@@ -538,24 +608,24 @@ async def _top_valid_factors(limit: int = 10) -> list[dict[str, Any]]:
                     .limit(12)
                 )
             ).scalars().all()
-            ev = None
-            for e in latest:
-                if (e.meta or {}).get("split") == "test" or (e.meta or {}).get("primary"):
-                    ev = e
-                    break
-            if ev is None and latest:
-                ev = latest[0]
-            ic = abs(float(ev.ic)) if ev is not None else 0.0
+            ev = _select_best_evaluation(list(latest))
+            if ev is None:
+                continue
+            ic_v = _finite_metric(ev.ic)
+            if ic_v is None:
+                logger.warning("跳过：因子 %s 指标缺失（ic）", f.id)
+                continue
+            icir_v = _finite_metric(ev.icir)
             scored.append(
                 (
-                    ic,
+                    abs(ic_v),
                     {
                         "id": f.id,
                         "name": f.name,
                         "family": f.category,
                         "expression": f.formula,
-                        "ic": float(ev.ic) if ev is not None else None,
-                        "icir": float(ev.icir) if ev is not None else None,
+                        "ic": ic_v,
+                        "icir": icir_v,
                         "origin": getattr(f, "origin", None),
                     },
                 )
@@ -1004,15 +1074,28 @@ async def ingest_if_passed(
     # Store three evaluations for UI curves
     for split_name in ("train", "valid", "test"):
         sp = splits.get(split_name) or {}
+        ic_v = _finite_metric(sp.get("ic"))
+        icir_v = _finite_metric(sp.get("icir"))
+        if ic_v is None or icir_v is None:
+            logger.warning(
+                "跳过：因子 %s 指标缺失（split=%s ic=%s icir=%s）",
+                f["id"],
+                split_name,
+                sp.get("ic"),
+                sp.get("icir"),
+            )
+            continue
+        win_v = _finite_metric(sp.get("ic_win_rate"))
+        sharpe_v = _finite_metric(sp.get("long_short_sharpe"))
         await factor_svc.import_evaluation(
             factor_id=f["id"],
             start_date=str(eval_result.get("start_date")),
             end_date=str(eval_result.get("end_date")),
-            ic=float(sp.get("ic") or 0),
-            icir=float(sp.get("icir") or 0),
-            ic_win_rate=float(sp.get("ic_win_rate") or 0),
+            ic=ic_v,
+            icir=icir_v,
+            ic_win_rate=win_v if win_v is not None else 0.0,
             layer_annual=list(sp.get("layer_annual") or []),
-            long_short_sharpe=float(sp.get("long_short_sharpe") or 0),
+            long_short_sharpe=sharpe_v if sharpe_v is not None else 0.0,
             turnover=0.25,
             ic_series=list(sp.get("ic_series") or []),
             meta={
@@ -1034,15 +1117,20 @@ async def ingest_if_passed(
             meta["hypothesis"] = hyp
             # Benchmark vs strongest qlib_builtin in same family
             bench = await _builtin_benchmark_ic(family)
-            test_ic = abs(float(eval_result.get("ic") or 0))
-            bench_ic = abs(float((bench or {}).get("ic") or 0))
-            beats = bool(bench_ic > 0 and test_ic > bench_ic * 1.1)
+            test_ic_v = _finite_metric(eval_result.get("ic"))
+            bench_ic_v = _finite_metric((bench or {}).get("ic"))
+            beats = bool(
+                test_ic_v is not None
+                and bench_ic_v is not None
+                and bench_ic_v > 0
+                and abs(test_ic_v) > bench_ic_v * 1.1
+            )
             meta["beats_benchmark"] = beats
             meta["benchmark"] = bench
-            if beats:
+            if beats and test_ic_v is not None and bench_ic_v is not None:
                 meta["benchmark_note"] = (
                     f"超越同家族基准 {bench.get('name')}："
-                    f"|IC| {test_ic:.4f} > {bench_ic:.4f}*1.1"
+                    f"|IC| {abs(test_ic_v):.4f} > {bench_ic_v:.4f}*1.1"
                 )
             row.meta = meta
             if hasattr(row, "origin"):
@@ -1217,25 +1305,42 @@ async def run_mining_job(*, max_candidates: int = 20, family: str = "all") -> di
     rejected = 0
     duplicates = 0
     invalid = 0
+    errors = 0
     details: list[dict[str, Any]] = []
     for c in filtered:
         hyp = str(c.get("hypothesis") or c.get("rationale") or "").strip()
-        ev = evaluate_expression(c["expression"], universe="CSI300", horizon=5)
-        res = await ingest_if_passed(
-            ev,
-            rationale=hyp or None,
-            family=str(c.get("family") or "price"),
-            job_run_id=job_run_id,
-            origin=str(
-                c.get("origin")
-                or (
-                    ORIGIN_ALT
-                    if is_alt_expression(str(c.get("expression") or ""))
-                    else (ORIGIN_LLM if c.get("source") == "llm" else ORIGIN_TEMPLATE)
-                )
-            ),
-            source=str(c.get("source") or "template"),
-        )
+        expr = str(c.get("expression") or "")
+        try:
+            ev = evaluate_expression(expr, universe="CSI300", horizon=5)
+            res = await ingest_if_passed(
+                ev,
+                rationale=hyp or None,
+                family=str(c.get("family") or "price"),
+                job_run_id=job_run_id,
+                origin=str(
+                    c.get("origin")
+                    or (
+                        ORIGIN_ALT
+                        if is_alt_expression(expr)
+                        else (ORIGIN_LLM if c.get("source") == "llm" else ORIGIN_TEMPLATE)
+                    )
+                ),
+                source=str(c.get("source") or "template"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors += 1
+            invalid += 1
+            logger.warning("factor mining skip %s: %s", expr[:80], exc, exc_info=True)
+            lid = await write_mining_log(
+                expression=expr,
+                status="invalid",
+                reason=f"{type(exc).__name__}: {exc}",
+                family=str(c.get("family") or "price"),
+                rationale=hyp or None,
+                metrics={"error": str(exc)},
+                job_run_id=job_run_id,
+            )
+            res = {"ingested": False, "status": "invalid", "mining_log_id": lid, "reason": str(exc)}
         st = res.get("status")
         if st == "accepted":
             accepted += 1
@@ -1281,6 +1386,7 @@ async def run_mining_job(*, max_candidates: int = 20, family: str = "all") -> di
         "rejected": rejected,
         "duplicates": duplicates,
         "invalid": invalid,
+        "errors": errors,
         "health": health,
         "details": details,
     }

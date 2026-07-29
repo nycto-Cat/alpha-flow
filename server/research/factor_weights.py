@@ -124,14 +124,14 @@ def compute_base_weight(
         meta = r.meta if isinstance(r.meta, dict) else {}
         if meta.get("status") == "failed":
             continue
-        if r.icir is None:
+        if r.icir is None or r.ic is None:
             continue
         evals.append(r)
         if len(evals) >= 5:
             break
-    icirs = [float(e.icir or 0.0) for e in evals]
-    ics = [float(e.ic) if e.ic is not None else 0.0 for e in evals]
-    win_rates = [float(e.ic_win_rate or 0.0) for e in evals]
+    icirs = [float(e.icir) for e in evals]
+    ics = [float(e.ic) for e in evals]
+    win_rates = [float(e.ic_win_rate) for e in evals]
     return base_weight_from_metrics(icirs=icirs, ics=ics, ic_win_rates=win_rates)
 
 
