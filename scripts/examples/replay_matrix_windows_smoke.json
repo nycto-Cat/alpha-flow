@@ -1,0 +1,4 @@
+[
+  {"key": "w_a", "start": "2026-06-01", "end": "2026-06-15", "label": "smoke window A"},
+  {"key": "w_b", "start": "2026-06-16", "end": "2026-06-30", "label": "smoke window B"}
+]

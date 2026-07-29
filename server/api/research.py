@@ -471,6 +471,10 @@ class SignalReplayBody(BaseModel):
     stop_loss_pct: float = Field(2.5, gt=0, le=100.0)
     max_entries_per_day: int = Field(2, ge=1, le=20)
     price_max: float | None = Field(None, gt=0)
+    market_filter: str = Field("none", pattern="^(none|ma20|ma60)$")
+    trailing_enabled: bool = False
+    trail_activate_pct: float = Field(2.0, gt=0, le=100.0)
+    trail_pct: float = Field(1.5, gt=0, le=100.0)
 
 
 @router.post("/research/signal-replay")
@@ -504,6 +508,10 @@ async def api_signal_replay_start(body: SignalReplayBody) -> dict[str, Any]:
         "stop_loss_pct": float(body.stop_loss_pct),
         "max_entries_per_day": int(body.max_entries_per_day),
         "price_max": float(body.price_max) if body.price_max is not None else None,
+        "market_filter": body.market_filter,
+        "trailing_enabled": bool(body.trailing_enabled),
+        "trail_activate_pct": float(body.trail_activate_pct),
+        "trail_pct": float(body.trail_pct),
     }
     await sr.create_run_record(run_id, params=params)
     spawn_replay(run_id, params)
@@ -541,4 +549,22 @@ async def api_signal_replay_delete(run_id: str) -> dict[str, Any]:
     row = await sr.delete_signal_replay_run(run_id)
     if row is None:
         raise HTTPException(status_code=404, detail="signal replay run not found")
+    return row
+
+
+@router.get("/research/signal-replay-matrix")
+async def api_signal_replay_matrix_list() -> dict[str, Any]:
+    from server.trading.replay_matrix import list_matrix_manifests
+
+    items = list_matrix_manifests()
+    return {"items": items, "total": len(items)}
+
+
+@router.get("/research/signal-replay-matrix/{matrix_id}")
+async def api_signal_replay_matrix_detail(matrix_id: str) -> dict[str, Any]:
+    from server.trading.replay_matrix import build_matrix_comparison
+
+    row = await build_matrix_comparison(matrix_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="matrix not found")
     return row

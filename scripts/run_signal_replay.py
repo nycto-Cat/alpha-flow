@@ -43,6 +43,13 @@ async def _run(run_id: str, params_path: Path) -> int:
             stop_loss_pct=float(raw.get("stop_loss_pct") or 2.5),
             max_entries_per_day=int(raw.get("max_entries_per_day") or 2),
             price_max=float(raw["price_max"]) if raw.get("price_max") is not None else None,
+            market_filter=str(raw.get("market_filter") or "none"),
+            trailing_enabled=bool(raw.get("trailing_enabled")),
+            trail_activate_pct=float(raw.get("trail_activate_pct") or 2.0),
+            trail_pct=float(raw.get("trail_pct") or 1.5),
+            matrix_id=raw.get("matrix_id"),
+            matrix_combo_key=raw.get("matrix_combo_key"),
+            matrix_window_key=raw.get("matrix_window_key"),
             run_id=run_id,
             persist=True,
         )

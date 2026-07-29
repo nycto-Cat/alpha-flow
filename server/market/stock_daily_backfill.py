@@ -525,8 +525,11 @@ def run_backfill(
             for fut in as_completed(futs):
                 code = futs[fut]
                 try:
-                    res = fut.result()
+                    res = fut.result(timeout=120)
                     _on_done(res, code, None)
+                except TimeoutError:
+                    sched_log.warning("stock_daily backfill timeout %s (>120s)", code)
+                    _on_done(None, code, "timeout after 120s")
                 except NoDataEverywhere:
                     # defensive — _fetch_one should already catch
                     try:

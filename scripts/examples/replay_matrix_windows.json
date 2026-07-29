@@ -1,0 +1,5 @@
+[
+  {"key": "w1", "start": "2025-04-01", "end": "2025-07-01", "label": "60d segment 1"},
+  {"key": "w2", "start": "2025-07-02", "end": "2025-10-01", "label": "60d segment 2"},
+  {"key": "w3", "start": "2025-10-02", "end": "2026-01-02", "label": "60d segment 3"}
+]

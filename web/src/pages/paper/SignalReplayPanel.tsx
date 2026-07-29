@@ -18,6 +18,7 @@ type TradeStats = {
   expectancy_pct?: number;
   avg_hold_days?: number;
   fee_ratio_pct?: number;
+  payoff_ratio?: number;
   exit_reason_dist?: Record<string, number>;
   sample_too_small?: boolean;
 };
@@ -38,6 +39,10 @@ type SignalRun = {
     stop_loss_pct?: number;
     max_entries_per_day?: number;
     price_max?: number | null;
+    market_filter?: "none" | "ma20" | "ma60";
+    trailing_enabled?: boolean;
+    trail_activate_pct?: number;
+    trail_pct?: number;
   };
   status?: string;
   summary?: {
@@ -106,6 +111,11 @@ type SignalDaily = {
     composite_reason?: string;
     composite_long_n?: number;
     entry_blocked?: { affordable_n?: number; reasons?: Record<string, number> };
+    entries_blocked_by_regime?: number;
+    regime_blocked?: boolean;
+    regime_warning?: string;
+    index_close?: number;
+    index_ma?: number;
   };
   pool?: string[];
 };
@@ -128,6 +138,8 @@ function tradeReasonBadge(reason?: string): { label: string; tone: "fresh" | "do
       return { label: "止损", tone: "down" };
     case "expired":
       return { label: "到期", tone: "muted" };
+    case "trailing":
+      return { label: "移动止盈", tone: "fresh" };
     default:
       return null;
   }
@@ -158,6 +170,19 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
   const [stopLossPct, setStopLossPct] = useState(2.5);
   const [maxEntriesPerDay, setMaxEntriesPerDay] = useState(2);
   const [priceMax, setPriceMax] = useState<string>("");
+  const [marketFilter, setMarketFilter] = useState<"none" | "ma20" | "ma60">("none");
+  const [trailingEnabled, setTrailingEnabled] = useState(false);
+  const [trailActivatePct, setTrailActivatePct] = useState(2);
+  const [trailPct, setTrailPct] = useState(1.5);
+  const [matrixList, setMatrixList] = useState<
+    { matrix_id: string; label?: string; status?: string; n_combos?: number; n_windows?: number }[]
+  >([]);
+  const [selectedMatrix, setSelectedMatrix] = useState<{
+    matrix_id: string;
+    anti_overfit_note?: string;
+    top3_by_consistency?: Array<Record<string, unknown>>;
+    table?: Array<Record<string, unknown>>;
+  } | null>(null);
   const [runningId, setRunningId] = useState<string | null>(null);
   const [runProgress, setRunProgress] = useState<{
     done: number;
@@ -183,6 +208,31 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
       })
       .catch(() => undefined);
   }, []);
+
+  const loadMatrixList = useCallback(async () => {
+    try {
+      const data = await fetchJson<{ items?: typeof matrixList }>("/api/research/signal-replay-matrix");
+      setMatrixList(data.items || []);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMatrixList();
+  }, [loadMatrixList]);
+
+  const openMatrix = async (matrixId: string) => {
+    try {
+      const data = await fetchJson<typeof selectedMatrix>(
+        `/api/research/signal-replay-matrix/${encodeURIComponent(matrixId)}`,
+      );
+      setSelectedMatrix(data);
+      onError(null);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const dateRangeInvalid = useMemo(() => {
     if (!start || !end) return true;
@@ -306,6 +356,10 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
           take_profit_pct: takeProfitPct,
           stop_loss_pct: stopLossPct,
           max_entries_per_day: maxEntriesPerDay,
+          market_filter: marketFilter,
+          trailing_enabled: trailingEnabled,
+          trail_activate_pct: trailActivatePct,
+          trail_pct: trailPct,
           ...(priceMax.trim() ? { price_max: Number(priceMax) } : {}),
         }),
       });
@@ -393,11 +447,13 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
   const showEquityChart = (selected?.equity_series?.length || 0) >= 1;
   const tradeStats = summary?.trade_stats;
   const payoffRatio =
-    tradeStats?.avg_win != null &&
-    tradeStats?.avg_loss != null &&
-    tradeStats.avg_loss < 0
-      ? tradeStats.avg_win / Math.abs(tradeStats.avg_loss)
-      : null;
+    tradeStats?.payoff_ratio != null
+      ? tradeStats.payoff_ratio
+      : tradeStats?.avg_win != null &&
+          tradeStats?.avg_loss != null &&
+          tradeStats.avg_loss < 0
+        ? tradeStats.avg_win / Math.abs(tradeStats.avg_loss)
+        : null;
 
   return (
     <div className="space-y-4 rounded-[8px] border border-line bg-panel/40 p-4">
@@ -472,6 +528,18 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
           <p className="w-full text-[11px] text-muted">小本金（如 1 万）可填 25 过滤高价股</p>
         ) : null}
         <label className="text-[12px] text-muted">
+          市场过滤
+          <select
+            value={marketFilter}
+            onChange={(e) => setMarketFilter(e.target.value as "none" | "ma20" | "ma60")}
+            className="ml-1 rounded border border-line bg-elevated px-2 py-1 text-ink"
+          >
+            <option value="none">无</option>
+            <option value="ma20">沪深300 &lt; MA20 不开仓</option>
+            <option value="ma60">沪深300 &lt; MA60 不开仓</option>
+          </select>
+        </label>
+        <label className="text-[12px] text-muted">
           退出模式
           <select
             value={exitMode}
@@ -534,8 +602,90 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
               className="ml-1 w-16 rounded border border-line bg-elevated px-2 py-1 font-num text-ink"
             />
           </label>
+          <label className="flex items-center gap-1 text-[12px] text-muted">
+            <input
+              type="checkbox"
+              checked={trailingEnabled}
+              onChange={(e) => setTrailingEnabled(e.target.checked)}
+            />
+            移动止盈
+          </label>
+          {trailingEnabled ? (
+            <>
+              <label className="text-[12px] text-muted">
+                激活%
+                <input
+                  type="number"
+                  min={0.1}
+                  step={0.5}
+                  value={trailActivatePct}
+                  onChange={(e) => setTrailActivatePct(Number(e.target.value))}
+                  className="ml-1 w-16 rounded border border-line bg-elevated px-2 py-1 font-num text-ink"
+                />
+              </label>
+              <label className="text-[12px] text-muted">
+                回撤%
+                <input
+                  type="number"
+                  min={0.1}
+                  step={0.5}
+                  value={trailPct}
+                  onChange={(e) => setTrailPct(Number(e.target.value))}
+                  className="ml-1 w-16 rounded border border-line bg-elevated px-2 py-1 font-num text-ink"
+                />
+              </label>
+            </>
+          ) : null}
         </div>
       ) : null}
+
+      <div className="rounded-[8px] border border-line bg-panel/40 p-3">
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <p className="text-[13px] font-medium text-ink">参数矩阵结果</p>
+          <Button size="sm" variant="ghost" onClick={() => void loadMatrixList()}>
+            刷新
+          </Button>
+        </div>
+        <p className="mb-2 text-[11px] text-warn">
+          单窗口最优 ≠ 可采纳。采纳标准 = 跨窗口超额同号为正且期望值 &gt; 0。
+        </p>
+        {matrixList.length === 0 ? (
+          <p className="text-[12px] text-muted">暂无矩阵结果（由 scripts/run_replay_matrix.py 生成）</p>
+        ) : (
+          <ul className="space-y-1 text-[12px]">
+            {matrixList.map((m) => (
+              <li key={m.matrix_id} className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  className="text-accent hover:underline"
+                  onClick={() => void openMatrix(m.matrix_id)}
+                >
+                  {m.label || m.matrix_id}
+                </button>
+                <span className="text-muted">
+                  {m.status} · {m.n_combos}×{m.n_windows}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {selectedMatrix ? (
+          <div className="mt-3 space-y-2 border-t border-line pt-3">
+            <p className="text-[12px] font-medium text-ink">矩阵 {selectedMatrix.matrix_id}</p>
+            {(selectedMatrix.top3_by_consistency || []).slice(0, 3).map((row, i) => (
+              <div key={i} className="rounded border border-line bg-elevated/40 px-2 py-1 text-[11px]">
+                <span className="font-medium text-ink">{String(row.combo_label || row.combo_key)}</span>
+                <span className="ml-2 text-muted">
+                  一致性 {String(row.consistency_score)} · expired占比{" "}
+                  {row.expired_share != null
+                    ? `${(Number(row.expired_share) * 100).toFixed(0)}%`
+                    : "—"}
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
 
       {runningId || selected?.status === "running" ? (
         <p className="rounded border border-line bg-panel/60 px-3 py-2 text-[12px] text-muted">
@@ -733,9 +883,9 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
           ) : null}
 
           {selected.params?.exit_mode === "rule_based" && tradeStats && selected.status === "done" ? (
-            <div className="space-y-2">
+            <div className="space-y-2 rounded-[8px] border border-line bg-panel/60 p-3">
               <div className="flex flex-wrap items-center gap-2">
-                <p className="text-[13px] font-medium text-ink">每笔交易统计</p>
+                <p className="text-[13px] font-medium text-ink">交易统计 (trade_stats)</p>
                 {tradeStats.sample_too_small ? (
                   <Badge tone="warn">样本过少（&lt;5笔）</Badge>
                 ) : null}
@@ -764,6 +914,8 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                 </p>
               ) : null}
             </div>
+          ) : selected.status === "done" && selected.params?.exit_mode === "rule_based" ? (
+            <p className="text-[12px] text-muted">暂无 trade_stats（需 rule_based 模式且含平仓）</p>
           ) : null}
 
           {showEquityChart ? (
@@ -818,6 +970,12 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                               <div className="text-warn">
                                 有目标未成交：
                                 {JSON.stringify(d.meta.entry_blocked.reasons)}
+                              </div>
+                            ) : null}
+                            {(d.meta?.entries_blocked_by_regime ?? 0) > 0 ? (
+                              <div className="text-warn">
+                                市场过滤拦截开仓 {d.meta?.entries_blocked_by_regime} 笔
+                                {d.meta?.regime_warning ? `（${d.meta.regime_warning}）` : ""}
                               </div>
                             ) : null}
                             {(d.pool || []).length > 0 ? (

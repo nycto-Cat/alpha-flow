@@ -317,6 +317,105 @@ class TestSignalReplayRuleBased(unittest.TestCase):
         self.assertEqual(trades, [])
         self.assertEqual(_sellable(portfolio.positions["600519"], t1), 0)
 
+    def test_trailing_stop_before_activate(self) -> None:
+        t1, t2, t3 = date(2026, 7, 28), date(2026, 7, 29), date(2026, 7, 30)
+        portfolio = self._held_position(t1)
+        _, trades, _, _ = simulate_rule_based(
+            portfolio,
+            targets=[],
+            prices={"600519": 101.0},
+            trade_date=t2,
+            calendar=[t1, t2, t3],
+            top_k=1,
+            max_position_pct=100.0,
+            hold_days_max=5,
+            take_profit_pct=10.0,
+            stop_loss_pct=5.0,
+            max_entries_per_day=2,
+            trailing_enabled=True,
+            trail_activate_pct=2.0,
+            trail_pct=1.5,
+        )
+        self.assertEqual([t for t in trades if t["side"] == "sell"], [])
+
+    def test_trailing_stop_triggers_on_drawdown(self) -> None:
+        t1, t2, t3, t4 = date(2026, 7, 28), date(2026, 7, 29), date(2026, 7, 30), date(2026, 7, 31)
+        cal = [t1, t2, t3, t4]
+        portfolio = self._held_position(t1)
+        # Day2: peak +3%
+        simulate_rule_based(
+            portfolio,
+            targets=[],
+            prices={"600519": 103.0},
+            trade_date=t2,
+            calendar=cal,
+            top_k=1,
+            max_position_pct=100.0,
+            hold_days_max=10,
+            take_profit_pct=20.0,
+            stop_loss_pct=20.0,
+            max_entries_per_day=2,
+            trailing_enabled=True,
+            trail_activate_pct=2.0,
+            trail_pct=1.5,
+        )
+        # Day3: drawdown from 103 to 101.4 = ~1.55% > 1.5%
+        _, trades, _, _ = simulate_rule_based(
+            portfolio,
+            targets=[],
+            prices={"600519": 101.4},
+            trade_date=t3,
+            calendar=cal,
+            top_k=1,
+            max_position_pct=100.0,
+            hold_days_max=10,
+            take_profit_pct=20.0,
+            stop_loss_pct=20.0,
+            max_entries_per_day=2,
+            trailing_enabled=True,
+            trail_activate_pct=2.0,
+            trail_pct=1.5,
+        )
+        sells = [t for t in trades if t["side"] == "sell"]
+        self.assertEqual(len(sells), 1)
+        self.assertEqual(sells[0]["reason"], "trailing")
+        self.assertIn("hold_days", sells[0])
+        self.assertIn("ret_pct", sells[0])
+
+    def test_defaults_match_legacy_without_trailing(self) -> None:
+        t1, t2 = date(2026, 7, 28), date(2026, 7, 29)
+        p1 = self._held_position(t1)
+        p2 = self._held_position(t1)
+        _, t_a, _, _ = simulate_rule_based(
+            p1,
+            targets=[],
+            prices={"600519": 106.0},
+            trade_date=t2,
+            calendar=[t1, t2],
+            top_k=1,
+            max_position_pct=100.0,
+            hold_days_max=3,
+            take_profit_pct=5.0,
+            stop_loss_pct=2.5,
+            max_entries_per_day=2,
+        )
+        _, t_b, _, _ = simulate_rule_based(
+            p2,
+            targets=[],
+            prices={"600519": 106.0},
+            trade_date=t2,
+            calendar=[t1, t2],
+            top_k=1,
+            max_position_pct=100.0,
+            hold_days_max=3,
+            take_profit_pct=5.0,
+            stop_loss_pct=2.5,
+            max_entries_per_day=2,
+            allow_entries=True,
+            trailing_enabled=False,
+        )
+        self.assertEqual(t_a, t_b)
+
 
 class TestSignalReplayTradeStats(unittest.TestCase):
     def test_trade_stats_expectancy(self) -> None:

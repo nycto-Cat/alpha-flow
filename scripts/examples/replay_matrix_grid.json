@@ -1,0 +1,103 @@
+[
+  {
+    "key": "baseline_none",
+    "label": "none filter 5/2.5/3",
+    "params": {
+      "market_filter": "none",
+      "take_profit_pct": 5.0,
+      "stop_loss_pct": 2.5,
+      "hold_days_max": 3,
+      "trailing_enabled": false
+    }
+  },
+  {
+    "key": "ma20_5_2p5_3",
+    "label": "ma20 5/2.5/3",
+    "params": {
+      "market_filter": "ma20",
+      "take_profit_pct": 5.0,
+      "stop_loss_pct": 2.5,
+      "hold_days_max": 3,
+      "trailing_enabled": false
+    }
+  },
+  {
+    "key": "none_3_2_3",
+    "label": "none 3/2/3",
+    "params": {
+      "market_filter": "none",
+      "take_profit_pct": 3.0,
+      "stop_loss_pct": 2.0,
+      "hold_days_max": 3,
+      "trailing_enabled": false
+    }
+  },
+  {
+    "key": "none_8_3_5",
+    "label": "none 8/3/5",
+    "params": {
+      "market_filter": "none",
+      "take_profit_pct": 8.0,
+      "stop_loss_pct": 3.0,
+      "hold_days_max": 5,
+      "trailing_enabled": false
+    }
+  },
+  {
+    "key": "none_5_2p5_5",
+    "label": "none 5/2.5/5",
+    "params": {
+      "market_filter": "none",
+      "take_profit_pct": 5.0,
+      "stop_loss_pct": 2.5,
+      "hold_days_max": 5,
+      "trailing_enabled": false
+    }
+  },
+  {
+    "key": "ma20_3_2_3",
+    "label": "ma20 3/2/3",
+    "params": {
+      "market_filter": "ma20",
+      "take_profit_pct": 3.0,
+      "stop_loss_pct": 2.0,
+      "hold_days_max": 3,
+      "trailing_enabled": false
+    }
+  },
+  {
+    "key": "ma20_8_3_5",
+    "label": "ma20 8/3/5",
+    "params": {
+      "market_filter": "ma20",
+      "take_profit_pct": 8.0,
+      "stop_loss_pct": 3.0,
+      "hold_days_max": 5,
+      "trailing_enabled": false
+    }
+  },
+  {
+    "key": "ma20_5_2p5_5",
+    "label": "ma20 5/2.5/5",
+    "params": {
+      "market_filter": "ma20",
+      "take_profit_pct": 5.0,
+      "stop_loss_pct": 2.5,
+      "hold_days_max": 5,
+      "trailing_enabled": false
+    }
+  },
+  {
+    "key": "trail_5_2p5_5",
+    "label": "none 5/2.5/5 + trail 2/1.5",
+    "params": {
+      "market_filter": "none",
+      "take_profit_pct": 5.0,
+      "stop_loss_pct": 2.5,
+      "hold_days_max": 5,
+      "trailing_enabled": true,
+      "trail_activate_pct": 2.0,
+      "trail_pct": 1.5
+    }
+  }
+]

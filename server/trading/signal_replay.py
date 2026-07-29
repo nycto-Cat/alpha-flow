@@ -45,6 +45,7 @@ class SimPosition:
     buys_on_date: dict[str, int] = field(default_factory=dict)
     entry_date: str | None = None
     entry_price: float = 0.0
+    peak_price: float = 0.0
 
 
 @dataclass
@@ -92,6 +93,24 @@ async def build_market_bundle_asof(
         "capital_flow_rank": {"data": flow},
         "flow_divergence": {"data": div},
     }
+
+
+async def _load_index_closes(
+    *,
+    start: date,
+    end: date,
+    lookback_days: int = 120,
+) -> dict[str, float]:
+    """Load HS300 index closes for regime filter (includes lookback before start)."""
+    from datetime import timedelta
+
+    load_start = start - timedelta(days=lookback_days)
+    cal = trading_days_between(load_start, end)
+    if not cal:
+        return {}
+    sym = normalize_symbol(HS300_SYMBOL)
+    closes = await _load_closes({sym}, set(cal))
+    return dict(closes.get(sym) or {})
 
 
 async def _load_closes(symbols: set[str], dates: set[date]) -> dict[str, dict[str, float]]:
@@ -317,6 +336,7 @@ def simulate_rebalance(
     trade_date: date,
     top_k: int,
     max_position_pct: float,
+    allow_entries: bool = True,
 ) -> tuple[SimPortfolio, list[dict[str, Any]], float, list[dict[str, Any]]]:
     """Mechanical equal-weight rebalance at trade_date close prices."""
     trades: list[dict[str, Any]] = []
@@ -363,6 +383,9 @@ def simulate_rebalance(
 
     equity = _portfolio_equity(portfolio, prices, {})
     target_mv = equity * weight
+
+    if not allow_entries:
+        return portfolio, trades, sell_amount, skipped_buys
 
     # 2) Buy / top-up targets
     for sym in target_list:
@@ -463,6 +486,10 @@ def simulate_rule_based(
     take_profit_pct: float,
     stop_loss_pct: float,
     max_entries_per_day: int,
+    allow_entries: bool = True,
+    trailing_enabled: bool = False,
+    trail_activate_pct: float = 2.0,
+    trail_pct: float = 1.5,
 ) -> tuple[SimPortfolio, list[dict[str, Any]], float, list[dict[str, Any]]]:
     """Rule-based short-term exits then limited new entries (as-of close on trade_date)."""
     trades: list[dict[str, Any]] = []
@@ -484,14 +511,25 @@ def simulate_rule_based(
         if entry_price <= 0:
             continue
         entry_d = date.fromisoformat(pos.entry_date) if pos.entry_date else trade_date
+        if pos.peak_price <= 0:
+            pos.peak_price = max(entry_price, price)
+        elif price > pos.peak_price:
+            pos.peak_price = price
         ret = (price - entry_price) / entry_price * 100.0
         reason: str | None = None
         if ret >= float(take_profit_pct):
             reason = "take_profit"
         elif ret <= -float(stop_loss_pct):
             reason = "stop_loss"
-        elif _trading_days_held(entry_d, trade_date, calendar) >= int(hold_days_max):
-            reason = "expired"
+        else:
+            if trailing_enabled and pos.peak_price > 0:
+                peak_ret = (pos.peak_price - entry_price) / entry_price * 100.0
+                if peak_ret >= float(trail_activate_pct):
+                    drawdown = (pos.peak_price - price) / pos.peak_price * 100.0
+                    if drawdown >= float(trail_pct):
+                        reason = "trailing"
+            if reason is None and _trading_days_held(entry_d, trade_date, calendar) >= int(hold_days_max):
+                reason = "expired"
         if reason is None:
             continue
         proceeds = sell_cash_proceeds(price, qty)
@@ -520,6 +558,9 @@ def simulate_rule_based(
         )
 
     # b) New entries from ranked pool (not already held)
+    if not allow_entries:
+        return portfolio, trades, sell_amount, skipped_buys
+
     held = {s for s, p in portfolio.positions.items() if p.quantity > 0}
     candidates = [normalize_symbol(s) for s in targets if normalize_symbol(s) not in held]
     entries_made = 0
@@ -560,6 +601,7 @@ def simulate_rule_based(
         pos.cost = price
         pos.entry_date = trade_date.isoformat()
         pos.entry_price = price
+        pos.peak_price = price
         day_key = trade_date.isoformat()
         pos.buys_on_date[day_key] = qty
         portfolio.positions[sym] = pos
@@ -608,6 +650,9 @@ def compute_trade_stats(
     hold_vals = [float(c.get("hold_days") or 0) for c in closed]
     avg_hold = sum(hold_vals) / len(hold_vals) if hold_vals else 0.0
     fee_ratio = total_fees / initial_cash * 100.0 if initial_cash > 0 else 0.0
+    payoff_ratio: float | None = None
+    if avg_loss < 0 and avg_win > 0:
+        payoff_ratio = round(avg_win / abs(avg_loss), 4)
 
     return {
         "closed_trades": closed_trades,
@@ -615,6 +660,7 @@ def compute_trade_stats(
         "avg_win": round(avg_win, 6),
         "avg_loss": round(avg_loss, 6),
         "expectancy_pct": round(expectancy, 6),
+        "payoff_ratio": payoff_ratio,
         "avg_hold_days": round(avg_hold, 4),
         "fee_ratio_pct": round(fee_ratio, 6),
         "exit_reason_dist": exit_reason_dist,
@@ -705,8 +751,15 @@ async def run_signal_replay(
     stop_loss_pct: float = 2.5,
     max_entries_per_day: int = 2,
     price_max: float | None = None,
+    market_filter: str = "none",
+    trailing_enabled: bool = False,
+    trail_activate_pct: float = 2.0,
+    trail_pct: float = 1.5,
     run_id: str | None = None,
     persist: bool = True,
+    matrix_id: str | None = None,
+    matrix_combo_key: str | None = None,
+    matrix_window_key: str | None = None,
 ) -> dict[str, Any]:
     if end < start:
         raise ValueError("end before start")
@@ -716,6 +769,15 @@ async def run_signal_replay(
     calendar = trading_days_between(start, end)
     if not calendar:
         raise ValueError("no trading days in range")
+
+    from server.trading.regime_filter import (
+        count_regime_blocked_entries,
+        evaluate_regime_filter,
+        normalize_market_filter,
+    )
+
+    mf = normalize_market_filter(market_filter)
+    index_closes = await _load_index_closes(start=start, end=end, lookback_days=120)
 
     portfolio = SimPortfolio(cash=float(initial_cash))
     last_close: dict[str, float] = {}
@@ -771,6 +833,24 @@ async def run_signal_replay(
         if day_meta.get("price_missing"):
             day_meta["price_missing"] = list(day_meta["price_missing"])[:20]
 
+        regime_blocked, regime_warning, regime_meta = evaluate_regime_filter(mf, t, index_closes)
+        allow_entries = not regime_blocked
+        if regime_meta:
+            day_meta.update(regime_meta)
+        if regime_warning:
+            day_meta["regime_warning"] = regime_warning
+            sched_log.warning("signal_replay regime %s: %s", t.isoformat(), regime_warning)
+
+        held_syms = {s for s, p in portfolio.positions.items() if p.quantity > 0}
+        entries_blocked_by_regime = count_regime_blocked_entries(
+            pool_symbols,
+            held_syms,
+            max_entries_per_day=max_entries_per_day if exit_mode == "rule_based" else top_k,
+            blocked=regime_blocked,
+        )
+        if entries_blocked_by_regime > 0:
+            day_meta["entries_blocked_by_regime"] = entries_blocked_by_regime
+
         if exit_mode == "rule_based":
             portfolio, trades, sell_amount, skipped_buys = simulate_rule_based(
                 portfolio,
@@ -784,6 +864,10 @@ async def run_signal_replay(
                 take_profit_pct=take_profit_pct,
                 stop_loss_pct=stop_loss_pct,
                 max_entries_per_day=max_entries_per_day,
+                allow_entries=allow_entries,
+                trailing_enabled=bool(trailing_enabled),
+                trail_activate_pct=float(trail_activate_pct),
+                trail_pct=float(trail_pct),
             )
         else:
             portfolio, trades, sell_amount, skipped_buys = simulate_rebalance(
@@ -793,6 +877,7 @@ async def run_signal_replay(
                 trade_date=t,
                 top_k=top_k,
                 max_position_pct=max_position_pct,
+                allow_entries=allow_entries,
             )
 
         equity = _portfolio_equity(portfolio, prices, last_close)
@@ -894,6 +979,19 @@ async def run_signal_replay(
             "stop_loss_pct": float(stop_loss_pct),
             "max_entries_per_day": int(max_entries_per_day),
             "price_max": float(price_max) if price_max is not None else None,
+            "market_filter": mf,
+            "trailing_enabled": bool(trailing_enabled),
+            "trail_activate_pct": float(trail_activate_pct),
+            "trail_pct": float(trail_pct),
+            **(
+                {
+                    "matrix_id": matrix_id,
+                    "matrix_combo_key": matrix_combo_key,
+                    "matrix_window_key": matrix_window_key,
+                }
+                if matrix_id
+                else {}
+            ),
         },
         "status": "done",
         "summary": summary,
