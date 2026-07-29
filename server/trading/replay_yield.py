@@ -16,6 +16,7 @@ YIELD_ON_REPLAY_HANDLERS: frozenset[str] = frozenset(
         "capital_flow",
         "qlib_data_update",
         "valuation_backfill",
+        "update_business_segments",
         "stock_snapshot_refresh",
         "close_snapshot",
         "supply_chain_extract",

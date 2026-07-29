@@ -689,6 +689,51 @@ async def job_valuation_backfill(job_id: str, **_kw: Any) -> dict[str, Any]:
     return {**pub, **result}
 
 
+async def job_update_business_segments(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """Incremental business segment refresh (earnings season weekly; else month-start week)."""
+    from datetime import datetime
+
+    from server.market.business_segments import run_incremental_update
+
+    now = datetime.now()
+    month = now.month
+    earnings_season = month in (3, 4, 8, 10)
+    if not earnings_season and now.day > 7:
+        msg = "skipped: off-season monthly (runs in calendar week 1 only)"
+        await append_run_log(job_id, status="skipped", message=msg)
+        return {"ok": True, "skipped": True, "job_id": job_id, "reason": msg}
+
+    try:
+        result = await asyncio.to_thread(run_incremental_update, universe="all", periods=1)
+    except Exception as exc:  # noqa: BLE001
+        err = f"{type(exc).__name__}: {exc}"
+        await append_run_log(job_id, status="error", message=err[:4000], detail={"error": err})
+        return await publish_proactive(
+            job_id=job_id,
+            title="主营构成更新失败",
+            body=f"【主营构成更新失败】{err}",
+            role_id="data_analyst",
+            push_mode="timeline_only",
+        )
+    body = (
+        f"【主营构成增量】覆盖率 {result.get('coverage_pct')}% "
+        f"({result.get('success')}/{result.get('total')}) "
+        f"来源分布 {result.get('source_counts')} "
+        f"失败 {len(result.get('failed') or {})} 只"
+    )
+    if result.get("unexpected_source_warning"):
+        body += f"\n⚠ 非预期来源占比: {result.get('unexpected_source_warning')}"
+    pub = await publish_proactive(
+        job_id=job_id,
+        title="主营构成更新",
+        body=body,
+        role_id="data_analyst",
+        push_mode="timeline_only",
+    )
+    await append_run_log(job_id, status="done", message=body[:4000], detail=result)
+    return {**pub, **result}
+
+
 async def job_trade_settle(job_id: str, **_kw: Any) -> dict[str, Any]:
     """15:45 paper account mark-to-market vs stock_daily + HS300 (Agent + 机械基准)."""
     from server.trading import engine as te
@@ -1100,6 +1145,7 @@ HANDLERS: dict[str, Any] = {
     "supply_chain_extract": job_supply_chain_extract,
     "data_reconcile": job_data_reconcile,
     "valuation_backfill": job_valuation_backfill,
+    "update_business_segments": job_update_business_segments,
     "trade_settle": job_trade_settle,
     "auto_trade": job_auto_trade,
     "custom": job_custom,
@@ -1311,6 +1357,15 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "data_analyst",
         "handler": "valuation_backfill",
         "prompt": "近30日 stock_daily pe 空缺增量回填（乐咕/东财→百度兜底）",
+        "push_mode": "timeline_only",
+    },
+    {
+        "id": "builtin_update_business_segments",
+        "name": "主营构成更新",
+        "cron": "0 3 * * 1",
+        "role_id": "data_analyst",
+        "handler": "update_business_segments",
+        "prompt": "财报季(3/4/8/10月)每周增量；其余月份仅月初周更新最近报告期主营构成",
         "push_mode": "timeline_only",
     },
     {

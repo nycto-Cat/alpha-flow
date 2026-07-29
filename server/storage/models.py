@@ -660,6 +660,40 @@ class CapitalFlow(Base):
     )
 
 
+class BusinessSegment(Base):
+    """Revenue breakdown by product/industry/region (free data sources)."""
+
+    __tablename__ = "business_segments"
+    __table_args__ = (
+        UniqueConstraint(
+            "symbol",
+            "report_period",
+            "segment_type",
+            "segment_name",
+            "source",
+            name="uq_business_segments_key",
+        ),
+        Index("ix_business_segments_symbol_period", "symbol", "report_period"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(16), nullable=False)
+    report_period: Mapped[date] = mapped_column(Date, nullable=False)
+    segment_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    segment_name: Mapped[str] = mapped_column(String(256), nullable=False)
+    revenue: Mapped[float | None] = mapped_column(Float, nullable=True)
+    revenue_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    gross_margin: Mapped[float | None] = mapped_column(Float, nullable=True)
+    source: Mapped[str] = mapped_column(String(64), nullable=False)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
 class CompanySupplyChain(Base):
     """Supplier/customer facts with mandatory evidence_text (anti-hallucination)."""
 

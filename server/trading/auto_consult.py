@@ -125,18 +125,27 @@ def _build_technical_user(items: list[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n" + EXPERT_OUTPUT_HINT
 
 
-def _build_fundamental_user(items: list[dict[str, Any]]) -> str:
+def _build_fundamental_user(
+    items: list[dict[str, Any]],
+    segment_summaries: dict[str, str] | None = None,
+) -> str:
     lines = ["【候选池·基本面字段】对每票独立评级。"]
+    seg_map = segment_summaries or {}
     for it in items:
         mcap = it.get("market_cap")
         if mcap is None:
             mcap = it.get("total_market_cap")
+        sym = str(it.get("symbol") or "")
+        code = normalize_symbol(sym)
+        seg_line = seg_map.get(code)
         lines.append(
             f"- {it.get('symbol')} {it.get('name') or ''} industry={it.get('industry') or '未知'} "
             f"pe={it.get('pe') if it.get('pe') is not None else '未知'} "
             f"pb={it.get('pb') if it.get('pb') is not None else '未知'} "
             f"market_cap={mcap if mcap is not None else '未知'}"
         )
+        if seg_line:
+            lines.append(f"  {seg_line}")
     return "\n".join(lines) + "\n" + EXPERT_OUTPUT_HINT
 
 
@@ -169,11 +178,17 @@ def _build_sentiment_user(items: list[dict[str, Any]], news: dict[str, list[dict
     return "\n".join(lines) + "\n" + EXPERT_OUTPUT_HINT
 
 
-def _user_for_role(role_id: str, items: list[dict[str, Any]], bundle: dict[str, Any], news: dict[str, list[dict[str, str]]]) -> str:
+def _user_for_role(
+    role_id: str,
+    items: list[dict[str, Any]],
+    bundle: dict[str, Any],
+    news: dict[str, list[dict[str, str]]],
+    segment_summaries: dict[str, str] | None = None,
+) -> str:
     if role_id == "technical_analyst":
         return _build_technical_user(items)
     if role_id == "fundamental_researcher":
-        return _build_fundamental_user(items)
+        return _build_fundamental_user(items, segment_summaries)
     if role_id == "data_analyst":
         return _build_data_user(items, _divergence_by_symbol(bundle))
     if role_id == "sentiment_monitor":
@@ -251,13 +266,24 @@ async def run_expert_consult(
     symbols = [str(it.get("symbol") or "") for it in items if it.get("symbol")]
     news = await _load_symbol_news(symbols)
 
+    from server.market.business_segments import load_latest_segments, summarize_for_consult
+
+    segment_summaries: dict[str, str] = {}
+    for sym in symbols:
+        code = normalize_symbol(sym)
+        try:
+            payload = await load_latest_segments(code)
+            segment_summaries[code] = summarize_for_consult(code, payload)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("consult segment soft-fail %s: %s", code, exc)
+
     settings = get_settings()
     provider = ModelProvider(settings)
 
     tasks = [
         _call_one_expert(
             role_id,
-            _user_for_role(role_id, items, bundle, news),
+            _user_for_role(role_id, items, bundle, news, segment_summaries),
             provider,
         )
         for role_id in EXPERT_ROLE_IDS

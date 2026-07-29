@@ -591,6 +591,7 @@ class TestAutoTradeGates(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(at, "_persist_log", new=AsyncMock(return_value="log1")),
             patch.object(at, "_save_decision_card", new=AsyncMock(return_value="card1")),
+            patch.object(at, "_load_last_decision", new=AsyncMock(return_value=None)),
         ):
             result = await at.run_auto_trade(force=True)
         self.assertTrue(result.get("ok"))

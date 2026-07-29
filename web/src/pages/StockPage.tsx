@@ -16,6 +16,7 @@ import {
 import { CapitalFlowMiniCard } from "../components/CapitalFlowMiniCard";
 import { TagAssignPicker, type TagPickOption } from "../components/TagAssignPicker";
 import { SupplyChainCard } from "./stock/SupplyChainCard";
+import { BusinessSegmentsCard } from "./stock/BusinessSegmentsCard";
 import { formatDataAsOf, formatCnDate, formatCnDateTime, cnTodayYmd, cnDaysAgoYmd } from "../lib/dataAsOf";
 import { accentAlpha, useThemeTokens } from "../styles/tokens";
 
@@ -82,6 +83,16 @@ type Overview = {
     error?: string | null;
     items?: Array<Record<string, unknown>>;
     source?: string;
+    data_asof?: string;
+  };
+  business_segments?: {
+    ok?: boolean;
+    error?: string | null;
+    report_period?: string | null;
+    items?: Array<Record<string, unknown>>;
+    source?: string | null;
+    updated_at?: string | null;
+    production_note?: string | null;
     data_asof?: string;
   };
 };
@@ -1217,6 +1228,8 @@ export function StockPage() {
       {error ? <p className="text-[13px] text-up">{error}</p> : null}
 
       {bareCode ? <CapitalFlowMiniCard symbol={bareCode} /> : null}
+
+      <BusinessSegmentsCard payload={ov?.business_segments ?? null} />
 
       <SupplyChainCard
         items={(ov?.supply_chain?.items || []) as never}

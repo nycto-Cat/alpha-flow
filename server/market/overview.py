@@ -801,18 +801,29 @@ async def build_overview(
         except Exception as exc:  # noqa: BLE001
             return [], str(exc)
 
+    async def _business_segments() -> tuple[dict[str, Any], str | None]:
+        try:
+            from server.market import business_segments as bs
+
+            payload = await bs.load_latest_segments(sym)
+            return payload, None
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "items": []}, str(exc)
+
     (
         (card_items, cards_err),
         (case_items, cases_err),
         classification,
         graph_pack,
         (sc_items, sc_err),
+        (bs_payload, bs_err),
     ) = await asyncio.gather(
         _cards(),
         _cases(),
         _classification(),
         asyncio.to_thread(_graph_sync),
         _supply_chain(),
+        _business_segments(),
     )
     graph_nodes, graph_edges, graph_err = graph_pack
 
@@ -897,6 +908,12 @@ async def build_overview(
             "error": sc_err,
             "items": sc_items,
             "source": "company_supply_chain",
+            "data_asof": datetime.now(timezone.utc).isoformat(),
+        },
+        "business_segments": {
+            **bs_payload,
+            "ok": bs_err is None and bool(bs_payload.get("ok")),
+            "error": bs_err,
             "data_asof": datetime.now(timezone.utc).isoformat(),
         },
         "news": {
