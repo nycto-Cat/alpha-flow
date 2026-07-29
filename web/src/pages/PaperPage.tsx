@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type MouseEvent } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import ReactECharts from "echarts-for-react";
 import {
   Badge,
@@ -22,6 +22,7 @@ import {
 } from "../lib/tradingFees";
 import { getChartTheme } from "../styles/tokens";
 import { formatCnDate, formatCnDateTime } from "../lib/dataAsOf";
+import { SignalReplayPanel } from "./paper/SignalReplayPanel";
 
 type Position = {
   id: string;
@@ -76,7 +77,7 @@ type EquityPoint = {
 
 type SymHit = { symbol: string; name?: string | null; last?: number | null };
 
-type TabId = "positions" | "trades" | "equity" | "decisions" | "auto" | "experiments";
+type TabId = "positions" | "trades" | "equity" | "decisions" | "auto" | "experiments" | "replay";
 
 type DecisionDay = {
   date: string;
@@ -217,6 +218,7 @@ const TAB_LABELS: Record<TabId, string> = {
   decisions: "决策日志",
   auto: "自动交易",
   experiments: "实验对照",
+  replay: "Agent 回测",
 };
 
 function ProgressBar({ value, label }: { value: number; label: string }) {
@@ -278,7 +280,10 @@ function pnlTone(n: number | null | undefined): string {
 
 export function PaperPage() {
   const navigate = useNavigate();
-  const [tab, setTab] = useState<TabId>("positions");
+  const location = useLocation();
+  const [tab, setTab] = useState<TabId>(() =>
+    location.pathname.endsWith("/replay") ? "replay" : "positions",
+  );
   const [selectedAccountId, setSelectedAccountId] = useState<PaperAccountId>(USER_ACCOUNT_ID);
   const [accountList, setAccountList] = useState<
     { id: string; name?: string; cumulative_return?: number }[]
@@ -308,6 +313,26 @@ export function PaperPage() {
   const [experiments, setExperiments] = useState<any>(null);
   const [autoDraft, setAutoDraft] = useState<AutoConfig>({});
   const [autoSaving, setAutoSaving] = useState(false);
+
+  useEffect(() => {
+    if (location.pathname.endsWith("/replay")) {
+      setTab("replay");
+    }
+  }, [location.pathname]);
+
+  const selectTab = useCallback(
+    (id: TabId) => {
+      setTab(id);
+      if (id === "replay") {
+        if (!location.pathname.endsWith("/replay")) {
+          navigate("/paper/replay", { replace: true });
+        }
+      } else if (location.pathname.endsWith("/replay")) {
+        navigate("/paper", { replace: true });
+      }
+    },
+    [location.pathname, navigate],
+  );
 
   const canManualTrade = selectedAccountId === USER_ACCOUNT_ID;
   const isAgentAccount = selectedAccountId === "paper_default";
@@ -383,9 +408,9 @@ export function PaperPage() {
   }, [refresh]);
 
   useEffect(() => {
-    const allowed = [...ACCOUNT_FEATURE_TABS[selectedAccountId], "experiments" as TabId];
-    if (!allowed.includes(tab)) setTab("positions");
-  }, [selectedAccountId, tab]);
+    const allowed = [...ACCOUNT_FEATURE_TABS[selectedAccountId], "experiments", "replay"];
+    if (!allowed.includes(tab)) selectTab("positions");
+  }, [selectedAccountId, tab, selectTab]);
 
   useEffect(() => {
     const q = symbol.trim();
@@ -655,7 +680,7 @@ export function PaperPage() {
         : currentRet - mechRet;
   const vsMechLabel = isAgentAccount ? "Agent 增值（vs 机械）" : "增值（vs 机械）";
   const vsMechValue = isMechanicalAccount ? "基准" : fmtPctPoints(vsMech);
-  const visibleTabs: TabId[] = [...ACCOUNT_FEATURE_TABS[selectedAccountId], "experiments"];
+  const visibleTabs: TabId[] = [...ACCOUNT_FEATURE_TABS[selectedAccountId], "experiments", "replay"];
 
   return (
     <div className="w-full space-y-5">
@@ -676,6 +701,8 @@ export function PaperPage() {
       </div>
 
       {/* 账户切换 */}
+      {tab !== "replay" ? (
+      <>
       <div className="flex flex-wrap gap-1 rounded-[8px] border border-line bg-panel p-1">
         {ACCOUNT_SWITCHER.map((a) => {
           const fromApi = accountList.find((x) => x.id === a.id);
@@ -887,6 +914,8 @@ export function PaperPage() {
         ) : null}
       </div>
       ) : null}
+      </>
+      ) : null}
 
       {/* tabs */}
       <div className="flex gap-2 border-b border-line pb-2">
@@ -898,12 +927,14 @@ export function PaperPage() {
               "rounded-[6px] px-3 py-1.5 text-[13px]",
               tab === id ? "bg-accent-dim/40 text-accent" : "text-muted hover:text-ink",
             ].join(" ")}
-            onClick={() => setTab(id)}
+            onClick={() => selectTab(id)}
           >
             {TAB_LABELS[id]}
           </button>
         ))}
       </div>
+
+      {tab === "replay" ? <SignalReplayPanel onError={(e) => setError(e)} /> : null}
 
       {tab === "positions" ? (
         positions.length === 0 ? (

@@ -124,6 +124,12 @@ function tradeReasonBadge(reason?: string): { label: string; tone: "fresh" | "do
   }
 }
 
+function addCalendarDays(iso: string, delta: number): string {
+  const d = new Date(`${iso.slice(0, 10)}T12:00:00`);
+  d.setDate(d.getDate() + delta);
+  return d.toISOString().slice(0, 10);
+}
+
 export function SignalReplayPanel({ onError }: { onError: (e: string | null) => void }) {
   const { tokens } = useThemeTokens();
   const [runs, setRuns] = useState<SignalRun[]>([]);
@@ -132,8 +138,9 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
   const [pageSize, setPageSize] = useState(() => readStoredPageSize(20));
   const [selected, setSelected] = useState<SignalRun | null>(null);
   const [loading, setLoading] = useState(false);
-  const [start, setStart] = useState("2025-10-01");
-  const [end, setEnd] = useState("2026-07-24");
+  const [start, setStart] = useState("");
+  const [end, setEnd] = useState("");
+  const [latestTradeDate, setLatestTradeDate] = useState<string | null>(null);
   const [topK, setTopK] = useState(4);
   const [initialCash, setInitialCash] = useState(1_000_000);
   const [exitMode, setExitMode] = useState<ExitMode>("rebalance");
@@ -153,6 +160,41 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
   const [dailyPageSize, setDailyPageSize] = useState(() => readStoredPageSize(20));
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selected?.id ?? null;
+
+  useEffect(() => {
+    void fetchJson<{ items?: { trade_date: string }[] }>("/api/stocks/trade-dates?limit=1", {
+      retries: 1,
+    })
+      .then((data) => {
+        const latest = data.items?.[0]?.trade_date?.slice(0, 10);
+        if (!latest) return;
+        setLatestTradeDate(latest);
+        setEnd((prev) => prev || latest);
+        setStart((prev) => prev || addCalendarDays(latest, -90));
+      })
+      .catch(() => undefined);
+  }, []);
+
+  const dateRangeInvalid = useMemo(() => {
+    if (!start || !end) return true;
+    return start >= end;
+  }, [start, end]);
+
+  const endAfterLatest = useMemo(() => {
+    if (!end || !latestTradeDate) return false;
+    return end > latestTradeDate;
+  }, [end, latestTradeDate]);
+
+  const canStart = Boolean(start && end && !dateRangeInvalid && !endAfterLatest && !runningId);
+
+  const dateHint = useMemo(() => {
+    if (!start || !end) return "正在加载最近交易日…";
+    if (dateRangeInvalid) return "起始日期必须早于结束日期";
+    if (endAfterLatest && latestTradeDate) {
+      return `结束日期不能晚于最近交易日 ${latestTradeDate}`;
+    }
+    return null;
+  }, [start, end, dateRangeInvalid, endAfterLatest, latestTradeDate]);
 
   const loadList = useCallback(async () => {
     setLoading(true);
@@ -240,6 +282,7 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
   }, [runningId, loadList, openRun]);
 
   const kickOff = async () => {
+    if (!canStart) return;
     try {
       const data = await fetchJson<{ run_id?: string }>("/api/research/signal-replay", {
         method: "POST",
@@ -350,10 +393,10 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
   return (
     <div className="space-y-4 rounded-[8px] border border-line bg-panel/40 p-4">
       <div>
-        <h3 className="text-[14px] font-medium text-ink">信号层回放</h3>
+        <h3 className="text-[14px] font-medium text-ink">Agent 回测</h3>
         <p className="mt-1 text-[12px] text-muted">
-          候选池 as-of 逐日重建（composite ∩ 非流出 ∩ 无背离）+ 等权 TopK 机械交易，无 LLM。
-          默认 universe 为 CSI300（蓝筹池高价股密度大）；小本金（1–10 万）建议配合股价上限或更宽股票池使用。
+          用历史数据回放 Agent 选股与交易决策（信号层验证）：候选池 as-of 逐日重建（composite ∩ 非流出 ∩ 无背离）+
+          等权 TopK 机械交易，无 LLM。默认 universe 为 CSI300；小本金建议配合股价上限或更宽股票池。
         </p>
       </div>
 
@@ -430,10 +473,11 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
             <option value="rule_based">短线规则</option>
           </select>
         </label>
-        <Button size="sm" disabled={Boolean(runningId)} onClick={() => void kickOff()}>
+        <Button size="sm" disabled={!canStart} onClick={() => void kickOff()}>
           {runningId ? "运行中…" : "启动回放"}
         </Button>
       </div>
+      {dateHint ? <p className="text-[12px] text-down">{dateHint}</p> : null}
 
       {exitMode === "rule_based" ? (
         <div className="flex flex-wrap items-end gap-3 rounded-[8px] border border-line bg-panel/60 px-3 py-2">

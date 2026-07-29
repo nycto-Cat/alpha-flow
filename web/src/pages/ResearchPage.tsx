@@ -12,7 +12,6 @@ import { accentAlpha, useThemeTokens } from "../styles/tokens";
 import { ReEvalDrawer } from "./research/ReEvalDrawer";
 import { RunBacktestDrawer } from "./research/RunBacktestDrawer";
 import { PredictionReplayPanel } from "./research/PredictionReplayPanel";
-import { SignalReplayPanel } from "./research/SignalReplayPanel";
 
 type TabId = "cases" | "factors" | "backtests" | "predictions" | "supply_chain";
 
@@ -1666,7 +1665,7 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
         {(
           [
             { id: "live" as const, label: "战绩看板" },
-            { id: "replay" as const, label: "历史回放" },
+            { id: "replay" as const, label: "预测回放" },
           ] as const
         ).map((t) => (
           <button
@@ -1683,12 +1682,7 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
         ))}
       </div>
 
-      {subTab === "replay" ? (
-        <div className="space-y-6">
-          <SignalReplayPanel onError={onError} />
-          <PredictionReplayPanel onError={onError} />
-        </div>
-      ) : null}
+      {subTab === "replay" ? <PredictionReplayPanel onError={onError} /> : null}
 
       {subTab === "live" ? (
     <div className="space-y-4">

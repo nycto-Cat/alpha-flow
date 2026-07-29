@@ -32,7 +32,10 @@ export default function App() {
           <Route path="stocks" element={<StocksPage />} />
           <Route path="stock/:symbol" element={<StockPage />} />
           <Route path="tags" element={<TagsPage />} />
+          <Route path="paper/replay" element={<PaperPage />} />
           <Route path="paper" element={<PaperPage />} />
+          <Route path="research/replay" element={<Navigate to="/paper/replay" replace />} />
+          <Route path="simulation/replay" element={<Navigate to="/paper/replay" replace />} />
           <Route path="settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
