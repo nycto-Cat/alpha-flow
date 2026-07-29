@@ -469,6 +469,28 @@ class FactorWeight(Base):
     meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
 
 
+class FactorCrossSectionValue(Base):
+    """Precomputed factor values per trade_date × universe × symbol (PIT-safe replay cache)."""
+
+    __tablename__ = "factor_cross_section_values"
+    __table_args__ = (
+        PrimaryKeyConstraint("factor_id", "trade_date", "universe", "symbol"),
+        Index("ix_fcsv_trade_date_universe", "trade_date", "universe"),
+        Index("ix_fcsv_factor_trade_date", "factor_id", "trade_date"),
+    )
+
+    factor_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("factors.id", ondelete="CASCADE"), nullable=False
+    )
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    universe: Mapped[str] = mapped_column(String(32), nullable=False, default="csi300")
+    symbol: Mapped[str] = mapped_column(String(16), nullable=False)
+    value: Mapped[float] = mapped_column(Float, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 class Backtest(Base):
     __tablename__ = "backtests"
 

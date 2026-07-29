@@ -378,27 +378,17 @@ def _load_valid_factors_sync(
     return out
 
 
-def _factor_cross_section(formula: str, universe: str, as_of: date) -> dict[str, float]:
-    from server.research.factor_mining import _load_panel
+def _factor_cross_section(formula: str, universe: str, as_of: date, *, factor_id: str | None = None) -> dict[str, float]:
+    """Single-factor cross-section for as_of (DB cache → preload batch path)."""
+    from server.research.factor_cross_section import load_factor_cross_sections_for_day
 
-    end = as_of.isoformat()
-    start = (as_of - timedelta(days=90)).isoformat()
-    panel, _mode = _load_panel(formula, start=start, end=end, universe=universe, horizon=1)
-    dates = sorted({str(r.get("date") or "")[:10] for r in panel if r.get("factor") is not None})
-    if not dates:
-        return {}
-    target = end if end in dates else dates[-1]
-    out: dict[str, float] = {}
-    for r in panel:
-        if str(r.get("date") or "")[:10] != target:
-            continue
-        try:
-            sym = _to_a_code(str(r.get("instrument") or ""))
-            if sym:
-                out[sym] = float(r["factor"])
-        except (TypeError, ValueError, KeyError):
-            continue
-    return out
+    if not factor_id:
+        factor_id = "unknown"
+    factors = [{"id": factor_id, "formula": formula, "name": "x", "universe": universe}]
+    batch = load_factor_cross_sections_for_day(
+        factors, trade_date=as_of, universe=universe, prefer_db=True, write_through=False
+    )
+    return batch.get(factor_id, {})
 
 
 def assert_qlib_fresh_for_prediction(*, as_of: date | None = None) -> tuple[bool, str, date | None]:
@@ -497,13 +487,14 @@ def rank_by_composite(
 
     factor_zs: dict[str, dict[str, float]] = {}
     meta_by_id = {f["id"]: f for f in factors}
+    uni = universe or "CSI300"
+    from server.research.factor_cross_section import load_factor_cross_sections_for_day
+
+    raw_by_id = load_factor_cross_sections_for_day(
+        factors, trade_date=score_day, universe=uni, prefer_db=True, write_through=False
+    )
     for f in factors:
-        uni = universe or f.get("universe") or "CSI300"
-        try:
-            raw = _factor_cross_section(f["formula"], uni, score_day)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("composite factor %s load fail: %s", f["id"], exc)
-            continue
+        raw = raw_by_id.get(f["id"]) or {}
         z = winsorize_zscore(raw)
         if len(z) >= 10:
             factor_zs[f["id"]] = z

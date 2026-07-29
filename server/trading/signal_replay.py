@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 from dataclasses import dataclass, field
@@ -27,6 +28,7 @@ from server.trading.engine import (
 )
 
 logger = logging.getLogger(__name__)
+sched_log = logging.getLogger("alphaflow.scheduler")
 
 MAX_RANGE_DAYS = 365 * 3
 FLOW_WINDOW_DAYS = 5
@@ -147,6 +149,51 @@ def _portfolio_equity(
 def _sellable(pos: SimPosition, t: date) -> int:
     bought = pos.buys_on_date.get(t.isoformat(), 0)
     return max(0, pos.quantity - bought)
+
+
+def _count_priced(symbols: list[str], prices: dict[str, float]) -> int:
+    return sum(1 for sym in symbols if (prices.get(sym) or 0) > 0)
+
+
+def _pool_empty_reason(pool: dict[str, Any], composite: dict[str, Any]) -> str | None:
+    if int(pool.get("count") or 0) > 0:
+        return None
+    if composite.get("skipped"):
+        reason = str(composite.get("reason") or "").strip()
+        if "无 status=valid 因子" in reason:
+            return "no_valid_factors"
+        if "ICIR 均为 0" in reason:
+            return "zero_icir_weights"
+        if "截面为空" in reason:
+            return "empty_factor_cross_section"
+        if "qlib" in reason.lower() or "覆盖" in reason:
+            return "qlib_not_fresh"
+        return reason or "composite_skipped"
+    long_n = len(composite.get("long") or [])
+    if long_n == 0:
+        return str(composite.get("reason") or "composite_long_empty")
+    meta = pool.get("meta") or {}
+    if int(meta.get("composite_n") or 0) > 0:
+        return "filtered_by_flow_or_divergence"
+    return "unknown"
+
+
+def _entry_blocked_note(
+    *,
+    affordable_n: int,
+    trades: list[dict[str, Any]],
+    skipped_buys: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    buys = [t for t in trades if t.get("side") == "buy"]
+    if affordable_n <= 0 or buys:
+        return None
+    reasons: dict[str, int] = {}
+    for row in skipped_buys:
+        key = str(row.get("reason") or "other")
+        reasons[key] = reasons.get(key, 0) + 1
+    if not reasons:
+        reasons["no_attempt"] = affordable_n
+    return {"affordable_n": affordable_n, "reasons": reasons}
 
 
 def _record_lot_skip(skipped: list[dict[str, Any]], sym: str, price: float) -> None:
@@ -687,6 +734,7 @@ async def run_signal_replay(
     for idx, t in enumerate(calendar, start=1):
         needed = {bench_symbol} | set(portfolio.positions.keys())
         bundle = await build_market_bundle_asof(t, universe=universe, calendar=calendar)
+        composite = (bundle.get("rank_by_composite") or {}).get("data") or {}
         pool = build_candidate_pool(bundle)
         ranked_syms = _pool_items_ranked(pool)
         needed |= set(ranked_syms) | set(portfolio.positions.keys())
@@ -710,6 +758,18 @@ async def run_signal_replay(
             max_position_pct=max_position_pct,
             price_max=price_max,
         )
+        priced_n = _count_priced(ranked_syms, prices)
+        affordable_n = len(pool_symbols)
+        day_meta["priced_n"] = priced_n
+        day_meta["affordable_n"] = affordable_n
+        day_meta["composite_long_n"] = len(composite.get("long") or [])
+        if composite.get("reason"):
+            day_meta["composite_reason"] = str(composite.get("reason"))
+        empty_reason = _pool_empty_reason(pool, composite)
+        if empty_reason:
+            day_meta["pool_empty_reason"] = empty_reason
+        if day_meta.get("price_missing"):
+            day_meta["price_missing"] = list(day_meta["price_missing"])[:20]
 
         if exit_mode == "rule_based":
             portfolio, trades, sell_amount, skipped_buys = simulate_rule_based(
@@ -751,6 +811,29 @@ async def run_signal_replay(
                     "entry_price": round(pos.entry_price, 4) if pos.entry_price else None,
                 }
             )
+
+        entry_blocked = _entry_blocked_note(
+            affordable_n=affordable_n,
+            trades=trades,
+            skipped_buys=skipped_buys,
+        )
+        if entry_blocked:
+            day_meta["entry_blocked"] = entry_blocked
+
+        sched_log.info(
+            "signal_replay_diag %s",
+            json.dumps(
+                {
+                    "date": t.isoformat(),
+                    "raw_pool_n": len(ranked_syms),
+                    "priced_n": priced_n,
+                    "affordable_n": affordable_n,
+                    "trades": len(trades),
+                    "pool_empty_reason": empty_reason,
+                },
+                ensure_ascii=False,
+            ),
+        )
 
         daily_rows.append(
             {

@@ -9,6 +9,9 @@ from unittest.mock import AsyncMock, patch
 from server.trading.signal_replay import (
     SimPortfolio,
     SimPosition,
+    _count_priced,
+    _entry_blocked_note,
+    _pool_empty_reason,
     _sellable,
     _trading_days_held,
     apply_price_missing_warning,
@@ -18,6 +21,28 @@ from server.trading.signal_replay import (
     simulate_rule_based,
     summarize_replay,
 )
+
+
+class TestReplayDiagnostics(unittest.TestCase):
+    def test_pool_empty_reason_cross_section(self) -> None:
+        reason = _pool_empty_reason(
+            {"count": 0, "meta": {}},
+            {"skipped": True, "reason": "所有有效因子当日截面为空", "long": []},
+        )
+        self.assertEqual(reason, "empty_factor_cross_section")
+
+    def test_count_priced(self) -> None:
+        self.assertEqual(_count_priced(["600519", "000001"], {"000001": 10.0}), 1)
+
+    def test_entry_blocked_note(self) -> None:
+        note = _entry_blocked_note(
+            affordable_n=2,
+            trades=[],
+            skipped_buys=[{"reason": "lot_unaffordable"}],
+        )
+        self.assertIsNotNone(note)
+        assert note is not None
+        self.assertEqual(note["reasons"]["lot_unaffordable"], 1)
 
 
 class TestSignalReplaySim(unittest.TestCase):

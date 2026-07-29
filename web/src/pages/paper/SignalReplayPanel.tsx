@@ -97,7 +97,16 @@ type SignalDaily = {
   }[];
   unfilled_slots?: number;
   raw_pool_n?: number;
-  meta?: { filtered_price_max?: number; price_missing?: string[] };
+  meta?: {
+    filtered_price_max?: number;
+    price_missing?: string[];
+    priced_n?: number;
+    affordable_n?: number;
+    pool_empty_reason?: string;
+    composite_reason?: string;
+    composite_long_n?: number;
+    entry_blocked?: { affordable_n?: number; reasons?: Record<string, number> };
+  };
   pool?: string[];
 };
 
@@ -796,8 +805,21 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                           </td>
                           <td className="py-1.5 pr-2 text-[11px] text-muted">
                             <div>
-                              原始 {d.raw_pool_n ?? 0} → 目标 {(d.pool || []).length}
+                              原始 {d.raw_pool_n ?? 0} → 定价 {d.meta?.priced_n ?? "—"} → 可负担{" "}
+                              {d.meta?.affordable_n ?? (d.pool || []).length} → 目标 {(d.pool || []).length}
                             </div>
+                            {d.meta?.pool_empty_reason ? (
+                              <div className="text-warn">池空原因：{d.meta.pool_empty_reason}</div>
+                            ) : null}
+                            {d.meta?.composite_reason ? (
+                              <div className="text-[10px]">composite：{d.meta.composite_reason}</div>
+                            ) : null}
+                            {d.meta?.entry_blocked ? (
+                              <div className="text-warn">
+                                有目标未成交：
+                                {JSON.stringify(d.meta.entry_blocked.reasons)}
+                              </div>
+                            ) : null}
                             {(d.pool || []).length > 0 ? (
                               <div>
                                 {(d.pool || []).slice(0, 6).join(", ")}
