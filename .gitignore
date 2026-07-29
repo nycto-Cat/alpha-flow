@@ -17,6 +17,7 @@ data/*.meta
 data/logs/
 !data/logs/.gitkeep
 data/cache/
+data/replay_jobs/
 data/**/*checkpoint*.json
 
 # Frontend

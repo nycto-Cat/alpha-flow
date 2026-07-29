@@ -40,7 +40,12 @@ class Base(DeclarativeBase):
     """SQLAlchemy declarative base (tables added in later milestones)."""
 
 
-def get_engine(settings: Settings | None = None) -> AsyncEngine:
+def get_engine(
+    settings: Settings | None = None,
+    *,
+    pool_size: int = 10,
+    max_overflow: int = 20,
+) -> AsyncEngine:
     global _engine, _session_factory
     if _engine is None:
         if settings is None:
@@ -52,11 +57,20 @@ def get_engine(settings: Settings | None = None) -> AsyncEngine:
         _engine = create_async_engine(
             settings.database_url,
             pool_pre_ping=True,
-            pool_size=5,
-            max_overflow=10,
+            pool_size=pool_size,
+            max_overflow=max_overflow,
+            pool_recycle=1800,
         )
         _session_factory = async_sessionmaker(_engine, expire_on_commit=False)
     return _engine
+
+
+def init_worker_engine(settings: Settings | None = None) -> AsyncEngine:
+    """Small pool for replay/backtest worker subprocesses."""
+    global _engine, _session_factory
+    _engine = None
+    _session_factory = None
+    return get_engine(settings, pool_size=3, max_overflow=2)
 
 
 def get_session_factory() -> async_sessionmaker[AsyncSession]:

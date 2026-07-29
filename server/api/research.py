@@ -428,6 +428,7 @@ async def api_signal_replay_start(body: SignalReplayBody) -> dict[str, Any]:
     from uuid import uuid4
 
     from server.trading import signal_replay as sr
+    from server.trading.replay_process import can_start_replay, spawn_replay
 
     try:
         start = date_cls.fromisoformat(body.start[:10])
@@ -438,6 +439,12 @@ async def api_signal_replay_start(body: SignalReplayBody) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail="end before start")
     if (end - start).days > sr.MAX_RANGE_DAYS:
         raise HTTPException(status_code=422, detail=f"range exceeds {sr.MAX_RANGE_DAYS} days")
+
+    if not await can_start_replay():
+        raise HTTPException(
+            status_code=409,
+            detail="signal replay already running (max concurrent workers reached)",
+        )
 
     run_id = uuid4().hex
     params = {
@@ -455,23 +462,7 @@ async def api_signal_replay_start(body: SignalReplayBody) -> dict[str, Any]:
         "price_max": float(body.price_max) if body.price_max is not None else None,
     }
     await sr.create_run_record(run_id, params=params)
-    asyncio.create_task(
-        sr.execute_run_background(
-            run_id,
-            start=start,
-            end=end,
-            top_k=int(body.top_k),
-            max_position_pct=float(body.max_position_pct),
-            initial_cash=float(body.initial_cash),
-            universe=body.universe or "CSI300",
-            exit_mode=body.exit_mode,
-            hold_days_max=int(body.hold_days_max),
-            take_profit_pct=float(body.take_profit_pct),
-            stop_loss_pct=float(body.stop_loss_pct),
-            max_entries_per_day=int(body.max_entries_per_day),
-            price_max=float(body.price_max) if body.price_max is not None else None,
-        )
-    )
+    spawn_replay(run_id, params)
     return {"run_id": run_id}
 
 

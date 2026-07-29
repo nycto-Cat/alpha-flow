@@ -537,7 +537,7 @@ export function SettingsPage() {
   const [healthStatus, setHealthStatus] = useState<string | null>(null);
 
   useEffect(() => {
-    void fetch("/api/health")
+    void fetch("/api/health/deps")
       .then(async (r) => {
         const body = await r.json();
         setDemoTools(
@@ -604,7 +604,7 @@ export function SettingsPage() {
       <NewsRssSettingsCard />
 
       <Card className="hover:border-line">
-        <CardHeader title="数据源" subtitle="只读 · 来自 /api/health" />
+        <CardHeader title="数据源" subtitle="只读 · 来自 /api/health/deps" />
         <div className="space-y-3 px-4 py-4 text-[13px]">
           <div className="flex items-center justify-between gap-3">
             <span className="text-muted">服务状态</span>

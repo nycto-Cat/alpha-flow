@@ -11,6 +11,7 @@ from server.trading.signal_replay import (
     SimPosition,
     _sellable,
     _trading_days_held,
+    apply_price_missing_warning,
     build_affordable_targets,
     compute_trade_stats,
     simulate_rebalance,
@@ -112,6 +113,44 @@ class TestSignalReplayAffordableTargets(unittest.TestCase):
         self.assertEqual(skipped_syms, {"600519", "000003"})
         self.assertEqual(unfilled, 0)
         self.assertEqual(meta["filtered_price_max"], 0)
+        self.assertEqual(meta["price_missing"], [])
+
+    def test_price_missing_recorded_in_meta(self) -> None:
+        pool = {
+            "items": [
+                {"symbol": "600519", "score": 2.0},
+                {"symbol": "000001", "score": 1.0},
+            ],
+            "symbols": ["600519", "000001"],
+            "rejected": [],
+            "meta": {},
+        }
+        prices = {"000001": 20.0}
+        targets, skipped, unfilled, meta = build_affordable_targets(
+            pool,
+            prices,
+            equity=10_000.0,
+            top_k=2,
+            max_position_pct=100.0,
+        )
+        self.assertEqual(targets, ["000001"])
+        self.assertEqual(meta["price_missing"], ["600519"])
+        self.assertEqual(skipped, [])
+        self.assertEqual(unfilled, 1)
+
+    def test_apply_price_missing_warning(self) -> None:
+        daily = [
+            {"meta": {"price_missing": ["600519"]}},
+            {"meta": {"price_missing": ["600036"]}},
+            {"meta": {"price_missing": []}},
+        ]
+        summary: dict = {}
+        apply_price_missing_warning(summary, daily)
+        self.assertEqual(summary["warning"], "日线价格数据覆盖不足，建议先运行日线回填")
+
+        summary2: dict = {}
+        apply_price_missing_warning(summary2, [{"meta": {"price_missing": ["600519"]}}, {"meta": {}}])
+        self.assertNotIn("warning", summary2)
 
     def test_all_unaffordable_yields_unfilled_slots(self) -> None:
         pool = {
@@ -343,6 +382,7 @@ class TestSignalReplayProgress(unittest.IsolatedAsyncioTestCase):
                     "skipped_buys": [],
                     "skipped_unaffordable": [],
                     "unfilled_slots": 0,
+                    "raw_pool_n": 1,
                     "meta": {},
                     "pool": ["600519"],
                 }

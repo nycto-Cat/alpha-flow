@@ -32,7 +32,7 @@ MAX_RANGE_DAYS = 365 * 3
 FLOW_WINDOW_DAYS = 5
 COMPOSITE_TOP_N = 20
 FLOW_TOP_N = 20
-PROGRESS_INTERVAL = 5
+PROGRESS_INTERVAL = 5  # fallback; runtime uses settings.replay_commit_every
 DEFAULT_INITIAL_CASH = 1_000_000.0
 
 
@@ -200,10 +200,12 @@ def build_affordable_targets(
     skipped_unaffordable: list[dict[str, Any]] = []
     targets: list[str] = []
     filtered_price_max = 0
+    price_missing: list[str] = []
 
     for sym in _pool_items_ranked(pool):
         price = prices.get(sym)
         if price is None or price <= 0:
+            price_missing.append(sym)
             continue
         if price_max is not None and float(price) > float(price_max):
             filtered_price_max += 1
@@ -223,8 +225,27 @@ def build_affordable_targets(
             )
 
     unfilled_slots = k - len(targets)
-    meta = {"filtered_price_max": filtered_price_max}
+    meta = {
+        "filtered_price_max": filtered_price_max,
+        "price_missing": price_missing,
+    }
     return targets, skipped_unaffordable, unfilled_slots, meta
+
+
+def apply_price_missing_warning(
+    summary: dict[str, Any],
+    daily: list[dict[str, Any]],
+) -> None:
+    """If >50% of days have missing pool prices, attach a data-coverage warning."""
+    if not daily:
+        return
+    days_with_missing = sum(
+        1
+        for row in daily
+        if (row.get("meta") or {}).get("price_missing")
+    )
+    if days_with_missing / len(daily) > 0.5:
+        summary["warning"] = "日线价格数据覆盖不足，建议先运行日线回填"
 
 
 def _trading_days_held(entry: date, t: date, calendar: list[date]) -> int:
@@ -659,6 +680,9 @@ async def run_signal_replay(
     bench_base: float | None = None
     total_days = len(calendar)
     last_flushed = 0
+    from server.config import get_settings
+
+    commit_every = max(1, int(get_settings().replay_commit_every))
 
     for idx, t in enumerate(calendar, start=1):
         needed = {bench_symbol} | set(portfolio.positions.keys())
@@ -739,6 +763,7 @@ async def run_signal_replay(
                 "skipped_unaffordable": skipped_unaffordable,
                 "unfilled_slots": unfilled_slots,
                 "meta": day_meta,
+                "raw_pool_n": len(ranked_syms),
                 "pool": pool_symbols,
                 "sell_amount": round(sell_amount, 4),
             }
@@ -752,7 +777,7 @@ async def run_signal_replay(
             bench_rows.append({"trade_date": t.isoformat(), "equity": round(bench_eq, 4), "close": bpx})
 
         if run_id and persist and (
-            idx == 1 or idx == total_days or idx % PROGRESS_INTERVAL == 0
+            idx == 1 or idx == total_days or idx % commit_every == 0
         ):
             batch = daily_rows[last_flushed:]
             await checkpoint_run(
@@ -765,6 +790,7 @@ async def run_signal_replay(
             last_flushed = len(daily_rows)
 
     summary = summarize_replay(daily_rows, initial_cash=initial_cash, bench_daily=bench_rows)
+    apply_price_missing_warning(summary, daily_rows)
     if exit_mode == "rule_based":
         summary["trade_stats"] = compute_trade_stats(daily_rows, initial_cash=initial_cash)
     rid = run_id or uuid4().hex
@@ -811,6 +837,7 @@ def _daily_model(run_id: str, row_d: dict[str, Any]) -> SignalReplayDaily:
         skipped_unaffordable=list(row_d.get("skipped_unaffordable") or []),
         unfilled_slots=int(row_d.get("unfilled_slots") or 0),
         meta=dict(row_d.get("meta") or {}),
+        raw_pool_n=int(row_d.get("raw_pool_n") or 0),
         pool=list(row_d.get("pool") or []),
     )
 
@@ -988,6 +1015,7 @@ def _daily_dict(row: SignalReplayDaily) -> dict[str, Any]:
         "skipped_unaffordable": list(row.skipped_unaffordable or []),
         "unfilled_slots": int(row.unfilled_slots or 0),
         "meta": dict(row.meta or {}),
+        "raw_pool_n": int(row.raw_pool_n or 0),
         "pool": list(row.pool or []),
     }
 

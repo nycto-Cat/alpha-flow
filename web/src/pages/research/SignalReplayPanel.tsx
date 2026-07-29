@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactECharts from "echarts-for-react";
 import { Pagination, readStoredPageSize } from "../../components/Pagination";
 import { Badge, Button, Card } from "../../components/ui";
+import { fetchJson } from "../../lib/fetchJson";
 import { useThemeTokens } from "../../styles/tokens";
 
 type ExitMode = "rebalance" | "rule_based";
@@ -49,6 +50,7 @@ type SignalRun = {
     turnover?: number;
     n_days?: number;
     error?: string;
+    warning?: string;
     trade_stats?: TradeStats;
     progress?: {
       done: number;
@@ -94,7 +96,8 @@ type SignalDaily = {
     budget: number;
   }[];
   unfilled_slots?: number;
-  meta?: { filtered_price_max?: number };
+  raw_pool_n?: number;
+  meta?: { filtered_price_max?: number; price_missing?: string[] };
   pool?: string[];
 };
 
@@ -155,9 +158,10 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
     setLoading(true);
     try {
       const qs = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
-      const res = await fetch(`/api/research/signal-replay?${qs}`);
-      if (!res.ok) throw new Error(await res.text());
-      const data = await res.json();
+      const data = await fetchJson<{ items?: SignalRun[]; total?: number }>(
+        `/api/research/signal-replay?${qs}`,
+        { retries: 1 },
+      );
       setRuns(Array.isArray(data.items) ? data.items : []);
       setTotal(Number(data.total ?? 0));
       onError(null);
@@ -176,9 +180,10 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
     async (id: string, dPage = dailyPage, dSize = dailyPageSize) => {
       try {
         const qs = new URLSearchParams({ page: String(dPage), page_size: String(dSize) });
-        const res = await fetch(`/api/research/signal-replay/${encodeURIComponent(id)}?${qs}`);
-        if (!res.ok) throw new Error(await res.text());
-        const data = (await res.json()) as SignalRun;
+        const data = await fetchJson<SignalRun>(
+          `/api/research/signal-replay/${encodeURIComponent(id)}?${qs}`,
+          { retries: 1 },
+        );
         setSelected(data);
         onError(null);
       } catch (e) {
@@ -190,12 +195,14 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
 
   useEffect(() => {
     if (!runningId) return;
-    const timer = window.setInterval(() => {
+    const poll = () => {
+      if (document.hidden) return;
       void (async () => {
         try {
-          const res = await fetch(`/api/research/signal-replay/${encodeURIComponent(runningId)}`);
-          if (!res.ok) return;
-          const data = (await res.json()) as SignalRun;
+          const data = await fetchJson<SignalRun>(
+            `/api/research/signal-replay/${encodeURIComponent(runningId)}`,
+            { retries: 1 },
+          );
           const prog = data.summary?.progress;
           if (prog && prog.total > 0) {
             setRunProgress(prog);
@@ -210,7 +217,11 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
           if (selectedIdRef.current === runningId) {
             await openRun(runningId);
           }
-          if (data.status === "done" || data.status === "failed") {
+          if (
+            data.status === "done" ||
+            data.status === "failed" ||
+            data.status === "interrupted"
+          ) {
             setRunningId(null);
             setRunProgress(null);
             await loadList();
@@ -222,13 +233,15 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
           /* ignore poll errors */
         }
       })();
-    }, 2500);
+    };
+    poll();
+    const timer = window.setInterval(poll, 3000);
     return () => window.clearInterval(timer);
   }, [runningId, loadList, openRun]);
 
   const kickOff = async () => {
     try {
-      const res = await fetch("/api/research/signal-replay", {
+      const data = await fetchJson<{ run_id?: string }>("/api/research/signal-replay", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -244,8 +257,6 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
           ...(priceMax.trim() ? { price_max: Number(priceMax) } : {}),
         }),
       });
-      if (!res.ok) throw new Error(await res.text());
-      const data = await res.json();
       const rid = String(data.run_id || "");
       if (!rid) throw new Error("missing run_id");
       setRunningId(rid);
@@ -473,6 +484,12 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
         </div>
       ) : null}
 
+      {runningId || selected?.status === "running" ? (
+        <p className="rounded border border-line bg-panel/60 px-3 py-2 text-[12px] text-muted">
+          任务运行中，数据可能延迟；已完成交易日会逐步写入，请稍候刷新。
+        </p>
+      ) : null}
+
       {runningId ? (
         <div className="rounded-[8px] border border-line bg-panel px-3 py-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
@@ -638,6 +655,12 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
             </p>
           ) : null}
 
+          {summary?.warning && selected.status === "done" ? (
+            <p className="rounded border border-warn/30 bg-warn/10 px-3 py-2 text-[12px] text-warn">
+              {summary.warning}
+            </p>
+          ) : null}
+
           {summary && selected.status === "done" ? (
             <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
               {[
@@ -728,8 +751,31 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                             {d.equity.toLocaleString("zh-CN", { maximumFractionDigits: 2 })}
                           </td>
                           <td className="py-1.5 pr-2 text-[11px] text-muted">
-                            {(d.pool || []).slice(0, 6).join(", ")}
-                            {(d.pool || []).length > 6 ? ` +${(d.pool || []).length - 6}` : ""}
+                            <div>
+                              原始 {d.raw_pool_n ?? 0} → 目标 {(d.pool || []).length}
+                            </div>
+                            {(d.pool || []).length > 0 ? (
+                              <div>
+                                {(d.pool || []).slice(0, 6).join(", ")}
+                                {(d.pool || []).length > 6 ? ` +${(d.pool || []).length - 6}` : ""}
+                              </div>
+                            ) : (d.raw_pool_n ?? 0) === 0 ? (
+                              <div className="text-warn">池为空</div>
+                            ) : (
+                              <div className="text-warn">无可选目标</div>
+                            )}
+                            {(d.meta?.filtered_price_max ?? 0) > 0 ? (
+                              <div>股价上限过滤 {d.meta?.filtered_price_max}</div>
+                            ) : null}
+                            {(d.meta?.price_missing?.length ?? 0) > 0 ? (
+                              <div className="text-warn">
+                                缺价 {d.meta?.price_missing?.length}：
+                                {(d.meta?.price_missing || []).slice(0, 4).join(", ")}
+                                {(d.meta?.price_missing?.length ?? 0) > 4
+                                  ? ` +${(d.meta?.price_missing?.length ?? 0) - 4}`
+                                  : ""}
+                              </div>
+                            ) : null}
                           </td>
                           <td className="py-1.5 pr-2 text-[11px]">
                             {(d.trades || []).map((t, i) => {

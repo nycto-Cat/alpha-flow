@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 
 from server.api.roles import router as roles_router
 from server.api.sessions import router as sessions_router
@@ -29,6 +32,7 @@ from server.core.model_provider import ModelProvider
 from server.core.roles import load_roles
 from server.logging_setup import setup_logging
 from server.market.data_reconcile import run_startup_reconcile
+from server.middleware.request_timing import RequestTimingMiddleware
 from server.plugins.registry import get_plugins
 from server.scheduler.manager import start_scheduler, stop_scheduler
 from server.storage.health import check_all_dependencies, init_all_storage, verify_dependencies_or_raise
@@ -51,6 +55,11 @@ async def lifespan(_app: FastAPI):
         from server.core.tools import sync_demo_tools
 
         sync_demo_tools()
+        from server.trading.replay_process import mark_interrupted_runs
+
+        n = await mark_interrupted_runs()
+        if n:
+            logger.info("marked %d signal replay run(s) as interrupted on startup", n)
         await start_scheduler(settings)
         # Full-range data integrity reconcile (non-blocking)
         if settings.reconcile_on_startup:
@@ -71,6 +80,9 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        from server.trading.replay_process import terminate_active_replays
+
+        await terminate_active_replays()
         await stop_scheduler()
         set_main_loop(None)
 
@@ -89,6 +101,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(RequestTimingMiddleware)
 
 app.include_router(sessions_router)
 app.include_router(roles_router)
@@ -106,7 +119,17 @@ app.include_router(paper_router)
 
 
 @app.get("/api/health")
-async def health() -> dict[str, Any]:
+async def health_liveness() -> dict[str, Any]:
+    """Process liveness probe — no database or external dependency checks."""
+    return {
+        "status": "ok",
+        "time": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/api/health/deps")
+async def health_dependencies() -> dict[str, Any]:
+    """Full dependency health (PostgreSQL, Milvus, Neo4j, LLM)."""
     settings = get_settings()
     statuses = await check_all_dependencies(settings)
     all_ok = all(s.ok for s in statuses)
@@ -128,12 +151,39 @@ async def health() -> dict[str, Any]:
     return body
 
 
+@app.get("/api/health/db")
+async def health_db() -> dict[str, Any]:
+    """Database connectivity probe with round-trip latency."""
+    settings = get_settings()
+    if not settings.database_url:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "error": "ALPHAFLOW_DATABASE_URL not configured"},
+        )
+    from server.storage.db import get_engine
+
+    started = time.perf_counter()
+    try:
+        engine = get_engine(settings)
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return {"status": "ok", "latency_ms": latency_ms}
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "error": str(exc)},
+        )
+
+
 @app.get("/")
 async def root() -> dict[str, str]:
     return {
         "service": "alphaflow-api",
         "docs": "/docs",
         "health": "/api/health",
+        "health_db": "/api/health/db",
+        "health_deps": "/api/health/deps",
         "ws_session": "/ws/session",
         "ws_notify": "/ws/notify",
     }

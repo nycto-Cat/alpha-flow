@@ -194,6 +194,16 @@ async def execute_job(job_id: str, **kwargs: Any) -> dict[str, Any]:
         await append_run_log(job_id, status="skipped", message="job disabled")
         return {"ok": False, "skipped": True, "job_id": job_id, "status": "skipped"}
 
+    settings = get_settings()
+    if settings.sched_yield_on_replay and handler_name != "auto_trade":
+        from server.trading.replay_yield import YIELD_ON_REPLAY_HANDLERS, replay_is_running
+
+        if handler_name in YIELD_ON_REPLAY_HANDLERS and await replay_is_running():
+            msg = "skipped: signal replay running (SCHED_YIELD_ON_REPLAY)"
+            sched_log.info("job %s %s", job_id, msg)
+            await append_run_log(job_id, status="skipped", message=msg)
+            return {"ok": False, "skipped": True, "job_id": job_id, "status": "skipped", "reason": msg}
+
     await append_run_log(job_id, status="running", message="手动/调度触发执行中")
 
     handler = HANDLERS.get(handler_name) or HANDLERS["custom"]

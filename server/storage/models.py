@@ -864,6 +864,7 @@ class SignalReplayDaily(Base):
     skipped_unaffordable: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
     unfilled_slots: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    raw_pool_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     pool: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
 
 

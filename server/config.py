@@ -78,6 +78,11 @@ class Settings(BaseSettings):
     reconcile_max_days: int = Field(default=10, alias="ALPHAFLOW_RECONCILE_MAX_DAYS")
     reconcile_on_startup: bool = Field(default=True, alias="ALPHAFLOW_RECONCILE_ON_STARTUP")
 
+    # Signal replay process isolation
+    replay_max_workers: int = Field(default=1, alias="ALPHAFLOW_REPLAY_MAX_WORKERS")
+    replay_commit_every: int = Field(default=1, alias="ALPHAFLOW_REPLAY_COMMIT_EVERY")
+    sched_yield_on_replay: bool = Field(default=True, alias="ALPHAFLOW_SCHED_YIELD_ON_REPLAY")
+
     # Risk
     risk_gate_enabled: bool = Field(default=True, alias="ALPHAFLOW_RISK_GATE_ENABLED")
     number_check_enabled: bool = Field(default=True, alias="ALPHAFLOW_NUMBER_CHECK_ENABLED")
@@ -166,6 +171,9 @@ class Settings(BaseSettings):
             "data_start_date": self.data_start_date or None,
             "reconcile_max_days": self.reconcile_max_days,
             "reconcile_on_startup": self.reconcile_on_startup,
+            "replay_max_workers": self.replay_max_workers,
+            "replay_commit_every": self.replay_commit_every,
+            "sched_yield_on_replay": self.sched_yield_on_replay,
         }
 
 
