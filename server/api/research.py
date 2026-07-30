@@ -465,13 +465,24 @@ class SignalReplayBody(BaseModel):
     max_position_pct: float = Field(40.0, ge=5.0, le=100.0)
     initial_cash: float = Field(1_000_000.0, gt=0)
     universe: str = "CSI300"
-    exit_mode: str = Field("rebalance", pattern="^(rebalance|rule_based)$")
+    exit_mode: str = Field(
+        "conservative",
+        pattern="^(rebalance|rule_based|conservative|aggressive)$",
+    )
     hold_days_max: int = Field(3, ge=1, le=60)
     take_profit_pct: float = Field(5.0, gt=0, le=100.0)
     stop_loss_pct: float = Field(2.5, gt=0, le=100.0)
     max_entries_per_day: int = Field(2, ge=1, le=20)
-    price_max: float | None = Field(None, gt=0)
-    market_filter: str = Field("none", pattern="^(none|ma20|ma60)$")
+    market_filter: str = Field(
+        "none",
+        pattern="^(none|ma20|ma60|index_ma20|prediction_driven)$",
+    )
+    min_cash_reserve: float | None = Field(None, ge=0)
+    hard_stop_pct: float = Field(10.0, gt=0, le=100.0)
+    prediction_lookback_days: int = Field(5, ge=1, le=30)
+    prediction_hit_threshold: float = Field(0.55, ge=0.0, le=1.0)
+    prediction_min_samples: int = Field(10, ge=1, le=500)
+    prediction_bull_threshold: float = Field(0.6, ge=0.0, le=1.0)
     trailing_enabled: bool = False
     trail_activate_pct: float = Field(2.0, gt=0, le=100.0)
     trail_pct: float = Field(1.5, gt=0, le=100.0)
@@ -509,8 +520,13 @@ async def api_signal_replay_start(body: SignalReplayBody) -> dict[str, Any]:
         "take_profit_pct": float(body.take_profit_pct),
         "stop_loss_pct": float(body.stop_loss_pct),
         "max_entries_per_day": int(body.max_entries_per_day),
-        "price_max": float(body.price_max) if body.price_max is not None else None,
         "market_filter": body.market_filter,
+        "min_cash_reserve": float(body.min_cash_reserve) if body.min_cash_reserve is not None else None,
+        "hard_stop_pct": float(body.hard_stop_pct),
+        "prediction_lookback_days": int(body.prediction_lookback_days),
+        "prediction_hit_threshold": float(body.prediction_hit_threshold),
+        "prediction_min_samples": int(body.prediction_min_samples),
+        "prediction_bull_threshold": float(body.prediction_bull_threshold),
         "trailing_enabled": bool(body.trailing_enabled),
         "trail_activate_pct": float(body.trail_activate_pct),
         "trail_pct": float(body.trail_pct),

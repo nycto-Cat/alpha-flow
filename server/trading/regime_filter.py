@@ -5,12 +5,24 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
-VALID_MARKET_FILTERS = frozenset({"none", "ma20", "ma60"})
+VALID_MARKET_FILTERS = frozenset({"none", "index_ma20", "ma20", "ma60", "prediction_driven"})
 
 
 def normalize_market_filter(value: str | None) -> str:
     v = (value or "none").strip().lower()
+    if v == "index_ma20":
+        return "ma20"
     return v if v in VALID_MARKET_FILTERS else "none"
+
+
+def normalize_exit_mode(value: str | None) -> str:
+    """Map API exit_mode to internal simulate branch."""
+    v = (value or "conservative").strip().lower()
+    if v in {"conservative", "rule_based"}:
+        return "conservative"
+    if v in {"aggressive", "rebalance"}:
+        return v
+    return "conservative"
 
 
 def _ma_window(market_filter: str) -> int:

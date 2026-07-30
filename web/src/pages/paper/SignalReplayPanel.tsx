@@ -8,7 +8,8 @@ import { Badge, Button, Card } from "../../components/ui";
 import { fetchJson } from "../../lib/fetchJson";
 import { useThemeTokens } from "../../styles/tokens";
 
-type ExitMode = "rebalance" | "rule_based";
+type ExitMode = "rebalance" | "rule_based" | "conservative" | "aggressive";
+type MarketFilter = "none" | "ma20" | "ma60" | "index_ma20" | "prediction_driven";
 type DecisionMode = "mechanical" | "llm";
 
 const KNOWLEDGE_CUTOFF = "2025-06-30";
@@ -41,8 +42,13 @@ type SignalRun = {
     take_profit_pct?: number;
     stop_loss_pct?: number;
     max_entries_per_day?: number;
-    price_max?: number | null;
-    market_filter?: "none" | "ma20" | "ma60";
+    market_filter?: MarketFilter;
+    min_cash_reserve?: number | null;
+    hard_stop_pct?: number;
+    prediction_lookback_days?: number;
+    prediction_hit_threshold?: number;
+    prediction_min_samples?: number;
+    prediction_bull_threshold?: number;
     trailing_enabled?: boolean;
     trail_activate_pct?: number;
     trail_pct?: number;
@@ -178,10 +184,13 @@ function pctNum(v: number | null | undefined): string {
 const NO_TRADE_REASON_LABELS: Record<string, string> = {
   llm_rejected: "LLM 拒绝",
   out_of_pool: "未入执行池",
-  daily_limit: "当日开仓上限",
+  daily_limit: "当日新开仓上限",
   budget_insufficient: "预算不足一手",
   regime_blocked: "市场过滤拦截",
   parse_error: "决策解析失败",
+  paused_by_reserve: "现金储备不足暂停开仓",
+  budget_below_min_lot: "单笔预算低于池内最低单手",
+  blocked_by_prediction: "预测战绩拦截",
 };
 
 function formatNoTradeReasonLine(item: NoTradeReasonItem): string {
@@ -264,13 +273,14 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
   const [topK, setTopK] = useState(4);
   const [initialCash, setInitialCash] = useState(1_000_000);
   const [maxPositionPct, setMaxPositionPct] = useState(40);
-  const [exitMode, setExitMode] = useState<ExitMode>("rebalance");
+  const [exitMode, setExitMode] = useState<ExitMode>("conservative");
   const [holdDaysMax, setHoldDaysMax] = useState(3);
   const [takeProfitPct, setTakeProfitPct] = useState(5);
   const [stopLossPct, setStopLossPct] = useState(2.5);
   const [maxEntriesPerDay, setMaxEntriesPerDay] = useState(2);
-  const [priceMax, setPriceMax] = useState<string>("");
-  const [marketFilter, setMarketFilter] = useState<"none" | "ma20" | "ma60">("none");
+  const [minCashReserve, setMinCashReserve] = useState<string>("");
+  const [hardStopPct, setHardStopPct] = useState(10);
+  const [marketFilter, setMarketFilter] = useState<MarketFilter>("none");
   const [trailingEnabled, setTrailingEnabled] = useState(false);
   const [trailActivatePct, setTrailActivatePct] = useState(2);
   const [trailPct, setTrailPct] = useState(1.5);
@@ -366,26 +376,14 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
   }, [end, latestTradeDate]);
 
   const priceCeilingPreview = useMemo(() => {
-    const k = Math.max(1, topK);
-    const byK = initialCash / k;
+    const reserve = minCashReserve.trim() ? Math.max(0, Number(minCashReserve)) : 0;
     const byPct = (initialCash * maxPositionPct) / 100;
-    const budget = Math.min(byK, byPct);
+    const afterReserve = Math.max(0, initialCash - reserve);
+    const budget = Math.min(byPct, afterReserve);
     const budgetCeiling = Math.floor(budget / 100);
-    const userCap = priceMax.trim() ? Number(priceMax) : null;
-    const effective =
-      userCap != null && !Number.isNaN(userCap) && userCap > 0
-        ? Math.min(userCap, budgetCeiling)
-        : budgetCeiling;
-    let budgetExplain: string;
-    if (Math.abs(budget - byPct) < 1e-4 && byPct <= byK + 1e-4) {
-      budgetExplain = `总资金 ${initialCash.toLocaleString("zh-CN")} × 单仓上限 ${maxPositionPct}% = ${budget.toLocaleString("zh-CN")}`;
-    } else if (Math.abs(budget - byK) < 1e-4 && byK <= byPct + 1e-4) {
-      budgetExplain = `总资金 ${initialCash.toLocaleString("zh-CN")} ÷ TopK ${k} = ${budget.toLocaleString("zh-CN")}`;
-    } else {
-      budgetExplain = `min(总资金÷TopK ${byK.toLocaleString("zh-CN")}, 总资金×${maxPositionPct}% ${byPct.toLocaleString("zh-CN")}) = ${budget.toLocaleString("zh-CN")}`;
-    }
-    return { budget, budgetCeiling, effective, budgetExplain };
-  }, [initialCash, topK, maxPositionPct, priceMax]);
+    const budgetExplain = `min(总资金 ${initialCash.toLocaleString("zh-CN")} × ${maxPositionPct}%, 可用现金 − 储备) = ${budget.toLocaleString("zh-CN")}`;
+    return { budget, budgetCeiling, effective: budgetCeiling, budgetExplain };
+  }, [initialCash, maxPositionPct, minCashReserve]);
 
   const canStart = Boolean(start && end && !dateRangeInvalid && !endAfterLatest && !runningId);
 
@@ -509,12 +507,13 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
           stop_loss_pct: stopLossPct,
           max_entries_per_day: maxEntriesPerDay,
           market_filter: marketFilter,
+          ...(minCashReserve.trim() ? { min_cash_reserve: Number(minCashReserve) } : {}),
+          ...(exitMode === "aggressive" ? { hard_stop_pct: hardStopPct } : {}),
           trailing_enabled: trailingEnabled,
           trail_activate_pct: trailActivatePct,
           trail_pct: trailPct,
           decision_mode: decisionMode,
           ...(decisionMode === "llm" && llmModel.trim() ? { llm_model: llmModel.trim() } : {}),
-          ...(priceMax.trim() ? { price_max: Number(priceMax) } : {}),
         }),
       });
       const rid = String(data.run_id || "");
@@ -612,12 +611,9 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
   const runMaxPositionPct = selected?.params?.max_position_pct ?? 40;
   const runPriceCeiling =
     runBudgetMeta?.effective_price_ceiling ??
-    (selected?.params?.initial_cash != null && selected?.params?.top_k != null
+    (selected?.params?.initial_cash != null
       ? Math.floor(
-          Math.min(
-            selected.params.initial_cash / Math.max(1, selected.params.top_k),
-            (selected.params.initial_cash * runMaxPositionPct) / 100,
-          ) / 100,
+          (selected.params.initial_cash * runMaxPositionPct) / 100 / 100,
         )
       : null);
 
@@ -715,7 +711,7 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
             />
           </label>
           <p className="text-[11px] leading-snug text-muted">
-            单票预算 = min(总资金÷TopK, 总资金×单仓上限%)；池构建时自动过滤超出可负担单价的标的
+            单笔预算 = min(总资金×单仓上限%, 可用现金−最低储备)；池构建时自动过滤超出可负担单价的标的
           </p>
         </div>
         <label className="text-[12px] text-muted">
@@ -731,34 +727,42 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
           />
         </label>
         <div className="flex flex-col gap-0.5">
-          <label className="text-[12px] text-muted">
-            股价上限（可选）
-            <input
-              type="number"
-              min={0.01}
-              step={1}
-              placeholder="自动推导"
-              value={priceMax}
-              onChange={(e) => setPriceMax(e.target.value)}
-              className="ml-1 w-20 rounded border border-line bg-elevated px-2 py-1 font-num text-ink"
-            />
-          </label>
-          <p className="text-[11px] leading-snug text-muted">
-            留空则自动按预算推导上限（当前约 {priceCeilingPreview.effective} 元，{priceCeilingPreview.budgetExplain}）
+          <p className="text-[12px] text-muted">
+            可负担价格上限（只读）：约{" "}
+            <span className="font-num text-ink">{priceCeilingPreview.effective}</span> 元/股
           </p>
+          <p className="text-[11px] leading-snug text-muted">{priceCeilingPreview.budgetExplain}</p>
         </div>
+        <label className="text-[12px] text-muted">
+          最低现金储备（可选）
+          <input
+            type="number"
+            min={0}
+            step={1000}
+            placeholder="默认=池内最低单手"
+            value={minCashReserve}
+            onChange={(e) => setMinCashReserve(e.target.value)}
+            className="ml-1 w-28 rounded border border-line bg-elevated px-2 py-1 font-num text-ink"
+          />
+        </label>
         <label className="text-[12px] text-muted">
           市场过滤
           <select
             value={marketFilter}
-            onChange={(e) => setMarketFilter(e.target.value as "none" | "ma20" | "ma60")}
-            className="ml-1 rounded border border-line bg-elevated px-2 py-1 text-ink"
+            onChange={(e) => setMarketFilter(e.target.value as MarketFilter)}
+            className="ml-1 max-w-[220px] rounded border border-line bg-elevated px-2 py-1 text-ink"
           >
             <option value="none">无</option>
-            <option value="ma20">沪深300 &lt; MA20 不开仓</option>
-            <option value="ma60">沪深300 &lt; MA60 不开仓</option>
+            <option value="index_ma20">指数 MA20（沪深300低于均线不开仓）</option>
+            <option value="ma60">指数 MA60</option>
+            <option value="prediction_driven">预测战绩驱动（冷启动回退 MA20）</option>
           </select>
         </label>
+        {marketFilter === "prediction_driven" ? (
+          <p className="text-[11px] text-muted">
+            样本不足时自动回退 index_ma20；通过命中率闸门后按最新看多比例放行/拦截开仓。
+          </p>
+        ) : null}
         <label className="text-[12px] text-muted">
           退出模式
           <select
@@ -767,7 +771,9 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
             className="ml-1 rounded border border-line bg-elevated px-2 py-1 text-ink"
           >
             <option value="rebalance">每日再平衡</option>
-            <option value="rule_based">短线规则</option>
+            <option value="conservative">保守（止盈/止损/持有上限）</option>
+            <option value="rule_based">保守（兼容旧值 rule_based）</option>
+            <option value="aggressive">激进（LLM 退出 + 硬止损兜底）</option>
           </select>
         </label>
         <Button size="sm" disabled={!canStart} onClick={() => void kickOff()}>
@@ -776,8 +782,22 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
       </div>
       {dateHint ? <p className="text-[12px] text-down">{dateHint}</p> : null}
 
-      {exitMode === "rule_based" ? (
+      {exitMode === "conservative" || exitMode === "rule_based" || exitMode === "aggressive" ? (
         <div className="flex flex-wrap items-end gap-3 rounded-[8px] border border-line bg-panel/60 px-3 py-2">
+          {exitMode === "aggressive" ? (
+            <label className="text-[12px] text-muted">
+              硬止损%
+              <input
+                type="number"
+                min={1}
+                max={50}
+                step={1}
+                value={hardStopPct}
+                onChange={(e) => setHardStopPct(Number(e.target.value))}
+                className="ml-1 w-16 rounded border border-line bg-elevated px-2 py-1 font-num text-ink"
+              />
+            </label>
+          ) : null}
           <label className="text-[12px] text-muted">
             止盈%
             <input
@@ -812,7 +832,7 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
             />
           </label>
           <label className="text-[12px] text-muted">
-            日开仓上限
+            日新开仓上限
             <input
               type="number"
               min={1}
@@ -1098,9 +1118,6 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
               {runBudgetMeta?.budget_explain ? (
                 <span className="ml-1">（{runBudgetMeta.budget_explain}）</span>
               ) : null}
-              {selected.params.price_max != null ? (
-                <span className="ml-1">· 用户设 price_max={selected.params.price_max}</span>
-              ) : null}
             </div>
           ) : null}
 
@@ -1138,7 +1155,7 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
             </div>
           ) : null}
 
-          {selected.params?.exit_mode === "rule_based" && tradeStats && selected.status === "done" ? (
+          {selected.params?.exit_mode !== "rebalance" && tradeStats && selected.status === "done" ? (
             <div className="space-y-2 rounded-[8px] border border-line bg-panel/60 p-3">
               <div className="flex flex-wrap items-center gap-2">
                 <p className="text-[13px] font-medium text-ink">交易统计 (trade_stats)</p>
@@ -1170,8 +1187,8 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                 </p>
               ) : null}
             </div>
-          ) : selected.status === "done" && selected.params?.exit_mode === "rule_based" ? (
-            <p className="text-[12px] text-muted">暂无 trade_stats（需 rule_based 模式且含平仓）</p>
+          ) : selected.status === "done" && selected.params?.exit_mode !== "rebalance" ? (
+            <p className="text-[12px] text-muted">暂无 trade_stats（需 conservative/aggressive 模式且含平仓）</p>
           ) : null}
 
           {selected.params?.decision_mode === "llm" && summary?.llm_stats && selected.status === "done" ? (

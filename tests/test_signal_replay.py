@@ -212,9 +212,9 @@ class TestSignalReplayAffordableTargets(unittest.TestCase):
         self.assertEqual(targets, ["000001", "000002"])
         self.assertEqual(skipped, [])
         self.assertEqual(unfilled, 0)
-        self.assertEqual(meta["filtered_price_max"], 2)
-        self.assertEqual(meta["filtered_by_price_n"], 2)
-        self.assertEqual(meta["effective_price_ceiling"], 25.0)
+        self.assertEqual(meta["filtered_price_max"], 1)
+        self.assertEqual(meta["filtered_by_price_n"], 1)
+        self.assertEqual(meta["effective_price_ceiling"], 50.0)
         self.assertEqual(meta["price_missing"], [])
 
     def test_price_missing_recorded_in_meta(self) -> None:
