@@ -123,6 +123,167 @@ class TestLlmTargets(unittest.TestCase):
         self.assertTrue(stats.get("parse_failed"))
 
 
+class TestRuleBasedRegimeBlocked(unittest.TestCase):
+    def test_regime_blocked_uses_candidates_not_undefined_target_list(self) -> None:
+        from server.trading.signal_replay import SimPortfolio, simulate_rule_based
+
+        t = date(2026, 7, 1)
+        pf = SimPortfolio(cash=10_000.0)
+        _portfolio, trades, _sell, skipped = simulate_rule_based(
+            pf,
+            targets=["600519"],
+            prices={"600519": 40.0},
+            trade_date=t,
+            calendar=[t],
+            top_k=1,
+            max_position_pct=40.0,
+            hold_days_max=3,
+            take_profit_pct=5.0,
+            stop_loss_pct=2.5,
+            max_entries_per_day=1,
+            allow_entries=False,
+        )
+        self.assertEqual(trades, [])
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]["symbol"], "600519")
+        self.assertEqual(skipped[0]["reason"], "regime_blocked")
+
+
+class TestLlmReplayIntegration(unittest.IsolatedAsyncioTestCase):
+    async def test_llm_mode_one_day_builds_llm_targets_and_buys(self) -> None:
+        from server.trading import signal_replay as sr
+        from server.trading.llm_decision_parse import parse_llm_decision
+
+        t = date(2026, 5, 11)
+        pool = {
+            "symbols": ["600522", "600584"],
+            "items": [
+                {"symbol": "600584", "score": 1.0},
+                {"symbol": "600522", "score": 0.5},
+            ],
+            "count": 2,
+        }
+        raw_decision = {
+            "summary": "建仓中天科技",
+            "actions": [
+                {
+                    "symbol": "600522",
+                    "side": "buy",
+                    "quantity_pct": 20,
+                    "rationale": "首次建仓20%",
+                }
+            ],
+        }
+
+        async def _fake_replay_llm_decide_day(*_args, **_kwargs):
+            decision, parse_meta = parse_llm_decision(raw_decision)
+            return decision, {
+                "ok": True,
+                "parse_error": False,
+                "parse_warnings": [],
+                "action_rationale_mismatch": [],
+                "latency_ms": 1,
+                **parse_meta,
+            }
+
+        closes = {
+            "600522": {t.isoformat(): 27.7},
+            "600584": {t.isoformat(): 10.0},
+            "000300": {t.isoformat(): 4000.0},
+        }
+
+        with (
+            patch.object(sr, "trading_days_between", return_value=[t]),
+            patch.object(sr, "build_market_bundle_asof", new=AsyncMock(return_value={})),
+            patch("server.trading.signal_replay.build_candidate_pool", return_value=pool),
+            patch.object(sr, "_load_closes", new=AsyncMock(return_value=closes)),
+            patch.object(sr, "_load_index_closes", new=AsyncMock(return_value={})),
+            patch.object(sr, "persist_signal_replay", new=AsyncMock(return_value="x")),
+            patch(
+                "server.trading.replay_llm.replay_llm_decide_day",
+                new=AsyncMock(side_effect=_fake_replay_llm_decide_day),
+            ),
+        ):
+            result = await sr.run_signal_replay(
+                start=t,
+                end=t,
+                top_k=1,
+                initial_cash=10_000.0,
+                persist=False,
+                decision_mode="llm",
+                exit_mode="rebalance",
+            )
+
+        self.assertEqual(result["status"], "done")
+        daily = result["daily"]
+        self.assertEqual(len(daily), 1)
+        row = daily[0]
+        self.assertIn("600522", row.get("pool") or [])
+        self.assertEqual(row.get("meta", {}).get("llm_chosen_symbol"), "600522")
+        buys = [tr for tr in row.get("trades") or [] if tr.get("side") == "buy"]
+        self.assertEqual(len(buys), 1)
+        self.assertEqual(buys[0]["symbol"], "600522")
+
+    async def test_llm_mode_rule_based_regime_blocked_no_crash(self) -> None:
+        from server.trading import signal_replay as sr
+        from server.trading.llm_decision_parse import parse_llm_decision
+
+        t = date(2026, 5, 12)
+        pool = {
+            "symbols": ["600522"],
+            "items": [{"symbol": "600522", "score": 1.0}],
+            "count": 1,
+        }
+        raw_decision = {
+            "summary": "买入",
+            "actions": [{"symbol": "600522", "side": "buy", "quantity_pct": 20, "rationale": "建仓"}],
+        }
+
+        async def _fake_replay_llm_decide_day(*_args, **_kwargs):
+            decision, parse_meta = parse_llm_decision(raw_decision)
+            return decision, {"ok": True, "parse_error": False, "parse_warnings": [], "latency_ms": 1, **parse_meta}
+
+        with (
+            patch.object(sr, "trading_days_between", return_value=[t]),
+            patch.object(sr, "build_market_bundle_asof", new=AsyncMock(return_value={})),
+            patch("server.trading.signal_replay.build_candidate_pool", return_value=pool),
+            patch.object(
+                sr,
+                "_load_closes",
+                new=AsyncMock(
+                    return_value={
+                        "600522": {t.isoformat(): 27.7},
+                        "000300": {t.isoformat(): 4000.0},
+                    }
+                ),
+            ),
+            patch.object(sr, "_load_index_closes", new=AsyncMock(return_value={})),
+            patch.object(sr, "persist_signal_replay", new=AsyncMock(return_value="x")),
+            patch(
+                "server.trading.replay_llm.replay_llm_decide_day",
+                new=AsyncMock(side_effect=_fake_replay_llm_decide_day),
+            ),
+            patch(
+                "server.trading.regime_filter.evaluate_regime_filter",
+                return_value=(True, "沪深300低于MA20", {"regime_blocked": True}),
+            ),
+        ):
+            result = await sr.run_signal_replay(
+                start=t,
+                end=t,
+                top_k=1,
+                initial_cash=10_000.0,
+                persist=False,
+                decision_mode="llm",
+                exit_mode="rule_based",
+                market_filter="ma20",
+            )
+
+        self.assertEqual(result["status"], "done")
+        skipped = result["daily"][0].get("skipped_buys") or []
+        self.assertTrue(any(s.get("reason") == "regime_blocked" for s in skipped))
+
+
 class TestMechanicalRegression(unittest.IsolatedAsyncioTestCase):
     async def test_mechanical_default_unchanged(self) -> None:
         from server.trading import signal_replay as sr

@@ -745,24 +745,23 @@ def simulate_rule_based(
             }
         )
 
-    # b) New entries from ranked pool (not already held)
-    if not allow_entries:
-        for sym in target_list:
-            pos = portfolio.positions.get(sym)
-            if not pos or pos.quantity <= 0:
-                price = prices.get(sym)
-                if price is not None and price > 0:
-                    skipped_buys.append(
-                        {
-                            "symbol": sym,
-                            "price": round(float(price), 4),
-                            "reason": "regime_blocked",
-                        }
-                    )
-        return portfolio, trades, sell_amount, skipped_buys
-
     held = {s for s, p in portfolio.positions.items() if p.quantity > 0}
     candidates = [normalize_symbol(s) for s in targets if normalize_symbol(s) not in held]
+
+    # b) New entries from ranked pool (not already held)
+    if not allow_entries:
+        for sym in candidates:
+            price = prices.get(sym)
+            if price is not None and price > 0:
+                skipped_buys.append(
+                    {
+                        "symbol": sym,
+                        "price": round(float(price), 4),
+                        "reason": "regime_blocked",
+                    }
+                )
+        return portfolio, trades, sell_amount, skipped_buys
+
     entries_made = 0
     equity = _portfolio_equity(portfolio, prices, {})
     if equity <= 0:
