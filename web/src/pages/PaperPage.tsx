@@ -1024,7 +1024,10 @@ export function PaperPage() {
                         <Button
                           variant="secondary"
                           size="sm"
-                          onClick={() => setCostCorrectionPos(p)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setCostCorrectionPos(p);
+                          }}
                         >
                           修正成本
                         </Button>

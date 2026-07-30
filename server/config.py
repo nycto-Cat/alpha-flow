@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     llm_base_url: str = Field(default="http://127.0.0.1:8000/v1", alias="ALPHAFLOW_LLM_BASE_URL")
     llm_api_key: str = Field(default="EMPTY", alias="ALPHAFLOW_LLM_API_KEY")
     llm_model: str = Field(default="Qwen/Qwen3-27B", alias="ALPHAFLOW_LLM_MODEL")
+    llm_knowledge_cutoff: str = Field(default="2025-06-30", alias="LLM_KNOWLEDGE_CUTOFF")
+    replay_llm_timeout_s: int = Field(default=120, alias="ALPHAFLOW_REPLAY_LLM_TIMEOUT_S")
     embed_model: str = Field(default="bge-m3", alias="ALPHAFLOW_EMBED_MODEL")
     embed_base_url: str = Field(default="", alias="ALPHAFLOW_EMBED_BASE_URL")
     embed_api_key: str = Field(default="", alias="ALPHAFLOW_EMBED_API_KEY")

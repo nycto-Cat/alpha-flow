@@ -47,6 +47,8 @@ async def _run(run_id: str, params_path: Path) -> int:
             trailing_enabled=bool(raw.get("trailing_enabled")),
             trail_activate_pct=float(raw.get("trail_activate_pct") or 2.0),
             trail_pct=float(raw.get("trail_pct") or 1.5),
+            decision_mode=str(raw.get("decision_mode") or "mechanical"),
+            llm_model=raw.get("llm_model"),
             matrix_id=raw.get("matrix_id"),
             matrix_combo_key=raw.get("matrix_combo_key"),
             matrix_window_key=raw.get("matrix_window_key"),

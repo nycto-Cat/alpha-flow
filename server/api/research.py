@@ -475,6 +475,8 @@ class SignalReplayBody(BaseModel):
     trailing_enabled: bool = False
     trail_activate_pct: float = Field(2.0, gt=0, le=100.0)
     trail_pct: float = Field(1.5, gt=0, le=100.0)
+    decision_mode: str = Field("mechanical", pattern="^(mechanical|llm)$")
+    llm_model: str | None = Field(None, max_length=128)
 
 
 @router.post("/research/signal-replay")
@@ -512,7 +514,13 @@ async def api_signal_replay_start(body: SignalReplayBody) -> dict[str, Any]:
         "trailing_enabled": bool(body.trailing_enabled),
         "trail_activate_pct": float(body.trail_activate_pct),
         "trail_pct": float(body.trail_pct),
+        "decision_mode": body.decision_mode,
+        "llm_model": body.llm_model,
     }
+    from server.trading.replay_llm import knowledge_contamination_risk, parse_knowledge_cutoff
+
+    params["contamination_risk"] = knowledge_contamination_risk(start)
+    params["knowledge_cutoff"] = parse_knowledge_cutoff().isoformat()
     await sr.create_run_record(run_id, params=params)
     spawn_replay(run_id, params)
     return {"run_id": run_id}
@@ -526,6 +534,21 @@ async def api_signal_replay_list(
     from server.trading import signal_replay as sr
 
     return await sr.list_signal_replay_runs(page=page, page_size=page_size)
+
+
+@router.get("/research/signal-replay/compare")
+async def api_signal_replay_compare(
+    run_a: str = Query(..., min_length=8),
+    run_b: str = Query(..., min_length=8),
+) -> dict[str, Any]:
+    from server.trading import signal_replay as sr
+    from server.trading.replay_llm import compare_runs_summary
+
+    a = await sr.get_signal_replay_run(run_a, page=1, page_size=1)
+    b = await sr.get_signal_replay_run(run_b, page=1, page_size=1)
+    if a is None or b is None:
+        raise HTTPException(status_code=404, detail="one or both runs not found")
+    return compare_runs_summary(a, b)
 
 
 @router.get("/research/signal-replay/{run_id}")
@@ -550,6 +573,14 @@ async def api_signal_replay_delete(run_id: str) -> dict[str, Any]:
     if row is None:
         raise HTTPException(status_code=404, detail="signal replay run not found")
     return row
+
+
+@router.get("/research/signal-replay/{run_id}/decisions")
+async def api_signal_replay_decisions(run_id: str, limit: int = Query(200, ge=1, le=500)) -> dict[str, Any]:
+    from server.trading.replay_llm import list_replay_decisions
+
+    items = await list_replay_decisions(run_id, limit=limit)
+    return {"run_id": run_id, "items": items, "count": len(items)}
 
 
 @router.get("/research/signal-replay-matrix")

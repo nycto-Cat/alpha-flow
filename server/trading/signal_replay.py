@@ -755,6 +755,8 @@ async def run_signal_replay(
     trailing_enabled: bool = False,
     trail_activate_pct: float = 2.0,
     trail_pct: float = 1.5,
+    decision_mode: str = "mechanical",
+    llm_model: str | None = None,
     run_id: str | None = None,
     persist: bool = True,
     matrix_id: str | None = None,
@@ -792,6 +794,22 @@ async def run_signal_replay(
     from server.config import get_settings
 
     commit_every = max(1, int(get_settings().replay_commit_every))
+
+    mode = (decision_mode or "mechanical").strip().lower()
+    use_llm = mode == "llm"
+    llm_stats: dict[str, Any] = {
+        "calls": 0,
+        "failures": 0,
+        "guard_blocked": 0,
+        "pool_rejected": 0,
+        "consult_veto": 0,
+    }
+    contamination_risk = False
+    last_llm_summary: str | None = None
+    if use_llm:
+        from server.trading.replay_llm import knowledge_contamination_risk
+
+        contamination_risk = knowledge_contamination_risk(start)
 
     for idx, t in enumerate(calendar, start=1):
         needed = {bench_symbol} | set(portfolio.positions.keys())
@@ -851,10 +869,68 @@ async def run_signal_replay(
         if entries_blocked_by_regime > 0:
             day_meta["entries_blocked_by_regime"] = entries_blocked_by_regime
 
+        exec_targets = pool_symbols
+        if use_llm:
+            from server.trading.replay_llm import (
+                build_replay_llm_bundle,
+                llm_decision_to_targets,
+                persist_replay_decision,
+                replay_llm_decide_day,
+                replay_progress_snapshot,
+            )
+
+            progress = replay_progress_snapshot(
+                equity=pre_equity,
+                initial_cash=float(initial_cash),
+                day_index=idx,
+                total_days=total_days,
+            )
+            llm_bundle = await build_replay_llm_bundle(
+                trade_date=t,
+                portfolio=portfolio,
+                prices=prices,
+                market_bundle=bundle,
+                candidate_pool=pool,
+                initial_cash=float(initial_cash),
+                day_index=idx,
+                total_days=total_days,
+                last_decision_summary=last_llm_summary,
+            )
+            decision, llm_meta = await replay_llm_decide_day(
+                llm_bundle,
+                progress,
+                pool,
+                llm_model=llm_model,
+            )
+            llm_stats["calls"] += 1
+            if not llm_meta.get("ok", True):
+                llm_stats["failures"] += 1
+            last_llm_summary = str(decision.get("summary") or "")
+            exec_targets, day_llm = llm_decision_to_targets(
+                decision,
+                candidate_pool=pool,
+                portfolio=portfolio,
+                prices=prices,
+                trade_date=t,
+                top_k=top_k,
+                max_position_pct=max_position_pct,
+                mechanical_targets=pool_symbols,
+                llm_failed=not llm_meta.get("ok", True),
+            )
+            for k in ("guard_blocked", "pool_rejected", "consult_veto"):
+                llm_stats[k] += int(day_llm.get(k) or 0)
+            day_meta["llm"] = {
+                **day_llm,
+                "summary": last_llm_summary,
+                "latency_ms": llm_meta.get("latency_ms"),
+            }
+            if run_id and persist:
+                await persist_replay_decision(run_id, t, llm_meta)
+
         if exit_mode == "rule_based":
             portfolio, trades, sell_amount, skipped_buys = simulate_rule_based(
                 portfolio,
-                targets=pool_symbols,
+                targets=exec_targets,
                 prices=prices,
                 trade_date=t,
                 calendar=calendar,
@@ -872,7 +948,7 @@ async def run_signal_replay(
         else:
             portfolio, trades, sell_amount, skipped_buys = simulate_rebalance(
                 portfolio,
-                targets=pool_symbols,
+                targets=exec_targets,
                 prices=prices,
                 trade_date=t,
                 top_k=top_k,
@@ -936,6 +1012,8 @@ async def run_signal_replay(
                 "sell_amount": round(sell_amount, 4),
             }
         )
+        if use_llm:
+            daily_rows[-1]["pool_llm"] = exec_targets
 
         bpx = prices.get(bench_symbol) or _resolve_close(bench_symbol, t, close_cache, last_close)
         if bpx is not None and bpx > 0:
@@ -959,6 +1037,8 @@ async def run_signal_replay(
 
     summary = summarize_replay(daily_rows, initial_cash=initial_cash, bench_daily=bench_rows)
     apply_price_missing_warning(summary, daily_rows)
+    if use_llm:
+        summary["llm_stats"] = llm_stats
     if exit_mode == "rule_based":
         summary["trade_stats"] = compute_trade_stats(daily_rows, initial_cash=initial_cash)
     rid = run_id or uuid4().hex
@@ -983,6 +1063,9 @@ async def run_signal_replay(
             "trailing_enabled": bool(trailing_enabled),
             "trail_activate_pct": float(trail_activate_pct),
             "trail_pct": float(trail_pct),
+            "decision_mode": mode,
+            "llm_model": llm_model,
+            "contamination_risk": contamination_risk,
             **(
                 {
                     "matrix_id": matrix_id,

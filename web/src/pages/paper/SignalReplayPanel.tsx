@@ -1,5 +1,5 @@
 /**
- * Signal-layer mechanical replay (candidate pool as-of + equal-weight TopK, no LLM).
+ * Signal-layer replay: mechanical (default) or LLM decision layer with as-of firewall.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactECharts from "echarts-for-react";
@@ -9,6 +9,9 @@ import { fetchJson } from "../../lib/fetchJson";
 import { useThemeTokens } from "../../styles/tokens";
 
 type ExitMode = "rebalance" | "rule_based";
+type DecisionMode = "mechanical" | "llm";
+
+const KNOWLEDGE_CUTOFF = "2025-06-30";
 
 type TradeStats = {
   closed_trades?: number;
@@ -43,6 +46,10 @@ type SignalRun = {
     trailing_enabled?: boolean;
     trail_activate_pct?: number;
     trail_pct?: number;
+    decision_mode?: DecisionMode;
+    llm_model?: string | null;
+    contamination_risk?: boolean;
+    knowledge_cutoff?: string;
   };
   status?: string;
   summary?: {
@@ -57,6 +64,13 @@ type SignalRun = {
     error?: string;
     warning?: string;
     trade_stats?: TradeStats;
+    llm_stats?: {
+      calls?: number;
+      failures?: number;
+      guard_blocked?: number;
+      pool_rejected?: number;
+      consult_veto?: number;
+    };
     progress?: {
       done: number;
       total: number;
@@ -174,6 +188,10 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
   const [trailingEnabled, setTrailingEnabled] = useState(false);
   const [trailActivatePct, setTrailActivatePct] = useState(2);
   const [trailPct, setTrailPct] = useState(1.5);
+  const [decisionMode, setDecisionMode] = useState<DecisionMode>("mechanical");
+  const [llmModel, setLlmModel] = useState("");
+  const [compareRunB, setCompareRunB] = useState("");
+  const [compareResult, setCompareResult] = useState<Record<string, unknown> | null>(null);
   const [matrixList, setMatrixList] = useState<
     { matrix_id: string; label?: string; status?: string; n_combos?: number; n_windows?: number }[]
   >([]);
@@ -245,6 +263,14 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
   }, [end, latestTradeDate]);
 
   const canStart = Boolean(start && end && !dateRangeInvalid && !endAfterLatest && !runningId);
+
+  const contaminationWarning = useMemo(() => {
+    if (decisionMode !== "llm" || !start) return null;
+    if (start < KNOWLEDGE_CUTOFF) {
+      return `窗口起始 ${start} 早于模型知识截止 ${KNOWLEDGE_CUTOFF}，结果可能含参数记忆污染；仅作快速迭代，非业绩承诺。`;
+    }
+    return null;
+  }, [decisionMode, start]);
 
   const dateHint = useMemo(() => {
     if (!start || !end) return "正在加载最近交易日…";
@@ -360,6 +386,8 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
           trailing_enabled: trailingEnabled,
           trail_activate_pct: trailActivatePct,
           trail_pct: trailPct,
+          decision_mode: decisionMode,
+          ...(llmModel.trim() ? { llm_model: llmModel.trim() } : {}),
           ...(priceMax.trim() ? { price_max: Number(priceMax) } : {}),
         }),
       });
@@ -460,12 +488,42 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
       <div>
         <h3 className="text-[14px] font-medium text-ink">Agent 回测</h3>
         <p className="mt-1 text-[12px] text-muted">
-          用历史数据回放 Agent 选股与交易决策（信号层验证）：候选池 as-of 逐日重建（composite ∩ 非流出 ∩ 无背离）+
-          等权 TopK 机械交易，无 LLM。默认 universe 为 CSI300；小本金建议配合股价上限或更宽股票池。
+          <strong className="font-normal text-ink">mechanical</strong> = 信号层验证：候选池 as-of 重建（composite ∩
+          非流出 ∩ 无背离）+ 等权 TopK，无 LLM。
+          <strong className="font-normal text-ink"> llm</strong> = 决策层验证：同候选池 + LLM 挑选/拒绝 + 四段式
+          rationale（as-of 防火墙 + 知识截止守卫）。历史回放是迭代工具，最终裁判为模拟盘与前向验证。
         </p>
       </div>
 
+      {contaminationWarning ? (
+        <p className="rounded border border-warn/40 bg-warn/10 px-3 py-2 text-[12px] text-warn">
+          {contaminationWarning}
+        </p>
+      ) : null}
+
       <div className="flex flex-wrap items-end gap-3">
+        <label className="text-[12px] text-muted">
+          决策模式
+          <select
+            value={decisionMode}
+            onChange={(e) => setDecisionMode(e.target.value as DecisionMode)}
+            className="ml-1 rounded border border-line bg-elevated px-2 py-1 text-ink"
+          >
+            <option value="mechanical">mechanical（信号层）</option>
+            <option value="llm">llm（决策层）</option>
+          </select>
+        </label>
+        {decisionMode === "llm" ? (
+          <label className="text-[12px] text-muted">
+            LLM 模型（可选）
+            <input
+              value={llmModel}
+              onChange={(e) => setLlmModel(e.target.value)}
+              placeholder="默认 .env ALPHAFLOW_LLM_MODEL"
+              className="ml-1 w-48 rounded border border-line bg-elevated px-2 py-1 text-ink"
+            />
+          </label>
+        ) : null}
         <label className="text-[12px] text-muted">
           起始
           <input
@@ -916,6 +974,75 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
             </div>
           ) : selected.status === "done" && selected.params?.exit_mode === "rule_based" ? (
             <p className="text-[12px] text-muted">暂无 trade_stats（需 rule_based 模式且含平仓）</p>
+          ) : null}
+
+          {selected.params?.decision_mode === "llm" && summary?.llm_stats && selected.status === "done" ? (
+            <div className="space-y-2 rounded-[8px] border border-line bg-panel/60 p-3">
+              <p className="text-[13px] font-medium text-ink">LLM 决策统计</p>
+              <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-5">
+                {[
+                  ["调用", String(summary.llm_stats.calls ?? 0)],
+                  ["失败/超时", String(summary.llm_stats.failures ?? 0)],
+                  ["guard 拦截", String(summary.llm_stats.guard_blocked ?? 0)],
+                  ["池内拒绝", String(summary.llm_stats.pool_rejected ?? 0)],
+                  ["会诊 veto", String(summary.llm_stats.consult_veto ?? 0)],
+                ].map(([label, val]) => (
+                  <article key={label} className="rounded-[8px] border border-line bg-panel px-3 py-2">
+                    <p className="text-[11px] text-muted">{label}</p>
+                    <p className="font-num mt-1 text-[18px] text-ink">{val}</p>
+                  </article>
+                ))}
+              </div>
+              {selected.params?.contamination_risk ? (
+                <p className="text-[12px] text-warn">
+                  本 run 标记 contamination_risk：窗口与模型知识记忆可能重叠；若 LLM 显著优于 mechanical，应警惕污染而非庆祝。
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+
+          {selected?.status === "done" ? (
+            <div className="flex flex-wrap items-end gap-2 rounded-[8px] border border-line bg-panel/40 p-3">
+              <p className="text-[12px] text-muted">A/B 对比（选另一 run）：</p>
+              <select
+                value={compareRunB}
+                onChange={(e) => setCompareRunB(e.target.value)}
+                className="rounded border border-line bg-elevated px-2 py-1 text-[12px] text-ink"
+              >
+                <option value="">— 选择 run —</option>
+                {runs
+                  .filter((r) => r.id !== selected.id && r.status === "done")
+                  .map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.params?.decision_mode || "mechanical"} {r.params?.start}—{r.params?.end} ({r.id.slice(0, 8)})
+                    </option>
+                  ))}
+              </select>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={!compareRunB}
+                onClick={() => {
+                  void fetchJson<Record<string, unknown>>(
+                    `/api/research/signal-replay/compare?run_a=${encodeURIComponent(selected.id)}&run_b=${encodeURIComponent(compareRunB)}`,
+                  )
+                    .then(setCompareResult)
+                    .catch((e) => onError(e instanceof Error ? e.message : String(e)));
+                }}
+              >
+                并排对比
+              </Button>
+              {compareResult ? (
+                <p className="w-full text-[12px] text-muted">
+                  LLM 增值（超额差）{" "}
+                  <span className="font-num text-ink">
+                    {pct(Number(compareResult.llm_alpha))}
+                  </span>
+                  · mechanical 超额 {pct(Number(compareResult.mechanical_excess))} · llm 超额{" "}
+                  {pct(Number(compareResult.llm_excess))}
+                </p>
+              ) : null}
+            </div>
           ) : null}
 
           {showEquityChart ? (

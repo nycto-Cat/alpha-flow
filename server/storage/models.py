@@ -969,6 +969,30 @@ class SignalReplayDaily(Base):
     pool: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
 
 
+class SignalReplayDecision(Base):
+    """LLM decision audit for one replay trading day."""
+
+    __tablename__ = "signal_replay_decisions"
+    __table_args__ = (
+        Index("ix_signal_replay_decisions_run_date", "run_id", "trade_date"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("signal_replay_runs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    input_summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    output_raw: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    rationale: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 class AutoTradeLog(Base):
     """Daily auto-trade decision + execution audit trail."""
 

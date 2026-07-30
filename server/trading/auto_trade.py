@@ -287,6 +287,8 @@ async def llm_decide(
     bundle: dict[str, Any],
     progress: dict[str, Any],
     candidate_pool: dict[str, Any],
+    *,
+    llm_model: str | None = None,
 ) -> dict[str, Any]:
     from server.config import get_settings
     from server.core.model_provider import ModelProvider, ModelProviderError
@@ -294,6 +296,8 @@ async def llm_decide(
     from server.trading.auto_consult import format_expert_consult_block
 
     settings = get_settings()
+    if llm_model:
+        settings = settings.model_copy(update={"llm_model": llm_model})
     provider = ModelProvider(settings)
     acc = bundle.get("account") or {}
 
