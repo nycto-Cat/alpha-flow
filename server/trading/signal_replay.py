@@ -197,21 +197,145 @@ def _pool_empty_reason(pool: dict[str, Any], composite: dict[str, Any]) -> str |
     return "unknown"
 
 
+NO_TRADE_REASON_CODES = (
+    "llm_rejected",
+    "out_of_pool",
+    "daily_limit",
+    "budget_insufficient",
+    "regime_blocked",
+)
+
+NO_TRADE_REASON_LABELS: dict[str, str] = {
+    "llm_rejected": "LLM 拒绝",
+    "out_of_pool": "未入执行池",
+    "daily_limit": "当日开仓上限",
+    "budget_insufficient": "预算不足一手",
+    "regime_blocked": "市场过滤拦截",
+}
+
+
+def build_no_trade_reasons(
+    *,
+    pool_symbols: list[str],
+    exec_targets: list[str],
+    trades: list[dict[str, Any]],
+    skipped_buys: list[dict[str, Any]],
+    allow_entries: bool,
+    held_syms: set[str],
+    unfilled_slots: int,
+    entries_blocked_by_regime: int,
+    regime_warning: str | None,
+    use_llm: bool,
+    day_llm: dict[str, Any] | None,
+    llm_summary: str | None,
+) -> dict[str, Any] | None:
+    """Classify why affordable targets did not produce buy trades."""
+    buys = [t for t in trades if t.get("side") == "buy"]
+    if buys:
+        return None
+
+    new_pool = [s for s in pool_symbols if s not in held_syms]
+    if not new_pool and not skipped_buys and unfilled_slots <= 0:
+        return None
+
+    items: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+
+    def _add(
+        code: str,
+        count: int,
+        *,
+        detail: str | None = None,
+        symbols: list[str] | None = None,
+    ) -> None:
+        if count <= 0 or code not in NO_TRADE_REASON_LABELS:
+            return
+        counts[code] = counts.get(code, 0) + count
+        items.append(
+            {
+                "code": code,
+                "count": count,
+                "label": NO_TRADE_REASON_LABELS[code],
+                "detail": (detail or "").strip()[:300] or None,
+                "symbols": [str(s) for s in (symbols or [])[:20]],
+            }
+        )
+
+    budget_syms = [str(s["symbol"]) for s in skipped_buys if s.get("reason") == "lot_unaffordable" and s.get("symbol")]
+    _add("budget_insufficient", len(budget_syms), symbols=budget_syms)
+
+    limit_syms = [str(s["symbol"]) for s in skipped_buys if s.get("reason") == "daily_limit" and s.get("symbol")]
+    _add("daily_limit", len(limit_syms), symbols=limit_syms)
+
+    regime_syms = [str(s["symbol"]) for s in skipped_buys if s.get("reason") == "regime_blocked" and s.get("symbol")]
+    regime_n = len(regime_syms)
+    if regime_n <= 0 and not allow_entries and new_pool:
+        regime_n = int(entries_blocked_by_regime or len(new_pool))
+        regime_syms = new_pool[:regime_n]
+    _add("regime_blocked", regime_n, detail=regime_warning, symbols=regime_syms)
+
+    if use_llm and day_llm:
+        rejected_items = day_llm.get("llm_rejected_items") or []
+        if rejected_items:
+            syms = [str(x.get("symbol") or "") for x in rejected_items if x.get("symbol")]
+            rationales = [str(x.get("rationale") or "").strip() for x in rejected_items if x.get("rationale")]
+            detail = (rationales[0] if rationales else None) or llm_summary
+            _add("llm_rejected", len(rejected_items), detail=detail, symbols=syms)
+        else:
+            pr = int(day_llm.get("pool_rejected") or 0)
+            if pr > 0:
+                rejected = [s for s in new_pool if s not in set(exec_targets)]
+                _add("llm_rejected", pr, detail=llm_summary, symbols=rejected)
+
+        outside = day_llm.get("out_of_pool_items") or []
+        if outside:
+            syms = [str(x.get("symbol") or "") for x in outside if x.get("symbol")]
+            _add("out_of_pool", len(outside), symbols=syms)
+
+    if unfilled_slots > 0:
+        _add("out_of_pool", unfilled_slots, detail="可负担标的不足填满 TopK")
+
+    if not use_llm and new_pool:
+        skipped_syms = {str(s.get("symbol")) for s in skipped_buys if s.get("symbol")}
+        exec_set = set(exec_targets)
+        unexplained = [s for s in new_pool if s not in exec_set and s not in skipped_syms]
+        if unexplained and not any(it["code"] == "out_of_pool" for it in items):
+            _add("out_of_pool", len(unexplained), symbols=unexplained)
+
+    if not counts:
+        return None
+    return {"counts": counts, "items": items, "total": sum(counts.values())}
+
+
+def aggregate_no_trade_reasons(daily: list[dict[str, Any]]) -> dict[str, int]:
+    dist: dict[str, int] = {}
+    for row in daily:
+        ntr = (row.get("meta") or {}).get("no_trade_reasons") or {}
+        for code, n in (ntr.get("counts") or {}).items():
+            key = str(code)
+            if key in NO_TRADE_REASON_LABELS:
+                dist[key] = dist.get(key, 0) + int(n)
+    return dist
+
+
 def _entry_blocked_note(
     *,
     affordable_n: int,
     trades: list[dict[str, Any]],
     skipped_buys: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
+    """Deprecated shim; prefer build_no_trade_reasons."""
     buys = [t for t in trades if t.get("side") == "buy"]
     if affordable_n <= 0 or buys:
         return None
     reasons: dict[str, int] = {}
     for row in skipped_buys:
         key = str(row.get("reason") or "other")
+        if key == "lot_unaffordable":
+            key = "budget_insufficient"
         reasons[key] = reasons.get(key, 0) + 1
     if not reasons:
-        reasons["no_attempt"] = affordable_n
+        reasons["out_of_pool"] = affordable_n
     return {"affordable_n": affordable_n, "reasons": reasons}
 
 
@@ -434,6 +558,18 @@ def simulate_rebalance(
     target_mv = equity * weight
 
     if not allow_entries:
+        for sym in target_list:
+            pos = portfolio.positions.get(sym)
+            if not pos or pos.quantity <= 0:
+                price = prices.get(sym)
+                if price is not None and price > 0:
+                    skipped_buys.append(
+                        {
+                            "symbol": sym,
+                            "price": round(float(price), 4),
+                            "reason": "regime_blocked",
+                        }
+                    )
         return portfolio, trades, sell_amount, skipped_buys
 
     # 2) Buy / top-up targets
@@ -608,6 +744,18 @@ def simulate_rule_based(
 
     # b) New entries from ranked pool (not already held)
     if not allow_entries:
+        for sym in target_list:
+            pos = portfolio.positions.get(sym)
+            if not pos or pos.quantity <= 0:
+                price = prices.get(sym)
+                if price is not None and price > 0:
+                    skipped_buys.append(
+                        {
+                            "symbol": sym,
+                            "price": round(float(price), 4),
+                            "reason": "regime_blocked",
+                        }
+                    )
         return portfolio, trades, sell_amount, skipped_buys
 
     held = {s for s, p in portfolio.positions.items() if p.quantity > 0}
@@ -620,8 +768,18 @@ def simulate_rule_based(
     weight = min(1.0 / k, float(max_position_pct) / 100.0)
     target_mv = equity * weight
 
-    for sym in candidates:
+    for i, sym in enumerate(candidates):
         if entries_made >= int(max_entries_per_day):
+            for rest in candidates[i:]:
+                price = prices.get(rest)
+                if price is not None and price > 0:
+                    skipped_buys.append(
+                        {
+                            "symbol": rest,
+                            "price": round(float(price), 4),
+                            "reason": "daily_limit",
+                        }
+                    )
             break
         price = prices.get(sym)
         if price is None or price <= 0:
@@ -919,6 +1077,7 @@ async def run_signal_replay(
             day_meta["entries_blocked_by_regime"] = entries_blocked_by_regime
 
         exec_targets = pool_symbols
+        day_llm: dict[str, Any] | None = None
         if use_llm:
             from server.trading.replay_llm import (
                 build_replay_llm_bundle,
@@ -1022,13 +1181,26 @@ async def run_signal_replay(
                 }
             )
 
-        entry_blocked = _entry_blocked_note(
-            affordable_n=affordable_n,
+        no_trade_reasons = build_no_trade_reasons(
+            pool_symbols=pool_symbols,
+            exec_targets=exec_targets,
             trades=trades,
             skipped_buys=skipped_buys,
+            allow_entries=allow_entries,
+            held_syms=held_syms,
+            unfilled_slots=unfilled_slots,
+            entries_blocked_by_regime=entries_blocked_by_regime,
+            regime_warning=regime_warning,
+            use_llm=use_llm,
+            day_llm=day_llm,
+            llm_summary=last_llm_summary if use_llm else None,
         )
-        if entry_blocked:
-            day_meta["entry_blocked"] = entry_blocked
+        if no_trade_reasons:
+            day_meta["no_trade_reasons"] = no_trade_reasons
+            day_meta["entry_blocked"] = {
+                "affordable_n": affordable_n,
+                "reasons": no_trade_reasons["counts"],
+            }
 
         pool_n = len(ranked_syms)
         filtered_price_n = int(day_meta.get("filtered_by_price_n") or 0)
@@ -1101,6 +1273,7 @@ async def run_signal_replay(
 
     summary = summarize_replay(daily_rows, initial_cash=initial_cash, bench_daily=bench_rows)
     apply_price_missing_warning(summary, daily_rows)
+    summary["no_trade_reason_dist"] = aggregate_no_trade_reasons(daily_rows)
     if use_llm:
         summary["llm_stats"] = llm_stats
     if exit_mode == "rule_based":

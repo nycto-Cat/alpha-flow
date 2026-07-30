@@ -303,9 +303,18 @@ def llm_decision_to_targets(
         "llm_sells": 0,
         "llm_holds": 0,
         "consult_veto": 0,
+        "llm_rejected_items": [],
+        "out_of_pool_items": [],
     }
     held = {s for s, p in portfolio.positions.items() if p.quantity > 0}
     pool_set = set(candidate_pool.get("symbols") or [])
+    action_rationale: dict[str, str] = {}
+    for action in decision.get("actions") or []:
+        if not isinstance(action, dict):
+            continue
+        sym = normalize_symbol(str(action.get("symbol") or ""))
+        if sym:
+            action_rationale[sym] = str(action.get("rationale") or "").strip()
 
     if llm_failed:
         ranked_held = [s for s in _pool_items_ranked(candidate_pool) if s in held]
@@ -351,6 +360,10 @@ def llm_decision_to_targets(
         verdict = guard_order(order, ctx)
         if not verdict.ok:
             stats["guard_blocked"] += 1
+            if verdict.code == "outside_pool":
+                stats["out_of_pool_items"].append(
+                    {"symbol": sym, "detail": str(verdict.message or "")[:200]}
+                )
             continue
         if side == "buy":
             if sym in pool_set:
@@ -364,6 +377,12 @@ def llm_decision_to_targets(
     for sym in mech_new:
         if sym not in targets:
             stats["pool_rejected"] += 1
+            stats["llm_rejected_items"].append(
+                {
+                    "symbol": sym,
+                    "rationale": action_rationale.get(sym) or str(decision.get("summary") or "")[:200],
+                }
+            )
 
     ranked = _pool_items_ranked(candidate_pool)
     ordered = [s for s in ranked if s in targets]

@@ -71,6 +71,7 @@ type SignalRun = {
       pool_rejected?: number;
       consult_veto?: number;
     };
+    no_trade_reason_dist?: Record<string, number>;
     progress?: {
       done: number;
       total: number;
@@ -82,6 +83,20 @@ type SignalRun = {
   recent_daily?: SignalDaily[];
   daily?: SignalDaily[];
   daily_total?: number;
+};
+
+type NoTradeReasonItem = {
+  code: string;
+  count: number;
+  label: string;
+  detail?: string | null;
+  symbols?: string[];
+};
+
+type NoTradeReasons = {
+  counts?: Record<string, number>;
+  items?: NoTradeReasonItem[];
+  total?: number;
 };
 
 type SignalDaily = {
@@ -131,6 +146,7 @@ type SignalDaily = {
     composite_reason?: string;
     composite_long_n?: number;
     entry_blocked?: { affordable_n?: number; reasons?: Record<string, number> };
+    no_trade_reasons?: NoTradeReasons;
     entries_blocked_by_regime?: number;
     regime_blocked?: boolean;
     regime_warning?: string;
@@ -148,6 +164,40 @@ function pct(v: number | null | undefined): string {
 function pctNum(v: number | null | undefined): string {
   if (v == null || Number.isNaN(v)) return "—";
   return `${v.toFixed(2)}%`;
+}
+
+const NO_TRADE_REASON_LABELS: Record<string, string> = {
+  llm_rejected: "LLM 拒绝",
+  out_of_pool: "未入执行池",
+  daily_limit: "当日开仓上限",
+  budget_insufficient: "预算不足一手",
+  regime_blocked: "市场过滤拦截",
+};
+
+function formatNoTradeReasonLine(item: NoTradeReasonItem): string {
+  const label = item.label || NO_TRADE_REASON_LABELS[item.code] || item.code;
+  const countSuffix = item.count > 1 ? ` ×${item.count}` : "";
+  if (item.detail) {
+    return `${label}：${item.detail}${countSuffix}`;
+  }
+  const symHint =
+    item.symbols && item.symbols.length > 0
+      ? `（${item.symbols.slice(0, 3).join(", ")}${item.symbols.length > 3 ? "…" : ""}）`
+      : "";
+  return `${label}${countSuffix}${symHint}`;
+}
+
+function formatNoTradeReasons(meta?: SignalDaily["meta"]): string[] {
+  const items = meta?.no_trade_reasons?.items;
+  if (items && items.length > 0) {
+    return items.map(formatNoTradeReasonLine);
+  }
+  const legacy = meta?.entry_blocked?.reasons;
+  if (!legacy) return [];
+  return Object.entries(legacy).map(([code, n]) => {
+    const label = NO_TRADE_REASON_LABELS[code] || code;
+    return n > 1 ? `${label} ×${n}` : label;
+  });
 }
 
 function tradeReasonBadge(reason?: string): { label: string; tone: "fresh" | "down" | "muted" } | null {
@@ -1043,6 +1093,22 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
             </div>
           ) : null}
 
+          {summary?.no_trade_reason_dist &&
+          Object.keys(summary.no_trade_reason_dist).length > 0 &&
+          selected.status === "done" ? (
+            <div className="rounded-[8px] border border-line bg-panel/60 px-3 py-2">
+              <p className="text-[13px] font-medium text-ink">未成交原因分布（全 run）</p>
+              <p className="mt-1 text-[12px] text-muted">
+                {Object.entries(summary.no_trade_reason_dist)
+                  .map(([code, n]) => {
+                    const label = NO_TRADE_REASON_LABELS[code] || code;
+                    return `${label} ${n}`;
+                  })
+                  .join(" · ")}
+              </p>
+            </div>
+          ) : null}
+
           {selected.params?.exit_mode === "rule_based" && tradeStats && selected.status === "done" ? (
             <div className="space-y-2 rounded-[8px] border border-line bg-panel/60 p-3">
               <div className="flex flex-wrap items-center gap-2">
@@ -1203,13 +1269,13 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                             {d.meta?.composite_reason ? (
                               <div className="text-[10px]">composite：{d.meta.composite_reason}</div>
                             ) : null}
-                            {d.meta?.entry_blocked ? (
-                              <div className="text-warn">
-                                有目标未成交：
-                                {JSON.stringify(d.meta.entry_blocked.reasons)}
+                            {formatNoTradeReasons(d.meta).map((line, i) => (
+                              <div key={`${d.trade_date}-ntr-${i}`} className="text-warn">
+                                {line}
                               </div>
-                            ) : null}
-                            {(d.meta?.entries_blocked_by_regime ?? 0) > 0 ? (
+                            ))}
+                            {(d.meta?.entries_blocked_by_regime ?? 0) > 0 &&
+                            !d.meta?.no_trade_reasons?.counts?.regime_blocked ? (
                               <div className="text-warn">
                                 市场过滤拦截开仓 {d.meta?.entries_blocked_by_regime} 笔
                                 {d.meta?.regime_warning ? `（${d.meta.regime_warning}）` : ""}

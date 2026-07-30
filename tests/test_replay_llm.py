@@ -64,6 +64,37 @@ class TestLlmTargets(unittest.TestCase):
         self.assertEqual(targets, ["600519"])
         self.assertTrue(stats.get("llm_failure"))
 
+    def test_pool_rejected_tracks_rationale(self) -> None:
+        pf = SimPortfolio(cash=500_000.0)
+        pool = {
+            "symbols": ["600519", "000001"],
+            "items": [
+                {"symbol": "600519", "score": 1.0},
+                {"symbol": "000001", "score": 0.5},
+            ],
+        }
+        decision = {
+            "summary": "市场弱势回避开仓",
+            "actions": [{"symbol": "000001", "side": "hold", "rationale": "观望"}],
+        }
+        targets, stats = llm_decision_to_targets(
+            decision,
+            candidate_pool=pool,
+            portfolio=pf,
+            prices={"600519": 10.0, "000001": 8.0},
+            trade_date=date(2026, 7, 1),
+            top_k=4,
+            max_position_pct=40,
+            mechanical_targets=["600519"],
+            llm_failed=False,
+        )
+        self.assertNotIn("600519", targets)
+        self.assertEqual(stats.get("pool_rejected"), 1)
+        items = stats.get("llm_rejected_items") or []
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["symbol"], "600519")
+        self.assertIn("市场弱势", items[0]["rationale"])
+
 
 class TestMechanicalRegression(unittest.IsolatedAsyncioTestCase):
     async def test_mechanical_default_unchanged(self) -> None:

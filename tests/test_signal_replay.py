@@ -16,6 +16,8 @@ from server.trading.signal_replay import (
     _trading_days_held,
     apply_price_missing_warning,
     build_affordable_targets,
+    build_no_trade_reasons,
+    aggregate_no_trade_reasons,
     compute_price_ceiling,
     compute_trade_stats,
     simulate_rebalance,
@@ -35,7 +37,7 @@ class TestReplayDiagnostics(unittest.TestCase):
     def test_count_priced(self) -> None:
         self.assertEqual(_count_priced(["600519", "000001"], {"000001": 10.0}), 1)
 
-    def test_entry_blocked_note(self) -> None:
+    def test_entry_blocked_note_legacy_shim(self) -> None:
         note = _entry_blocked_note(
             affordable_n=2,
             trades=[],
@@ -43,7 +45,81 @@ class TestReplayDiagnostics(unittest.TestCase):
         )
         self.assertIsNotNone(note)
         assert note is not None
-        self.assertEqual(note["reasons"]["lot_unaffordable"], 1)
+        self.assertEqual(note["reasons"]["budget_insufficient"], 1)
+
+    def test_build_no_trade_reasons_budget_insufficient(self) -> None:
+        reasons = build_no_trade_reasons(
+            pool_symbols=["600519"],
+            exec_targets=["600519"],
+            trades=[],
+            skipped_buys=[{"symbol": "600519", "reason": "lot_unaffordable"}],
+            allow_entries=True,
+            held_syms=set(),
+            unfilled_slots=0,
+            entries_blocked_by_regime=0,
+            regime_warning=None,
+            use_llm=False,
+            day_llm=None,
+            llm_summary=None,
+        )
+        self.assertIsNotNone(reasons)
+        assert reasons is not None
+        self.assertEqual(reasons["counts"]["budget_insufficient"], 1)
+        self.assertEqual(reasons["items"][0]["label"], "预算不足一手")
+
+    def test_build_no_trade_reasons_regime_blocked(self) -> None:
+        reasons = build_no_trade_reasons(
+            pool_symbols=["600519", "000001"],
+            exec_targets=["600519", "000001"],
+            trades=[],
+            skipped_buys=[],
+            allow_entries=False,
+            held_syms=set(),
+            unfilled_slots=0,
+            entries_blocked_by_regime=2,
+            regime_warning="沪深300低于MA20",
+            use_llm=False,
+            day_llm=None,
+            llm_summary=None,
+        )
+        self.assertIsNotNone(reasons)
+        assert reasons is not None
+        self.assertEqual(reasons["counts"]["regime_blocked"], 2)
+        self.assertIn("MA20", reasons["items"][0]["detail"] or "")
+
+    def test_build_no_trade_reasons_llm_rejected(self) -> None:
+        reasons = build_no_trade_reasons(
+            pool_symbols=["600519"],
+            exec_targets=[],
+            trades=[],
+            skipped_buys=[],
+            allow_entries=True,
+            held_syms=set(),
+            unfilled_slots=0,
+            entries_blocked_by_regime=0,
+            regime_warning=None,
+            use_llm=True,
+            day_llm={
+                "pool_rejected": 1,
+                "llm_rejected_items": [
+                    {"symbol": "600519", "rationale": "市场弱势回避开仓"},
+                ],
+            },
+            llm_summary="观望",
+        )
+        self.assertIsNotNone(reasons)
+        assert reasons is not None
+        self.assertEqual(reasons["counts"]["llm_rejected"], 1)
+        self.assertIn("市场弱势", reasons["items"][0]["detail"] or "")
+
+    def test_aggregate_no_trade_reasons(self) -> None:
+        daily = [
+            {"meta": {"no_trade_reasons": {"counts": {"llm_rejected": 2}}}},
+            {"meta": {"no_trade_reasons": {"counts": {"regime_blocked": 1, "llm_rejected": 1}}}},
+        ]
+        dist = aggregate_no_trade_reasons(daily)
+        self.assertEqual(dist["llm_rejected"], 3)
+        self.assertEqual(dist["regime_blocked"], 1)
 
 
 class TestSignalReplaySim(unittest.TestCase):
