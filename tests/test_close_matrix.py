@@ -11,6 +11,7 @@ from httpx import ASGITransport, AsyncClient
 from server.market.close_matrix import (
     build_symbol_rows,
     change_direction,
+    is_all_symbols,
     parse_symbol_list,
     validate_date_range,
 )
@@ -65,6 +66,12 @@ class TestCloseMatrixLogic(unittest.TestCase):
             validate_date_range(date(2026, 7, 31), date(2026, 7, 1))
         with self.assertRaises(ValueError):
             validate_date_range(date(2026, 1, 1), date(2026, 7, 1))
+
+    def test_is_all_symbols(self) -> None:
+        self.assertTrue(is_all_symbols(None))
+        self.assertTrue(is_all_symbols(""))
+        self.assertTrue(is_all_symbols("all"))
+        self.assertFalse(is_all_symbols("600519"))
 
 
 class TestCloseMatrixApi(unittest.IsolatedAsyncioTestCase):
@@ -146,3 +153,42 @@ class TestCloseMatrixApi(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["items"][0]["name"], "贵州茅台")
         rows = {r["trade_date"]: r for r in body["items"][0]["rows"]}
         self.assertEqual(rows["2026-07-28"]["change_direction"], "down")
+
+    async def test_all_symbols_without_param(self) -> None:
+        cal = [date(2026, 7, 24), date(2026, 7, 25)]
+        mock_closes = {
+            "600519": {"2026-07-24": 10.0, "2026-07-25": 10.1},
+            "000001": {"2026-07-24": 5.0, "2026-07-25": 5.0},
+        }
+
+        async with await self._client() as client:
+            with patch("server.main.verify_dependencies_or_raise", new=AsyncMock()):
+                with patch("server.main.init_all_storage", new=AsyncMock()):
+                    with patch("server.main.start_scheduler", new=AsyncMock()):
+                        with patch(
+                            "server.trading.replay_process.mark_interrupted_runs",
+                            new=AsyncMock(return_value=0),
+                        ):
+                            with patch(
+                                "server.market.close_matrix.trading_days_between",
+                                return_value=cal,
+                            ):
+                                with patch(
+                                    "server.market.close_matrix._load_closes_bulk",
+                                    new=AsyncMock(return_value=mock_closes),
+                                ):
+                                    with patch(
+                                        "server.market.close_matrix._load_names",
+                                        new=AsyncMock(
+                                            return_value={"600519": "茅台", "000001": "平安"}
+                                        ),
+                                    ):
+                                        resp = await client.get(
+                                            "/api/market/close-matrix",
+                                            params={"start": "2026-07-25", "end": "2026-07-25"},
+                                        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body.get("all_symbols"))
+        self.assertEqual(body.get("symbol_count"), 2)
+        self.assertEqual(len(body["items"]), 2)

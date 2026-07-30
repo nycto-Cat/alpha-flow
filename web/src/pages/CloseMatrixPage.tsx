@@ -27,6 +27,8 @@ type MatrixResponse = {
   trade_dates: string[];
   items: MatrixItem[];
   warnings?: string[];
+  all_symbols?: boolean;
+  symbol_count?: number;
 };
 
 type DateMode = "month" | "custom";
@@ -85,52 +87,12 @@ export function CloseMatrixPage() {
   const [matrix, setMatrix] = useState<MatrixResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [defaultNote, setDefaultNote] = useState<string | null>(null);
   const searchTimer = useRef<number | null>(null);
-  const initDone = useRef(false);
 
   const effectiveRange = useMemo(() => {
     if (dateMode === "month") return monthBounds(month);
     return { start, end };
   }, [dateMode, month, start, end]);
-
-  const loadDefaults = useCallback(async () => {
-    try {
-      const pos = await fetchJson<{ items?: { symbol: string; name?: string }[] }>(
-        `/api/paper/positions?account_id=paper_user`,
-        { retries: 1 },
-      );
-      const fromPos = (pos.items || [])
-        .filter((p) => p.symbol)
-        .slice(0, 10)
-        .map((p) => ({ code: p.symbol, name: p.name || p.symbol }));
-      if (fromPos.length > 0) {
-        setSelected(fromPos.slice(0, 20));
-        setDefaultNote(null);
-        return;
-      }
-      const stocks = await fetchJson<{ items?: { symbol: string; name: string }[] }>(
-        "/api/stocks?size=5&sort=symbol&order=asc",
-        { retries: 1 },
-      );
-      const picks = (stocks.items || []).slice(0, 5).map((s) => ({
-        code: s.symbol,
-        name: s.name || s.symbol,
-      }));
-      if (picks.length > 0) {
-        setSelected(picks);
-        setDefaultNote("默认示例（沪深成分样例），请自选股票比对");
-      }
-    } catch {
-      setDefaultNote("未能加载默认股票，请手动搜索添加");
-    }
-  }, []);
-
-  useEffect(() => {
-    if (initDone.current) return;
-    initDone.current = true;
-    void loadDefaults();
-  }, [loadDefaults]);
 
   useEffect(() => {
     if (!searchQ.trim()) {
@@ -152,19 +114,16 @@ export function CloseMatrixPage() {
   }, [searchQ]);
 
   const fetchMatrix = useCallback(async () => {
-    if (selected.length === 0) {
-      setMatrix(null);
-      setError("请至少选择 1 只股票");
-      return;
-    }
     setLoading(true);
     setError(null);
     try {
       const qs = new URLSearchParams({
-        symbols: selected.map((s) => s.code).join(","),
         start: effectiveRange.start,
         end: effectiveRange.end,
       });
+      if (selected.length > 0) {
+        qs.set("symbols", selected.map((s) => s.code).join(","));
+      }
       const data = await fetchJson<MatrixResponse>(`/api/market/close-matrix?${qs}`, { retries: 1 });
       setMatrix(data);
     } catch (e) {
@@ -176,7 +135,6 @@ export function CloseMatrixPage() {
   }, [selected, effectiveRange]);
 
   useEffect(() => {
-    if (selected.length === 0) return;
     void fetchMatrix();
   }, [fetchMatrix]);
 
@@ -201,20 +159,19 @@ export function CloseMatrixPage() {
     setSelected((prev) => prev.filter((s) => s.code !== code));
   };
 
+  const clearFilter = () => setSelected([]);
+
+  const showingAll = selected.length === 0;
+  const rowCount = matrix?.symbol_count ?? matrix?.items.length ?? 0;
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4 p-5">
       <div>
         <h1 className="text-[20px] font-semibold text-ink">行情图块</h1>
         <p className="mt-1 text-[13px] text-muted">
-          多股 × 交易日收盘价矩阵；红涨绿跌（相对前一交易日收盘）。只读展示，数据来自 stock_daily。
+          默认展示全部股票 × 交易日收盘价矩阵；红涨绿跌（相对前一交易日收盘）。可搜索添加股票缩小比对范围（最多 20 只）。
         </p>
       </div>
-
-      {defaultNote ? (
-        <p className="rounded border border-warn/40 bg-warn/10 px-3 py-2 text-[12px] text-warn">
-          {defaultNote}
-        </p>
-      ) : null}
 
       <Card className="space-y-3 p-4">
         <div className="flex flex-wrap items-end gap-3">
@@ -299,29 +256,35 @@ export function CloseMatrixPage() {
             </>
           )}
 
-          <Button size="sm" disabled={loading || selected.length === 0} onClick={() => void fetchMatrix()}>
+          <Button size="sm" disabled={loading} onClick={() => void fetchMatrix()}>
             {loading ? "加载中…" : "刷新矩阵"}
           </Button>
+          {!showingAll ? (
+            <Button size="sm" variant="ghost" disabled={loading} onClick={clearFilter}>
+              显示全部
+            </Button>
+          ) : null}
         </div>
 
-        <div className="flex flex-wrap gap-2">
-          {selected.map((s) => (
-            <Badge key={s.code} tone="neutral">
-              <span className="font-num">{s.code}</span>
-              <span className="ml-1">{s.name}</span>
-              <button
-                type="button"
-                className="ml-2 text-muted hover:text-ink"
-                aria-label={`移除 ${s.code}`}
-                onClick={() => removeStock(s.code)}
-              >
-                ×
-              </button>
-            </Badge>
-          ))}
-          {selected.length === 0 ? (
-            <span className="text-[12px] text-muted">未选择股票</span>
-          ) : null}
+        <div className="flex flex-wrap items-center gap-2">
+          {showingAll ? (
+            <Badge tone="info">全部股票{rowCount > 0 ? `（${rowCount} 只）` : ""}</Badge>
+          ) : (
+            selected.map((s) => (
+              <Badge key={s.code} tone="neutral">
+                <span className="font-num">{s.code}</span>
+                <span className="ml-1">{s.name}</span>
+                <button
+                  type="button"
+                  className="ml-2 text-muted hover:text-ink"
+                  aria-label={`移除 ${s.code}`}
+                  onClick={() => removeStock(s.code)}
+                >
+                  ×
+                </button>
+              </Badge>
+            ))
+          )}
         </div>
       </Card>
 
@@ -333,7 +296,7 @@ export function CloseMatrixPage() {
         <p className="text-[12px] text-warn">{matrix.warnings.join("；")}</p>
       ) : null}
 
-      {!loading && !matrix && !error && selected.length > 0 ? (
+      {!loading && !matrix && !error ? (
         <p className="text-[13px] text-muted">正在加载矩阵…</p>
       ) : null}
 

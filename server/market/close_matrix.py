@@ -90,62 +90,67 @@ def build_symbol_rows(
     return {"symbol": symbol, "name": name or symbol, "rows": rows}
 
 
+def is_all_symbols(raw: str | None) -> bool:
+    v = (raw or "").strip().lower()
+    return not v or v in {"all", "*", "__all__"}
+
+
 async def _load_closes_bulk(
-    symbols: list[str],
+    symbols: list[str] | None,
     dates: set[date],
 ) -> dict[str, dict[str, float]]:
-    if not symbols or not dates:
+    if not dates:
         return {}
     factory = get_session_factory()
-    out: dict[str, dict[str, float]] = {s: {} for s in symbols}
+    out: dict[str, dict[str, float]] = {}
+    if symbols:
+        out = {s: {} for s in symbols}
     async with factory() as db:
-        rows = (
-            await db.execute(
-                select(StockDaily.symbol, StockDaily.trade_date, StockDaily.close).where(
-                    StockDaily.symbol.in_(symbols),
-                    StockDaily.trade_date.in_(sorted(dates)),
-                    StockDaily.close.isnot(None),
-                )
-            )
-        ).all()
+        stmt = select(StockDaily.symbol, StockDaily.trade_date, StockDaily.close).where(
+            StockDaily.trade_date.in_(sorted(dates)),
+            StockDaily.close.isnot(None),
+        )
+        if symbols:
+            stmt = stmt.where(StockDaily.symbol.in_(symbols))
+        rows = (await db.execute(stmt)).all()
     for sym, td, close in rows:
         code = normalize_symbol(sym)
-        if close is None or code not in out:
+        if close is None or not _SYMBOL_RE.fullmatch(code):
             continue
-        out[code][td.isoformat()] = float(close)
+        if symbols and code not in out:
+            continue
+        out.setdefault(code, {})[td.isoformat()] = float(close)
     return out
 
 
-async def _load_names(symbols: list[str]) -> dict[str, str]:
-    if not symbols:
-        return {}
+async def _load_names(symbols: list[str] | None = None) -> dict[str, str]:
     factory = get_session_factory()
     names: dict[str, str] = {}
     async with factory() as db:
-        rows = (
-            await db.execute(
-                select(StockSnapshot.symbol, StockSnapshot.name).where(
-                    StockSnapshot.symbol.in_(symbols)
-                )
-            )
-        ).all()
+        stmt = select(StockSnapshot.symbol, StockSnapshot.name)
+        if symbols:
+            stmt = stmt.where(StockSnapshot.symbol.in_(symbols))
+        rows = (await db.execute(stmt)).all()
     for sym, name in rows:
         names[normalize_symbol(sym)] = str(name or sym)
-    for sym in symbols:
-        names.setdefault(sym, sym)
+    if symbols:
+        for sym in symbols:
+            names.setdefault(sym, sym)
     return names
 
 
 async def fetch_close_matrix(
-    symbols: list[str],
+    symbols: list[str] | None,
     start: date,
     end: date,
 ) -> dict[str, Any]:
     validate_date_range(start, end)
-    if not symbols:
-        raise ValueError("symbols required")
-    if len(symbols) > MAX_SYMBOLS:
-        raise ValueError(f"at most {MAX_SYMBOLS} symbols")
+    all_mode = symbols is None
+    if not all_mode:
+        if not symbols:
+            raise ValueError("symbols required")
+        if len(symbols) > MAX_SYMBOLS:
+            raise ValueError(f"at most {MAX_SYMBOLS} symbols")
 
     lookback_start = start - timedelta(days=LOOKBACK_BUFFER_DAYS)
     calendar = trading_days_between(lookback_start, end)
@@ -159,16 +164,32 @@ async def fetch_close_matrix(
         if prev:
             query_dates.add(prev)
 
-    closes = await _load_closes_bulk(symbols, query_dates)
-    names = await _load_names(symbols)
+    symbol_list = list(symbols) if symbols else None
+    closes = await _load_closes_bulk(symbol_list, query_dates)
+    if all_mode:
+        symbol_list = sorted(closes.keys())
+    if not symbol_list:
+        return {
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "trade_dates": [d.isoformat() for d in display_days],
+            "items": [],
+            "all_symbols": True,
+        }
+
+    names = await _load_names(symbol_list if not all_mode else None)
+    for sym in symbol_list:
+        names.setdefault(sym, sym)
 
     items = [
         build_symbol_rows(sym, names.get(sym, sym), display_days, calendar, closes.get(sym, {}))
-        for sym in symbols
+        for sym in symbol_list
     ]
     return {
         "start": start.isoformat(),
         "end": end.isoformat(),
         "trade_dates": [d.isoformat() for d in display_days],
         "items": items,
+        "all_symbols": all_mode,
+        "symbol_count": len(items),
     }
