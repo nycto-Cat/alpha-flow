@@ -100,7 +100,6 @@ class TestReplayDiagnostics(unittest.TestCase):
             regime_warning=None,
             use_llm=True,
             day_llm={
-                "pool_rejected": 1,
                 "llm_rejected_items": [
                     {"symbol": "600519", "rationale": "市场弱势回避开仓"},
                 ],
