@@ -247,6 +247,42 @@ def _per_symbol_budget(equity: float, top_k: int, max_position_pct: float) -> fl
     return min(equity / k, equity * float(max_position_pct) / 100.0)
 
 
+def _budget_explain(equity: float, top_k: int, max_position_pct: float, budget: float) -> str:
+    by_k = float(equity) / max(1, int(top_k))
+    by_pct = float(equity) * float(max_position_pct) / 100.0
+    if abs(budget - by_pct) < 1e-4 and by_pct <= by_k + 1e-4:
+        return f"总资金 {equity:.0f} × 单仓上限 {max_position_pct}% = {budget:.0f}"
+    if abs(budget - by_k) < 1e-4 and by_k <= by_pct + 1e-4:
+        return f"总资金 {equity:.0f} ÷ TopK {top_k} = {budget:.0f}"
+    return f"min(总资金÷TopK {by_k:.0f}, 总资金×{max_position_pct}% {by_pct:.0f}) = {budget:.0f}"
+
+
+def compute_price_ceiling(
+    equity: float,
+    top_k: int,
+    max_position_pct: float,
+    price_max: float | None = None,
+) -> dict[str, Any]:
+    """Derive effective per-share price ceiling from budget (always) and optional user cap."""
+    budget = _per_symbol_budget(equity, top_k, max_position_pct)
+    budget_ceiling = math.floor(budget / LOT_SIZE)
+    user_cap = float(price_max) if price_max is not None else None
+    if user_cap is not None:
+        effective = min(user_cap, budget_ceiling)
+    else:
+        effective = budget_ceiling
+    return {
+        "per_symbol_budget": round(budget, 4),
+        "budget_ceiling": float(budget_ceiling),
+        "effective_price_ceiling": float(effective),
+        "price_max_user": user_cap,
+        "max_position_pct": float(max_position_pct),
+        "top_k": int(top_k),
+        "equity": round(float(equity), 4),
+        "budget_explain": _budget_explain(equity, top_k, max_position_pct, budget),
+    }
+
+
 def _lot_cost(price: float) -> float:
     return float(buy_cash_needed(float(price), LOT_SIZE)["total_debit"])
 
@@ -260,12 +296,14 @@ def build_affordable_targets(
     max_position_pct: float,
     price_max: float | None = None,
 ) -> tuple[list[str], list[dict[str, Any]], int, dict[str, Any]]:
-    """Select up to top_k affordable symbols from ranked pool (affordability-first)."""
+    """Select up to top_k affordable symbols; price filter always uses budget-derived ceiling."""
     k = max(1, int(top_k))
-    budget = _per_symbol_budget(equity, k, max_position_pct)
+    ceiling_info = compute_price_ceiling(equity, k, max_position_pct, price_max)
+    budget = float(ceiling_info["per_symbol_budget"])
+    effective_ceiling = float(ceiling_info["effective_price_ceiling"])
     skipped_unaffordable: list[dict[str, Any]] = []
     targets: list[str] = []
-    filtered_price_max = 0
+    filtered_by_price_n = 0
     price_missing: list[str] = []
 
     for sym in _pool_items_ranked(pool):
@@ -273,8 +311,8 @@ def build_affordable_targets(
         if price is None or price <= 0:
             price_missing.append(sym)
             continue
-        if price_max is not None and float(price) > float(price_max):
-            filtered_price_max += 1
+        if float(price) > effective_ceiling + 1e-9:
+            filtered_by_price_n += 1
             continue
         lot_cost = _lot_cost(price)
         if lot_cost <= budget + 1e-6:
@@ -289,11 +327,22 @@ def build_affordable_targets(
                     "budget": round(budget, 4),
                 }
             )
+            logger.debug(
+                "signal_replay unaffordable lot %s @%s need>=%s budget=%s ceiling=%s",
+                sym,
+                price,
+                lot_cost,
+                budget,
+                effective_ceiling,
+            )
 
     unfilled_slots = k - len(targets)
     meta = {
-        "filtered_price_max": filtered_price_max,
+        **ceiling_info,
+        "filtered_by_price_n": filtered_by_price_n,
+        "filtered_price_max": filtered_by_price_n,
         "price_missing": price_missing,
+        "pool_after_price_filter_n": len(_pool_items_ranked(pool)) - filtered_by_price_n - len(price_missing),
     }
     return targets, skipped_unaffordable, unfilled_slots, meta
 
@@ -981,15 +1030,30 @@ async def run_signal_replay(
         if entry_blocked:
             day_meta["entry_blocked"] = entry_blocked
 
+        pool_n = len(ranked_syms)
+        filtered_price_n = int(day_meta.get("filtered_by_price_n") or 0)
         sched_log.info(
+            "signal_replay pool %s: 池 %d 只 → 价格过滤 %d 只（上限 %.2f 元，%s）→ 可负担 %d 只",
+            t.isoformat(),
+            pool_n,
+            filtered_price_n,
+            float(day_meta.get("effective_price_ceiling") or 0),
+            day_meta.get("budget_explain") or "",
+            affordable_n,
+        )
+        sched_log.debug(
             "signal_replay_diag %s",
             json.dumps(
                 {
                     "date": t.isoformat(),
-                    "raw_pool_n": len(ranked_syms),
+                    "raw_pool_n": pool_n,
                     "priced_n": priced_n,
                     "affordable_n": affordable_n,
+                    "filtered_by_price_n": filtered_price_n,
+                    "effective_price_ceiling": day_meta.get("effective_price_ceiling"),
+                    "per_symbol_budget": day_meta.get("per_symbol_budget"),
                     "trades": len(trades),
+                    "skipped_unaffordable_n": len(skipped_unaffordable),
                     "pool_empty_reason": empty_reason,
                 },
                 ensure_ascii=False,

@@ -16,6 +16,7 @@ from server.trading.signal_replay import (
     _trading_days_held,
     apply_price_missing_warning,
     build_affordable_targets,
+    compute_price_ceiling,
     compute_trade_stats,
     simulate_rebalance,
     simulate_rule_based,
@@ -134,10 +135,11 @@ class TestSignalReplayAffordableTargets(unittest.TestCase):
             max_position_pct=100.0,
         )
         self.assertEqual(targets, ["000001", "000002"])
-        skipped_syms = {s["symbol"] for s in skipped}
-        self.assertEqual(skipped_syms, {"600519", "000003"})
+        self.assertEqual(skipped, [])
         self.assertEqual(unfilled, 0)
-        self.assertEqual(meta["filtered_price_max"], 0)
+        self.assertEqual(meta["filtered_price_max"], 2)
+        self.assertEqual(meta["filtered_by_price_n"], 2)
+        self.assertEqual(meta["effective_price_ceiling"], 25.0)
         self.assertEqual(meta["price_missing"], [])
 
     def test_price_missing_recorded_in_meta(self) -> None:
@@ -188,7 +190,7 @@ class TestSignalReplayAffordableTargets(unittest.TestCase):
             "meta": {},
         }
         prices = {"600519": 1480.0, "600036": 1200.0}
-        targets, skipped, unfilled, _meta = build_affordable_targets(
+        targets, skipped, unfilled, meta = build_affordable_targets(
             pool,
             prices,
             equity=5000.0,
@@ -196,8 +198,9 @@ class TestSignalReplayAffordableTargets(unittest.TestCase):
             max_position_pct=100.0,
         )
         self.assertEqual(targets, [])
-        self.assertEqual(len(skipped), 2)
+        self.assertEqual(skipped, [])
         self.assertEqual(unfilled, 2)
+        self.assertEqual(meta["filtered_by_price_n"], 2)
 
     def test_price_max_filters_before_affordability(self) -> None:
         pool = {
@@ -221,6 +224,44 @@ class TestSignalReplayAffordableTargets(unittest.TestCase):
         self.assertEqual(targets, ["000002"])
         self.assertEqual(unfilled, 1)
         self.assertEqual(meta["filtered_price_max"], 1)
+
+    def test_budget_ceiling_auto_derived_topk1_10k_40pct(self) -> None:
+        info = compute_price_ceiling(10_000.0, top_k=1, max_position_pct=40.0)
+        self.assertEqual(info["per_symbol_budget"], 4000.0)
+        self.assertEqual(info["budget_ceiling"], 40.0)
+        self.assertEqual(info["effective_price_ceiling"], 40.0)
+        self.assertIn("4000", info["budget_explain"])
+
+    def test_effective_ceiling_min_user_cap_and_budget(self) -> None:
+        loose = compute_price_ceiling(10_000.0, top_k=1, max_position_pct=40.0, price_max=50.0)
+        self.assertEqual(loose["effective_price_ceiling"], 40.0)
+        tight = compute_price_ceiling(10_000.0, top_k=1, max_position_pct=40.0, price_max=30.0)
+        self.assertEqual(tight["effective_price_ceiling"], 30.0)
+
+    def test_max_position_pct_100_allows_higher_ceiling(self) -> None:
+        info = compute_price_ceiling(10_000.0, top_k=1, max_position_pct=100.0)
+        self.assertEqual(info["per_symbol_budget"], 10_000.0)
+        self.assertEqual(info["effective_price_ceiling"], 100.0)
+
+    def test_price_filter_at_pool_build_not_skipped_list(self) -> None:
+        pool = {
+            "items": [{"symbol": "600519", "score": 2.0}],
+            "symbols": ["600519"],
+            "rejected": [],
+            "meta": {},
+        }
+        prices = {"600519": 53.0}
+        targets, skipped, unfilled, meta = build_affordable_targets(
+            pool,
+            prices,
+            equity=10_000.0,
+            top_k=1,
+            max_position_pct=40.0,
+        )
+        self.assertEqual(targets, [])
+        self.assertEqual(skipped, [])
+        self.assertEqual(unfilled, 1)
+        self.assertEqual(meta["filtered_by_price_n"], 1)
 
 
 class TestSignalReplayRuleBased(unittest.TestCase):

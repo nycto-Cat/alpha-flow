@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     llm_base_url: str = Field(default="http://127.0.0.1:8000/v1", alias="ALPHAFLOW_LLM_BASE_URL")
     llm_api_key: str = Field(default="EMPTY", alias="ALPHAFLOW_LLM_API_KEY")
     llm_model: str = Field(default="Qwen/Qwen3-27B", alias="ALPHAFLOW_LLM_MODEL")
+    llm_model_options: str = Field(
+        default="deepseek-v4-pro,Qwen/Qwen3-27B,Qwen/Qwen3-8B,Qwen/Qwen2.5-72B-Instruct",
+        alias="ALPHAFLOW_LLM_MODEL_OPTIONS",
+    )
     llm_knowledge_cutoff: str = Field(default="2025-06-30", alias="LLM_KNOWLEDGE_CUTOFF")
     replay_llm_timeout_s: int = Field(default=120, alias="ALPHAFLOW_REPLAY_LLM_TIMEOUT_S")
     embed_model: str = Field(default="bge-m3", alias="ALPHAFLOW_EMBED_MODEL")
@@ -177,6 +181,17 @@ class Settings(BaseSettings):
             "replay_commit_every": self.replay_commit_every,
             "sched_yield_on_replay": self.sched_yield_on_replay,
         }
+
+    def llm_model_choices(self) -> list[str]:
+        """Distinct model ids for UI dropdown (current default always included)."""
+        raw = (self.llm_model_options or "").replace(";", ",")
+        items = [x.strip() for x in raw.split(",") if x.strip()]
+        default = (self.llm_model or "").strip()
+        if default and default not in items:
+            items.insert(0, default)
+        elif not items and default:
+            items = [default]
+        return items
 
 
 @lru_cache

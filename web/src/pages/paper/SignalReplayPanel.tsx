@@ -118,6 +118,12 @@ type SignalDaily = {
   raw_pool_n?: number;
   meta?: {
     filtered_price_max?: number;
+    filtered_by_price_n?: number;
+    effective_price_ceiling?: number;
+    budget_ceiling?: number;
+    per_symbol_budget?: number;
+    budget_explain?: string;
+    price_max_user?: number | null;
     price_missing?: string[];
     priced_n?: number;
     affordable_n?: number;
@@ -178,6 +184,7 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
   const [latestTradeDate, setLatestTradeDate] = useState<string | null>(null);
   const [topK, setTopK] = useState(4);
   const [initialCash, setInitialCash] = useState(1_000_000);
+  const [maxPositionPct, setMaxPositionPct] = useState(40);
   const [exitMode, setExitMode] = useState<ExitMode>("rebalance");
   const [holdDaysMax, setHoldDaysMax] = useState(3);
   const [takeProfitPct, setTakeProfitPct] = useState(5);
@@ -190,6 +197,8 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
   const [trailPct, setTrailPct] = useState(1.5);
   const [decisionMode, setDecisionMode] = useState<DecisionMode>("mechanical");
   const [llmModel, setLlmModel] = useState("");
+  const [llmModelOptions, setLlmModelOptions] = useState<{ id: string; label: string }[]>([]);
+  const [llmModelDefault, setLlmModelDefault] = useState("");
   const [compareRunB, setCompareRunB] = useState("");
   const [compareResult, setCompareResult] = useState<Record<string, unknown> | null>(null);
   const [matrixList, setMatrixList] = useState<
@@ -212,6 +221,21 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
   const [dailyPageSize, setDailyPageSize] = useState(() => readStoredPageSize(20));
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selected?.id ?? null;
+
+  useEffect(() => {
+    void fetchJson<{ items?: { id: string; label: string }[]; default?: string }>(
+      "/api/research/signal-replay/llm-models",
+      { retries: 1 },
+    )
+      .then((data) => {
+        const items = data.items || [];
+        setLlmModelOptions(items);
+        const def = data.default || items[0]?.id || "";
+        setLlmModelDefault(def);
+        setLlmModel((prev) => prev || def);
+      })
+      .catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     void fetchJson<{ items?: { trade_date: string }[] }>("/api/stocks/trade-dates?limit=1", {
@@ -261,6 +285,28 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
     if (!end || !latestTradeDate) return false;
     return end > latestTradeDate;
   }, [end, latestTradeDate]);
+
+  const priceCeilingPreview = useMemo(() => {
+    const k = Math.max(1, topK);
+    const byK = initialCash / k;
+    const byPct = (initialCash * maxPositionPct) / 100;
+    const budget = Math.min(byK, byPct);
+    const budgetCeiling = Math.floor(budget / 100);
+    const userCap = priceMax.trim() ? Number(priceMax) : null;
+    const effective =
+      userCap != null && !Number.isNaN(userCap) && userCap > 0
+        ? Math.min(userCap, budgetCeiling)
+        : budgetCeiling;
+    let budgetExplain: string;
+    if (Math.abs(budget - byPct) < 1e-4 && byPct <= byK + 1e-4) {
+      budgetExplain = `总资金 ${initialCash.toLocaleString("zh-CN")} × 单仓上限 ${maxPositionPct}% = ${budget.toLocaleString("zh-CN")}`;
+    } else if (Math.abs(budget - byK) < 1e-4 && byK <= byPct + 1e-4) {
+      budgetExplain = `总资金 ${initialCash.toLocaleString("zh-CN")} ÷ TopK ${k} = ${budget.toLocaleString("zh-CN")}`;
+    } else {
+      budgetExplain = `min(总资金÷TopK ${byK.toLocaleString("zh-CN")}, 总资金×${maxPositionPct}% ${byPct.toLocaleString("zh-CN")}) = ${budget.toLocaleString("zh-CN")}`;
+    }
+    return { budget, budgetCeiling, effective, budgetExplain };
+  }, [initialCash, topK, maxPositionPct, priceMax]);
 
   const canStart = Boolean(start && end && !dateRangeInvalid && !endAfterLatest && !runningId);
 
@@ -377,6 +423,7 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
           end,
           top_k: topK,
           initial_cash: initialCash,
+          max_position_pct: maxPositionPct,
           exit_mode: exitMode,
           hold_days_max: holdDaysMax,
           take_profit_pct: takeProfitPct,
@@ -387,7 +434,7 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
           trail_activate_pct: trailActivatePct,
           trail_pct: trailPct,
           decision_mode: decisionMode,
-          ...(llmModel.trim() ? { llm_model: llmModel.trim() } : {}),
+          ...(decisionMode === "llm" && llmModel.trim() ? { llm_model: llmModel.trim() } : {}),
           ...(priceMax.trim() ? { price_max: Number(priceMax) } : {}),
         }),
       });
@@ -482,6 +529,18 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
           tradeStats.avg_loss < 0
         ? tradeStats.avg_win / Math.abs(tradeStats.avg_loss)
         : null;
+  const runBudgetMeta = dailyRows[0]?.meta;
+  const runMaxPositionPct = selected?.params?.max_position_pct ?? 40;
+  const runPriceCeiling =
+    runBudgetMeta?.effective_price_ceiling ??
+    (selected?.params?.initial_cash != null && selected?.params?.top_k != null
+      ? Math.floor(
+          Math.min(
+            selected.params.initial_cash / Math.max(1, selected.params.top_k),
+            (selected.params.initial_cash * runMaxPositionPct) / 100,
+          ) / 100,
+        )
+      : null);
 
   return (
     <div className="space-y-4 rounded-[8px] border border-line bg-panel/40 p-4">
@@ -515,13 +574,24 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
         </label>
         {decisionMode === "llm" ? (
           <label className="text-[12px] text-muted">
-            LLM 模型（可选）
-            <input
-              value={llmModel}
+            LLM 模型
+            <select
+              value={llmModel || llmModelDefault}
               onChange={(e) => setLlmModel(e.target.value)}
-              placeholder="默认 .env ALPHAFLOW_LLM_MODEL"
-              className="ml-1 w-48 rounded border border-line bg-elevated px-2 py-1 text-ink"
-            />
+              className="ml-1 max-w-[240px] rounded border border-line bg-elevated px-2 py-1 text-ink"
+            >
+              {(llmModelOptions.length > 0
+                ? llmModelOptions
+                : llmModelDefault
+                  ? [{ id: llmModelDefault, label: llmModelDefault }]
+                  : []
+              ).map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label}
+                  {m.id === llmModelDefault ? "（.env 默认）" : ""}
+                </option>
+              ))}
+            </select>
           </label>
         ) : null}
         <label className="text-[12px] text-muted">
@@ -566,25 +636,38 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
             />
           </label>
           <p className="text-[11px] leading-snug text-muted">
-            入场按评分向下遍历，优先选可负担标的（单票预算=资金/top_k）；买不起的高分股让位给后续可买股票
+            单票预算 = min(总资金÷TopK, 总资金×单仓上限%)；池构建时自动过滤超出可负担单价的标的
           </p>
         </div>
         <label className="text-[12px] text-muted">
-          股价上限
+          单仓上限%
           <input
             type="number"
-            min={0.01}
-            step={1}
-            placeholder="不限"
-            value={priceMax}
-            onChange={(e) => setPriceMax(e.target.value)}
-            className="ml-1 w-20 rounded border border-line bg-elevated px-2 py-1 font-num text-ink"
+            min={5}
+            max={100}
+            step={5}
+            value={maxPositionPct}
+            onChange={(e) => setMaxPositionPct(Number(e.target.value))}
+            className="ml-1 w-16 rounded border border-line bg-elevated px-2 py-1 font-num text-ink"
           />
-          <span className="ml-1 text-[11px]">元/股，留空不限</span>
         </label>
-        {initialCash <= 100_000 ? (
-          <p className="w-full text-[11px] text-muted">小本金（如 1 万）可填 25 过滤高价股</p>
-        ) : null}
+        <div className="flex flex-col gap-0.5">
+          <label className="text-[12px] text-muted">
+            股价上限（可选）
+            <input
+              type="number"
+              min={0.01}
+              step={1}
+              placeholder="自动推导"
+              value={priceMax}
+              onChange={(e) => setPriceMax(e.target.value)}
+              className="ml-1 w-20 rounded border border-line bg-elevated px-2 py-1 font-num text-ink"
+            />
+          </label>
+          <p className="text-[11px] leading-snug text-muted">
+            留空则自动按预算推导上限（当前约 {priceCeilingPreview.effective} 元，{priceCeilingPreview.budgetExplain}）
+          </p>
+        </div>
         <label className="text-[12px] text-muted">
           市场过滤
           <select
@@ -922,6 +1005,26 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
             </p>
           ) : null}
 
+          {selected.params ? (
+            <div className="rounded-[8px] border border-line bg-panel/60 px-3 py-2 text-[12px] text-muted">
+              <span className="text-ink">价格过滤：</span>
+              单仓上限 {runMaxPositionPct}%
+              {runPriceCeiling != null ? (
+                <>
+                  {" "}
+                  · 有效单价上限{" "}
+                  <span className="font-num text-ink">{runPriceCeiling}</span> 元/股
+                </>
+              ) : null}
+              {runBudgetMeta?.budget_explain ? (
+                <span className="ml-1">（{runBudgetMeta.budget_explain}）</span>
+              ) : null}
+              {selected.params.price_max != null ? (
+                <span className="ml-1">· 用户设 price_max={selected.params.price_max}</span>
+              ) : null}
+            </div>
+          ) : null}
+
           {summary && selected.status === "done" ? (
             <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
               {[
@@ -1084,8 +1187,15 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                           </td>
                           <td className="py-1.5 pr-2 text-[11px] text-muted">
                             <div>
-                              原始 {d.raw_pool_n ?? 0} → 定价 {d.meta?.priced_n ?? "—"} → 可负担{" "}
-                              {d.meta?.affordable_n ?? (d.pool || []).length} → 目标 {(d.pool || []).length}
+                              池 {d.raw_pool_n ?? 0} 只 → 价格过滤 {d.meta?.filtered_by_price_n ?? 0} 只
+                              {d.meta?.effective_price_ceiling != null ? (
+                                <>
+                                  （上限 {d.meta.effective_price_ceiling} 元
+                                  {d.meta.budget_explain ? `，${d.meta.budget_explain}` : ""}）
+                                </>
+                              ) : null}{" "}
+                              → 可负担 {d.meta?.affordable_n ?? (d.pool || []).length} 只 → 目标{" "}
+                              {(d.pool || []).length} 只
                             </div>
                             {d.meta?.pool_empty_reason ? (
                               <div className="text-warn">池空原因：{d.meta.pool_empty_reason}</div>
@@ -1115,9 +1225,6 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                             ) : (
                               <div className="text-warn">无可选目标</div>
                             )}
-                            {(d.meta?.filtered_price_max ?? 0) > 0 ? (
-                              <div>股价上限过滤 {d.meta?.filtered_price_max}</div>
-                            ) : null}
                             {(d.meta?.price_missing?.length ?? 0) > 0 ? (
                               <div className="text-warn">
                                 缺价 {d.meta?.price_missing?.length}：
@@ -1146,16 +1253,19 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                                 </div>
                               );
                             })}
-                            {(d.skipped_unaffordable || []).map((s, i) => (
-                              <div
-                                key={`${d.trade_date}-unaff-${i}`}
-                                className="text-warn"
-                                title="单票预算不足一手"
-                              >
-                                买不起 {s.symbol} @{s.price}（需≥{s.lot_cost.toLocaleString("zh-CN")}，预算
-                                {s.budget.toLocaleString("zh-CN")}）
-                              </div>
-                            ))}
+                            {(d.skipped_unaffordable || []).length > 0 ? (
+                              <details className="text-[10px] text-muted">
+                                <summary className="cursor-pointer text-warn">
+                                  预算内但一手仍不足 ({d.skipped_unaffordable!.length})
+                                </summary>
+                                {(d.skipped_unaffordable || []).map((s, i) => (
+                                  <div key={`${d.trade_date}-unaff-${i}`}>
+                                    {s.symbol} @{s.price}（需≥{s.lot_cost.toLocaleString("zh-CN")}，预算
+                                    {s.budget.toLocaleString("zh-CN")}）
+                                  </div>
+                                ))}
+                              </details>
+                            ) : null}
                             {(d.skipped_buys || []).map((s, i) => (
                               <div
                                 key={`${d.trade_date}-skip-${i}`}

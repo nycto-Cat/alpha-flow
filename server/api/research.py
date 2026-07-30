@@ -536,6 +536,18 @@ async def api_signal_replay_list(
     return await sr.list_signal_replay_runs(page=page, page_size=page_size)
 
 
+@router.get("/research/signal-replay/llm-models")
+async def api_signal_replay_llm_models() -> dict[str, Any]:
+    from server.config import get_settings
+
+    settings = get_settings()
+    items = settings.llm_model_choices()
+    return {
+        "default": settings.llm_model,
+        "items": [{"id": m, "label": m} for m in items],
+    }
+
+
 @router.get("/research/signal-replay/compare")
 async def api_signal_replay_compare(
     run_a: str = Query(..., min_length=8),
