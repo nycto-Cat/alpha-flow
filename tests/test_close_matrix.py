@@ -14,6 +14,7 @@ from server.market.close_matrix import (
     is_all_symbols,
     parse_symbol_list,
     validate_date_range,
+    _resolve_display_name,
 )
 
 
@@ -72,6 +73,13 @@ class TestCloseMatrixLogic(unittest.TestCase):
         self.assertTrue(is_all_symbols(""))
         self.assertTrue(is_all_symbols("all"))
         self.assertFalse(is_all_symbols("600519"))
+
+    def test_resolve_display_name_prefers_daily(self) -> None:
+        self.assertEqual(_resolve_display_name("000001", "平安银行"), "平安银行")
+
+    def test_resolve_display_name_falls_back_registry(self) -> None:
+        name = _resolve_display_name("000001", "")
+        self.assertEqual(name, "平安银行")
 
 
 class TestCloseMatrixApi(unittest.IsolatedAsyncioTestCase):
@@ -133,7 +141,7 @@ class TestCloseMatrixApi(unittest.IsolatedAsyncioTestCase):
                             ):
                                 with patch(
                                     "server.market.close_matrix._load_closes_bulk",
-                                    new=AsyncMock(return_value=mock_closes),
+                                    new=AsyncMock(return_value=(mock_closes, {"600519": "贵州茅台"})),
                                 ):
                                     with patch(
                                         "server.market.close_matrix._load_names",
@@ -175,12 +183,17 @@ class TestCloseMatrixApi(unittest.IsolatedAsyncioTestCase):
                             ):
                                 with patch(
                                     "server.market.close_matrix._load_closes_bulk",
-                                    new=AsyncMock(return_value=mock_closes),
+                                    new=AsyncMock(
+                                        return_value=(
+                                            mock_closes,
+                                            {"600519": "贵州茅台", "000001": "平安银行"},
+                                        )
+                                    ),
                                 ):
                                     with patch(
                                         "server.market.close_matrix._load_names",
                                         new=AsyncMock(
-                                            return_value={"600519": "茅台", "000001": "平安"}
+                                            return_value={"600519": "茅台", "000001": "平安银行"}
                                         ),
                                     ):
                                         resp = await client.get(
