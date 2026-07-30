@@ -14,8 +14,10 @@ from server.market.close_matrix import (
     is_all_symbols,
     parse_symbol_list,
     validate_date_range,
+    _needs_kline_supplement,
     _resolve_display_name,
 )
+from server.market.index_daily import index_storage_symbol
 
 
 class TestCloseMatrixLogic(unittest.TestCase):
@@ -80,6 +82,24 @@ class TestCloseMatrixLogic(unittest.TestCase):
     def test_resolve_display_name_falls_back_registry(self) -> None:
         name = _resolve_display_name("000001", "")
         self.assertEqual(name, "平安银行")
+
+    def test_index_storage_symbol_dual_use(self) -> None:
+        self.assertEqual(index_storage_symbol("000001", "sh000001"), "sh000001")
+        self.assertEqual(index_storage_symbol("000688", "sh000688"), "sh000688")
+        self.assertEqual(index_storage_symbol("000300", "sh000300"), "000300")
+
+    def test_needs_kline_supplement(self) -> None:
+        dates = {date(2026, 7, 24), date(2026, 7, 25), date(2026, 7, 28)}
+        self.assertTrue(_needs_kline_supplement({}, dates))
+        self.assertFalse(
+            _needs_kline_supplement(
+                {"2026-07-24": 10.0, "2026-07-25": 10.1, "2026-07-28": 10.2},
+                dates,
+            )
+        )
+        self.assertTrue(
+            _needs_kline_supplement({"2026-07-24": 10.0}, dates),
+        )
 
 
 class TestCloseMatrixApi(unittest.IsolatedAsyncioTestCase):
@@ -205,3 +225,50 @@ class TestCloseMatrixApi(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(body.get("all_symbols"))
         self.assertEqual(body.get("symbol_count"), 2)
         self.assertEqual(len(body["items"]), 2)
+
+    async def test_dual_use_supplement_from_kline(self) -> None:
+        cal = [date(2026, 7, 24), date(2026, 7, 25), date(2026, 7, 28)]
+        mock_bars = [
+            {"date": "2026-07-24", "close": 11.0},
+            {"date": "2026-07-25", "close": 11.2},
+            {"date": "2026-07-28", "close": 11.5},
+        ]
+
+        async with await self._client() as client:
+            with patch("server.main.verify_dependencies_or_raise", new=AsyncMock()):
+                with patch("server.main.init_all_storage", new=AsyncMock()):
+                    with patch("server.main.start_scheduler", new=AsyncMock()):
+                        with patch(
+                            "server.trading.replay_process.mark_interrupted_runs",
+                            new=AsyncMock(return_value=0),
+                        ):
+                            with patch(
+                                "server.market.close_matrix.trading_days_between",
+                                return_value=cal,
+                            ):
+                                with patch(
+                                    "server.market.close_matrix._load_closes_bulk",
+                                    new=AsyncMock(return_value=({"000001": {}}, {})),
+                                ):
+                                    with patch(
+                                        "server.market.close_matrix.fetch_daily_hist_failover",
+                                        return_value=(mock_bars, "em"),
+                                    ):
+                                        with patch(
+                                            "server.market.close_matrix._load_names",
+                                            new=AsyncMock(return_value={"000001": "平安银行"}),
+                                        ):
+                                            resp = await client.get(
+                                                "/api/market/close-matrix",
+                                                params={
+                                                    "symbols": "000001",
+                                                    "start": "2026-07-25",
+                                                    "end": "2026-07-28",
+                                                },
+                                            )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["items"][0]["name"], "平安银行")
+        rows = {r["trade_date"]: r for r in body["items"][0]["rows"]}
+        self.assertEqual(rows["2026-07-25"]["close"], 11.2)
+        self.assertEqual(rows["2026-07-28"]["change_direction"], "up")

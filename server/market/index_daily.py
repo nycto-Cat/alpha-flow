@@ -17,6 +17,9 @@ logger = logging.getLogger(__name__)
 
 SOURCE_INDEX = "akshare.index.daily"
 
+# Bare codes that collide with A-share stocks → store under exchange prefix in stock_daily.
+DUAL_USE_INDEX_CODES = frozenset({"000001", "000688"})
+
 # Prefixed akshare symbols → bare code stored in stock_daily.symbol
 ARCHIVE_INDICES: list[dict[str, str]] = [
     {"prefixed": "sh000300", "code": "000300", "name": "沪深300"},
@@ -26,6 +29,15 @@ ARCHIVE_INDICES: list[dict[str, str]] = [
     {"prefixed": "sz399001", "code": "399001", "name": "深证成指"},
     {"prefixed": "sh000688", "code": "000688", "name": "科创50"},
 ]
+
+
+def index_storage_symbol(code: str, prefixed: str) -> str:
+    """PK ``symbol`` for stock_daily: prefixed for dual-use indices, bare otherwise."""
+    bare = (code or "").strip()
+    if bare in DUAL_USE_INDEX_CODES:
+        key = (prefixed or "").strip().lower()
+        return key if key else f"sh{bare}"
+    return bare
 
 
 def _f(v: Any) -> float | None:
@@ -70,7 +82,8 @@ def index_df_to_daily_rows(
     end: date | None = None,
     only_date: date | None = None,
 ) -> list[dict[str, Any]]:
-    """Convert akshare index daily frame → stock_daily upsert rows (bare 6-digit symbol)."""
+    """Convert akshare index daily frame → stock_daily upsert rows."""
+    storage_sym = index_storage_symbol(code, prefixed)
     rows: list[dict[str, Any]] = []
     date_col = "date" if "date" in df.columns else df.columns[0]
     for _, r in df.iterrows():
@@ -101,7 +114,7 @@ def index_df_to_daily_rows(
             chg = round((close / open_p - 1.0) * 100, 4)
         rows.append(
             {
-                "symbol": code,
+                "symbol": storage_sym,
                 "trade_date": td,
                 "name": name,
                 "close": close,

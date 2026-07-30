@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 from datetime import date, timedelta
 from typing import Any
@@ -10,7 +12,7 @@ from sqlalchemy import and_, select
 
 from server.market.index_daily import SOURCE_INDEX
 from server.market.instrument_registry import is_index_only, resolve_stock
-from server.market.symbol_sources import normalize_symbol
+from server.market.symbol_sources import fetch_daily_hist_failover, normalize_symbol
 from server.research.prediction_replay import trading_days_between
 from server.storage.db import get_session_factory
 from server.storage.models import StockDaily
@@ -19,7 +21,11 @@ MAX_SYMBOLS = 20
 MAX_RANGE_DAYS = 93
 LOOKBACK_BUFFER_DAYS = 120
 
+# Stock codes that share bare symbols with archived indices (000001 上证 vs 平安银行).
+DUAL_USE_STOCK_CODES = frozenset({"000001", "000688"})
+
 _SYMBOL_RE = re.compile(r"^\d{6}$")
+logger = logging.getLogger(__name__)
 
 
 def parse_symbol_list(raw: str) -> tuple[list[str], list[str]]:
@@ -158,6 +164,72 @@ async def _load_names(symbols: list[str], daily_names: dict[str, str]) -> dict[s
     return names
 
 
+def _needs_kline_supplement(by_date: dict[str, float], query_dates: set[date]) -> bool:
+    if not query_dates:
+        return False
+    needed = {d.isoformat() for d in query_dates}
+    if not by_date:
+        return True
+    hit = sum(1 for k in needed if k in by_date)
+    return hit < len(needed) * 0.5
+
+
+async def _supplement_dual_use_closes(
+    symbols: list[str] | None,
+    query_dates: set[date],
+    closes: dict[str, dict[str, float]],
+) -> None:
+    """Fill sparse dual-use stock rows from kline failover (read-only, no DB write)."""
+    if not query_dates:
+        return
+    if symbols:
+        targets = [s for s in symbols if s in DUAL_USE_STOCK_CODES]
+    else:
+        targets = [
+            s
+            for s in DUAL_USE_STOCK_CODES
+            if s in closes and _needs_kline_supplement(closes.get(s, {}), query_dates)
+        ]
+    if not targets:
+        return
+
+    start_s = min(query_dates).isoformat()
+    end_s = max(query_dates).isoformat()
+    needed = {d.isoformat() for d in query_dates}
+
+    for sym in targets:
+        by_date = closes.get(sym, {})
+        if not _needs_kline_supplement(by_date, query_dates):
+            continue
+        try:
+            bars, tag = await asyncio.to_thread(
+                fetch_daily_hist_failover,
+                sym,
+                start_s,
+                end_s,
+                adjust="",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("close matrix kline supplement failed %s: %s", sym, exc)
+            continue
+        merged = dict(by_date)
+        for bar in bars:
+            day = str(bar.get("date") or "")[:10]
+            if day not in needed:
+                continue
+            close_val = bar.get("close")
+            if close_val is not None:
+                merged[day] = float(close_val)
+        if merged:
+            closes[sym] = merged
+            logger.info(
+                "close matrix supplemented %s from %s (%d bars)",
+                sym,
+                tag,
+                len(merged),
+            )
+
+
 async def fetch_close_matrix(
     symbols: list[str] | None,
     start: date,
@@ -185,6 +257,7 @@ async def fetch_close_matrix(
 
     symbol_list = list(symbols) if symbols else None
     closes, daily_names = await _load_closes_bulk(symbol_list, query_dates)
+    await _supplement_dual_use_closes(symbol_list, query_dates, closes)
     if all_mode:
         symbol_list = sorted(s for s in closes.keys() if not is_index_only(s))
     if not symbol_list:
