@@ -197,6 +197,25 @@ function formatNoTradeReasonLine(item: NoTradeReasonItem): string {
   return `${label}${countSuffix}${symHint}`;
 }
 
+function formatSkippedBuy(s: SignalDaily["skipped_buys"] extends (infer U)[] | undefined ? U : never): string {
+  const reason = s.reason === "regime_blocked"
+    ? "市场过滤拦截"
+    : s.reason === "daily_limit"
+      ? "当日开仓上限"
+      : s.reason === "lot_unaffordable"
+        ? "预算不足一手"
+        : s.reason || "跳过";
+  if (s.need != null && !Number.isNaN(Number(s.need))) {
+    return `跳过 ${s.symbol} @${s.price}（需≥${Number(s.need).toLocaleString("zh-CN")}，${reason}）`;
+  }
+  return `跳过 ${s.symbol} @${s.price}（${reason}）`;
+}
+
+function formatNum(v: number | null | undefined, opts?: Intl.NumberFormatOptions): string {
+  if (v == null || Number.isNaN(Number(v))) return "—";
+  return Number(v).toLocaleString("zh-CN", opts);
+}
+
 function formatNoTradeReasons(meta?: SignalDaily["meta"]): string[] {
   const items = meta?.no_trade_reasons?.items;
   if (items && items.length > 0) {
@@ -1259,7 +1278,7 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                         <tr key={d.trade_date} className="border-b border-line/60 align-top">
                           <td className="py-1.5 pr-2 font-num">{d.trade_date}</td>
                           <td className="py-1.5 pr-2 text-right font-num">
-                            {d.equity.toLocaleString("zh-CN", { maximumFractionDigits: 2 })}
+                            {formatNum(d.equity, { maximumFractionDigits: 2 })}
                           </td>
                           <td className="py-1.5 pr-2 text-[11px] text-muted">
                             <div>
@@ -1348,8 +1367,8 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                                 </summary>
                                 {(d.skipped_unaffordable || []).map((s, i) => (
                                   <div key={`${d.trade_date}-unaff-${i}`}>
-                                    {s.symbol} @{s.price}（需≥{s.lot_cost.toLocaleString("zh-CN")}，预算
-                                    {s.budget.toLocaleString("zh-CN")}）
+                                    {s.symbol} @{s.price}（需≥{formatNum(s.lot_cost)}，预算
+                                    {formatNum(s.budget)}）
                                   </div>
                                 ))}
                               </details>
@@ -1358,9 +1377,9 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                               <div
                                 key={`${d.trade_date}-skip-${i}`}
                                 className="text-warn"
-                                title="执行阶段预算不足一手（兜底）"
+                                title="执行阶段未成交"
                               >
-                                跳过 {s.symbol} @{s.price}（需≥{s.need.toLocaleString("zh-CN")}）
+                                {formatSkippedBuy(s)}
                               </div>
                             ))}
                             {(d.unfilled_slots ?? 0) > 0 ? (
