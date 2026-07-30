@@ -868,6 +868,31 @@ class TradeRecord(Base):
 Index("ix_trade_records_account_date", TradeRecord.account_id, TradeRecord.trade_date)
 
 
+class TradePriceCorrection(Base):
+    """Append-only audit trail for manual trade price corrections."""
+
+    __tablename__ = "trade_price_corrections"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    trade_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("trade_records.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    account_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    side: Mapped[str] = mapped_column(String(8), nullable=False)
+    quantity: Mapped[float] = mapped_column(Float, nullable=False)
+    old_price: Mapped[float] = mapped_column(Float, nullable=False)
+    new_price: Mapped[float] = mapped_column(Float, nullable=False)
+    cash_diff: Mapped[float] = mapped_column(Float, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    operator: Mapped[str] = mapped_column(String(64), nullable=False, default="local")
+    idempotency_key: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 class TradeAccountDaily(Base):
     """EOD paper account equity snapshot."""
 

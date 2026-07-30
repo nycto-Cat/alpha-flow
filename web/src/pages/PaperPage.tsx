@@ -23,6 +23,9 @@ import {
 import { getChartTheme } from "../styles/tokens";
 import { formatCnDate, formatCnDateTime } from "../lib/dataAsOf";
 import { SignalReplayPanel } from "./paper/SignalReplayPanel";
+import { CorrectionsPanel } from "./paper/CorrectionsPanel";
+import { TradePriceCorrectionModal } from "./paper/TradePriceCorrectionModal";
+import type { Trade } from "./paper/tradeTypes";
 
 type Position = {
   id: string;
@@ -52,22 +55,6 @@ type Account = {
   cumulative_return: number;
 };
 
-type Trade = {
-  id: string;
-  symbol: string;
-  side: string;
-  price: number;
-  quantity: number;
-  amount: number;
-  commission: number;
-  tax: number;
-  fee_total?: number;
-  trade_time?: string | null;
-  trade_date?: string | null;
-  card_id?: string | null;
-  note?: string | null;
-};
-
 type EquityPoint = {
   trade_date: string;
   cumulative_return: number;
@@ -77,7 +64,7 @@ type EquityPoint = {
 
 type SymHit = { symbol: string; name?: string | null; last?: number | null };
 
-type TabId = "positions" | "trades" | "equity" | "decisions" | "auto" | "experiments" | "replay";
+type TabId = "positions" | "trades" | "equity" | "decisions" | "corrections" | "auto" | "experiments" | "replay";
 
 type DecisionDay = {
   date: string;
@@ -206,9 +193,9 @@ const ACCOUNT_SWITCHER: { id: PaperAccountId; label: string }[] = [
 ];
 
 const ACCOUNT_FEATURE_TABS: Record<PaperAccountId, TabId[]> = {
-  paper_user: ["positions", "trades", "equity", "decisions"],
-  paper_default: ["positions", "trades", "equity", "decisions", "auto"],
-  paper_mechanical: ["positions", "trades", "equity", "decisions"],
+  paper_user: ["positions", "trades", "equity", "decisions", "corrections"],
+  paper_default: ["positions", "trades", "equity", "decisions", "auto", "corrections"],
+  paper_mechanical: ["positions", "trades", "equity", "decisions", "corrections"],
 };
 
 const TAB_LABELS: Record<TabId, string> = {
@@ -216,6 +203,7 @@ const TAB_LABELS: Record<TabId, string> = {
   trades: "成交记录",
   equity: "收益曲线",
   decisions: "决策日志",
+  corrections: "修正记录",
   auto: "自动交易",
   experiments: "实验对照",
   replay: "Agent 回测",
@@ -313,6 +301,7 @@ export function PaperPage() {
   const [experiments, setExperiments] = useState<any>(null);
   const [autoDraft, setAutoDraft] = useState<AutoConfig>({});
   const [autoSaving, setAutoSaving] = useState(false);
+  const [correctionTrade, setCorrectionTrade] = useState<Trade | null>(null);
 
   useEffect(() => {
     if (location.pathname.endsWith("/replay")) {
@@ -1040,6 +1029,7 @@ export function PaperPage() {
                   <TH className="text-right">费用</TH>
                   <TH>理由</TH>
                   <TH>关联卡片</TH>
+                  <TH className="text-right">操作</TH>
                 </TR>
               </THead>
               <TBody>
@@ -1069,6 +1059,15 @@ export function PaperPage() {
                     <TD className="font-num text-[11px] text-muted">
                       {t.card_id ? t.card_id.slice(0, 8) : "—"}
                     </TD>
+                    <TD className="text-right">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setCorrectionTrade(t)}
+                      >
+                        修正价格
+                      </Button>
+                    </TD>
                   </TR>
                 ))}
               </TBody>
@@ -1076,6 +1075,8 @@ export function PaperPage() {
           </div>
         )
       ) : null}
+
+      {tab === "corrections" ? <CorrectionsPanel key={selectedAccountId} /> : null}
 
       {tab === "equity" ? (
         equity.length === 0 ? (
@@ -1433,6 +1434,18 @@ export function PaperPage() {
         </Link>
         。
       </p>
+
+      {correctionTrade ? (
+        <TradePriceCorrectionModal
+          trade={correctionTrade}
+          closedPosition={!(positions.some((p) => p.symbol === correctionTrade.symbol && p.quantity > 0))}
+          open
+          onClose={() => setCorrectionTrade(null)}
+          onSuccess={() => {
+            void refresh().catch((e: Error) => setError(e.message));
+          }}
+        />
+      ) : null}
     </div>
   );
 }
