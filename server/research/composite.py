@@ -168,10 +168,16 @@ def enrich_prediction_market_fields(
             ).scalars().all()
             vals = [float(x) for x in closes if x is not None]
             if vals:
+                pit_close = round(vals[0], 4)
                 out[code]["support_ma5"] = round(sum(vals) / len(vals), 4)
-                if out[code].get("last") is None:
-                    out[code]["last"] = round(vals[0], 4)
-                    out[code]["latest_close"] = round(vals[0], 4)
+                out[code]["close_trade_date"] = ref.isoformat()
+                # Historical as_of: prefer PIT daily close over live snapshot
+                if as_of is not None:
+                    out[code]["last"] = pit_close
+                    out[code]["latest_close"] = pit_close
+                elif out[code].get("last") is None:
+                    out[code]["last"] = pit_close
+                    out[code]["latest_close"] = pit_close
             bucket = out.setdefault(code, {})
             bucket.setdefault("name", None)
             bucket.setdefault("industry", None)

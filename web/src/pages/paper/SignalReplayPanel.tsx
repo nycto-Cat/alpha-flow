@@ -147,6 +147,13 @@ type SignalDaily = {
     composite_long_n?: number;
     entry_blocked?: { affordable_n?: number; reasons?: Record<string, number> };
     no_trade_reasons?: NoTradeReasons;
+    llm_chosen_symbol?: string;
+    llm_chosen_symbols?: string[];
+    llm?: {
+      llm_chosen_symbol?: string;
+      llm_chosen_symbols?: string[];
+      action_rationale_mismatch?: { symbol?: string; side?: string; rationale?: string }[];
+    };
     entries_blocked_by_regime?: number;
     regime_blocked?: boolean;
     regime_warning?: string;
@@ -154,6 +161,8 @@ type SignalDaily = {
     index_ma?: number;
   };
   pool?: string[];
+  pool_llm?: string[];
+  pool_mechanical?: string[];
 };
 
 function pct(v: number | null | undefined): string {
@@ -172,6 +181,7 @@ const NO_TRADE_REASON_LABELS: Record<string, string> = {
   daily_limit: "当日开仓上限",
   budget_insufficient: "预算不足一手",
   regime_blocked: "市场过滤拦截",
+  parse_error: "决策解析失败",
 };
 
 function formatNoTradeReasonLine(item: NoTradeReasonItem): string {
@@ -1262,6 +1272,11 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                               ) : null}{" "}
                               → 可负担 {d.meta?.affordable_n ?? (d.pool || []).length} 只 → 目标{" "}
                               {(d.pool || []).length} 只
+                              {d.meta?.llm_chosen_symbol ? (
+                                <span className="ml-1 text-ink">
+                                  （LLM: {d.meta.llm_chosen_symbol}）
+                                </span>
+                              ) : null}
                             </div>
                             {d.meta?.pool_empty_reason ? (
                               <div className="text-warn">池空原因：{d.meta.pool_empty_reason}</div>
@@ -1285,6 +1300,13 @@ export function SignalReplayPanel({ onError }: { onError: (e: string | null) => 
                               <div>
                                 {(d.pool || []).slice(0, 6).join(", ")}
                                 {(d.pool || []).length > 6 ? ` +${(d.pool || []).length - 6}` : ""}
+                                {d.pool_mechanical &&
+                                d.pool_mechanical.length > 0 &&
+                                selected?.params?.decision_mode === "llm" ? (
+                                  <span className="ml-1 text-[10px] text-muted">
+                                    机械池: {d.pool_mechanical.slice(0, 3).join(", ")}
+                                  </span>
+                                ) : null}
                               </div>
                             ) : (d.raw_pool_n ?? 0) === 0 ? (
                               <div className="text-warn">池为空</div>

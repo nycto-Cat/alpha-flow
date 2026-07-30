@@ -23,6 +23,7 @@ from server.trading.guard import (
     forced_stop_orders,
     guard_order,
 )
+from server.trading.llm_decision_parse import normalize_action_side
 
 logger = logging.getLogger(__name__)
 sched_log = logging.getLogger("alphaflow.scheduler")
@@ -31,10 +32,11 @@ DECISION_SCHEMA_HINT = """只输出 JSON（不要 markdown）：
 {
   "summary": "一句话策略意图",
   "actions": [
-    {"symbol":"600519","side":"buy|sell|hold","quantity_pct":20,"rationale":"必填理由","pool_override":false}
+    {"symbol":"600519","side":"buy|sell|hold|reject","quantity_pct":20,"rationale":"必填理由","pool_override":false}
   ]
 }
-约束：actions 可为空数组，但若当日无交易必须含一条 side=hold 且 rationale 非空；
+约束：actions 可为空数组，但若当日无交易必须含一条 side=hold 或 reject 且 rationale 非空；
+side 仅允许 buy/sell/hold/reject（英文小写，勿用「买入」等中文替代字段值）；
 quantity_pct 为相对可用资金(买入)或持仓(卖出)的百分比；
 symbol 必须选自下方候选池；池外买入仅当 pool_override=true 且 rationale 超过 200 字。
 rationale 要求：
@@ -595,7 +597,13 @@ async def run_auto_trade(*, as_of: date | None = None, force: bool = False) -> d
     for a in actions_raw:
         if not isinstance(a, dict):
             continue
-        side = str(a.get("side") or "hold").lower()
+        side_raw = a.get("side")
+        side, recognized = normalize_action_side(side_raw)
+        if not recognized or side is None:
+            logger.warning("auto_trade unparseable side=%r", side_raw)
+            continue
+        if side == "reject":
+            side = "hold"
         code = normalize_symbol(str(a.get("symbol") or ""))
         rationale = str(a.get("rationale") or "").strip()
         pool_override = bool(a.get("pool_override"))

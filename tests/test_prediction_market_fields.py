@@ -116,7 +116,9 @@ class TestPredictionMarketFields(unittest.TestCase):
         row = out["600000"]
         self.assertEqual(row["name"], "浦发银行")
         self.assertEqual(row["industry"], "银行")
-        self.assertEqual(row["last"], 10.5)
+        # as_of set → PIT daily close overrides live snapshot
+        self.assertEqual(row["last"], 10.0)
+        self.assertEqual(row["latest_close"], 10.0)
         self.assertEqual(row["total_market_cap"], 3.0e11)
         self.assertEqual(row["pe"], 6.2)
         self.assertEqual(row["fields_missing"], [])
@@ -258,7 +260,8 @@ class TestPredictionMarketFields(unittest.TestCase):
             out = enrich_prediction_market_fields(["600000"], as_of=date(2026, 7, 24))
 
         self.assertEqual(out["600000"]["name"], "浦发银行")
-        self.assertEqual(out["600000"]["last"], 10.5)
+        self.assertEqual(out["600000"]["last"], 10.0)
+        self.assertEqual(out["600000"]["latest_close"], 10.0)
         self.assertAlmostEqual(out["600000"]["support_ma5"], sum(closes) / 5)
 
 

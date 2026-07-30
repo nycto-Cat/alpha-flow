@@ -203,6 +203,7 @@ NO_TRADE_REASON_CODES = (
     "daily_limit",
     "budget_insufficient",
     "regime_blocked",
+    "parse_error",
 )
 
 NO_TRADE_REASON_LABELS: dict[str, str] = {
@@ -211,6 +212,7 @@ NO_TRADE_REASON_LABELS: dict[str, str] = {
     "daily_limit": "当日开仓上限",
     "budget_insufficient": "预算不足一手",
     "regime_blocked": "市场过滤拦截",
+    "parse_error": "决策解析失败",
 }
 
 
@@ -275,17 +277,18 @@ def build_no_trade_reasons(
     _add("regime_blocked", regime_n, detail=regime_warning, symbols=regime_syms)
 
     if use_llm and day_llm:
+        if day_llm.get("parse_failed"):
+            _add(
+                "parse_error",
+                1,
+                detail=str(day_llm.get("parse_error_detail") or "LLM 输出无法解析为有效动作"),
+            )
         rejected_items = day_llm.get("llm_rejected_items") or []
         if rejected_items:
             syms = [str(x.get("symbol") or "") for x in rejected_items if x.get("symbol")]
             rationales = [str(x.get("rationale") or "").strip() for x in rejected_items if x.get("rationale")]
             detail = (rationales[0] if rationales else None) or llm_summary
             _add("llm_rejected", len(rejected_items), detail=detail, symbols=syms)
-        else:
-            pr = int(day_llm.get("pool_rejected") or 0)
-            if pr > 0:
-                rejected = [s for s in new_pool if s not in set(exec_targets)]
-                _add("llm_rejected", pr, detail=llm_summary, symbols=rejected)
 
         outside = day_llm.get("out_of_pool_items") or []
         if outside:
@@ -1124,14 +1127,29 @@ async def run_signal_replay(
                 max_position_pct=max_position_pct,
                 mechanical_targets=pool_symbols,
                 llm_failed=not llm_meta.get("ok", True),
+                parse_failed=bool(llm_meta.get("parse_error")),
             )
+            if llm_meta.get("parse_error"):
+                day_llm["parse_failed"] = True
+                day_llm["parse_error_detail"] = ", ".join(llm_meta.get("parse_warnings") or [])[:200]
+            llm_chosen = list(day_llm.get("llm_chosen_symbols") or [])
+            if llm_chosen:
+                llm_meta["llm_chosen_symbol"] = llm_chosen[0]
+                llm_meta["llm_chosen_symbols"] = llm_chosen
             for k in ("guard_blocked", "pool_rejected", "consult_veto"):
                 llm_stats[k] += int(day_llm.get(k) or 0)
             day_meta["llm"] = {
                 **day_llm,
                 "summary": last_llm_summary,
                 "latency_ms": llm_meta.get("latency_ms"),
+                "llm_chosen_symbol": llm_meta.get("llm_chosen_symbol"),
+                "llm_chosen_symbols": llm_chosen,
+                "action_rationale_mismatch": llm_meta.get("action_rationale_mismatch") or [],
             }
+            if llm_meta.get("llm_chosen_symbol"):
+                day_meta["llm_chosen_symbol"] = llm_meta["llm_chosen_symbol"]
+            if llm_chosen:
+                day_meta["llm_chosen_symbols"] = llm_chosen
             if run_id and persist:
                 await persist_replay_decision(run_id, t, llm_meta)
 
@@ -1244,12 +1262,12 @@ async def run_signal_replay(
                 "unfilled_slots": unfilled_slots,
                 "meta": day_meta,
                 "raw_pool_n": len(ranked_syms),
-                "pool": pool_symbols,
+                "pool": exec_targets if use_llm else pool_symbols,
+                "pool_mechanical": pool_symbols if use_llm else None,
+                "pool_llm": exec_targets if use_llm else None,
                 "sell_amount": round(sell_amount, 4),
             }
         )
-        if use_llm:
-            daily_rows[-1]["pool_llm"] = exec_targets
 
         bpx = prices.get(bench_symbol) or _resolve_close(bench_symbol, t, close_cache, last_close)
         if bpx is not None and bpx > 0:

@@ -18,6 +18,7 @@ from server.storage.db import get_session_factory
 from server.storage.models import KnowledgeItem, SignalReplayDecision
 from server.trading.auto_trade import llm_decide
 from server.trading.guard import GuardContext, ProposedOrder, guard_order
+from server.trading.llm_decision_parse import parse_llm_decision
 from server.trading.signal_replay import SimPortfolio, _pool_items_ranked, _portfolio_equity, _sellable
 
 logger = logging.getLogger(__name__)
@@ -273,6 +274,19 @@ async def replay_llm_decide_day(
 
     meta["latency_ms"] = int((time.perf_counter() - t0) * 1000)
     meta["input_summary"] = input_summary
+    meta["output_raw_before_parse"] = json.dumps(decision, ensure_ascii=False)
+
+    decision, parse_meta = parse_llm_decision(decision if isinstance(decision, dict) else None)
+    meta.update(parse_meta)
+    if parse_meta.get("parse_error"):
+        meta["ok"] = False
+        meta.setdefault("error", "parse_error")
+        logger.warning(
+            "replay LLM parse_error trade_date=%s warnings=%s",
+            bundle.get("trade_date"),
+            parse_meta.get("parse_warnings"),
+        )
+
     meta["output_raw"] = json.dumps(decision, ensure_ascii=False)
     rationales = [
         str(a.get("rationale") or "")
@@ -294,6 +308,7 @@ def llm_decision_to_targets(
     max_position_pct: float,
     mechanical_targets: list[str],
     llm_failed: bool,
+    parse_failed: bool = False,
 ) -> tuple[list[str], dict[str, Any]]:
     """Map LLM actions → rebalance target list; on failure hold-only."""
     stats: dict[str, Any] = {
@@ -305,21 +320,17 @@ def llm_decision_to_targets(
         "consult_veto": 0,
         "llm_rejected_items": [],
         "out_of_pool_items": [],
+        "llm_chosen_symbols": [],
+        "llm_buy_actions": [],
+        "parse_failed": parse_failed,
     }
     held = {s for s, p in portfolio.positions.items() if p.quantity > 0}
     pool_set = set(candidate_pool.get("symbols") or [])
-    action_rationale: dict[str, str] = {}
-    for action in decision.get("actions") or []:
-        if not isinstance(action, dict):
-            continue
-        sym = normalize_symbol(str(action.get("symbol") or ""))
-        if sym:
-            action_rationale[sym] = str(action.get("rationale") or "").strip()
 
-    if llm_failed:
+    if llm_failed or parse_failed:
         ranked_held = [s for s in _pool_items_ranked(candidate_pool) if s in held]
         extras = [s for s in sorted(held) if s not in ranked_held]
-        return (ranked_held + extras)[: max(1, top_k)], {**stats, "llm_failure": True}
+        return (ranked_held + extras)[: max(1, top_k)], {**stats, "llm_failure": llm_failed, "parse_failed": parse_failed}
 
     equity = _portfolio_equity(portfolio, prices, {})
     positions_map = {
@@ -345,44 +356,52 @@ def llm_decision_to_targets(
         side = str(action.get("side") or "hold").lower()
         sym = normalize_symbol(str(action.get("symbol") or ""))
         rationale = str(action.get("rationale") or "").strip()
-        if side == "hold":
+        pool_override = bool(action.get("pool_override"))
+
+        if side in {"hold", "reject"}:
             stats["llm_holds"] += 1
+            if side == "reject" and sym:
+                stats["llm_rejected_items"].append(
+                    {"symbol": sym, "rationale": rationale or str(decision.get("summary") or "")[:200]}
+                )
             continue
         if not sym:
             continue
-        order = ProposedOrder(
-            symbol=sym,
-            side=side,
-            rationale=rationale,
-            pool_override=bool(action.get("pool_override")),
-            price=prices.get(sym),
-        )
-        verdict = guard_order(order, ctx)
-        if not verdict.ok:
-            stats["guard_blocked"] += 1
-            if verdict.code == "outside_pool":
-                stats["out_of_pool_items"].append(
-                    {"symbol": sym, "detail": str(verdict.message or "")[:200]}
-                )
-            continue
-        if side == "buy":
-            if sym in pool_set:
-                targets.add(sym)
-                stats["llm_buys"] += 1
-        elif side == "sell" and sym in held:
-            targets.discard(sym)
-            stats["llm_sells"] += 1
 
-    mech_new = [s for s in mechanical_targets if s not in held]
-    for sym in mech_new:
-        if sym not in targets:
-            stats["pool_rejected"] += 1
-            stats["llm_rejected_items"].append(
+        if side == "buy":
+            in_pool = sym in pool_set
+            if not in_pool:
+                stats["out_of_pool_items"].append(
+                    {"symbol": sym, "detail": "LLM 买入标的不在候选池"}
+                )
+                stats["guard_blocked"] += 1
+                continue
+            targets.add(sym)
+            stats["llm_buys"] += 1
+            stats["llm_chosen_symbols"].append(sym)
+            stats["llm_buy_actions"].append(
                 {
                     "symbol": sym,
-                    "rationale": action_rationale.get(sym) or str(decision.get("summary") or "")[:200],
+                    "rationale": rationale[:500],
+                    "quantity_pct": action.get("quantity_pct"),
                 }
             )
+            continue
+
+        if side == "sell" and sym in held:
+            order = ProposedOrder(
+                symbol=sym,
+                side=side,
+                quantity=float(positions_map.get(sym, {}).get("sellable") or 0),
+                rationale=rationale,
+                price=prices.get(sym),
+            )
+            verdict = guard_order(order, ctx)
+            if not verdict.ok:
+                stats["guard_blocked"] += 1
+                continue
+            targets.discard(sym)
+            stats["llm_sells"] += 1
 
     ranked = _pool_items_ranked(candidate_pool)
     ordered = [s for s in ranked if s in targets]
@@ -411,7 +430,7 @@ async def persist_replay_decision(
                 rationale=(meta.get("rationale") or None),
                 tokens=meta.get("tokens"),
                 latency_ms=meta.get("latency_ms"),
-                meta={k: v for k, v in meta.items() if k not in {"input_summary", "output_raw", "rationale"}},
+                meta={k: v for k, v in meta.items() if k not in {"input_summary", "output_raw", "output_raw_before_parse", "rationale"}},
             )
         )
         await db.commit()

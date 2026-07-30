@@ -6,6 +6,7 @@ import unittest
 from datetime import date
 from unittest.mock import AsyncMock, patch
 
+from server.trading.llm_decision_parse import parse_llm_decision
 from server.trading.replay_llm import (
     assert_context_firewall,
     knowledge_contamination_risk,
@@ -64,36 +65,62 @@ class TestLlmTargets(unittest.TestCase):
         self.assertEqual(targets, ["600519"])
         self.assertTrue(stats.get("llm_failure"))
 
-    def test_pool_rejected_tracks_rationale(self) -> None:
+    def test_chinese_buy_side_executes(self) -> None:
         pf = SimPortfolio(cash=500_000.0)
         pool = {
-            "symbols": ["600519", "000001"],
+            "symbols": ["600522", "600584"],
             "items": [
-                {"symbol": "600519", "score": 1.0},
-                {"symbol": "000001", "score": 0.5},
+                {"symbol": "600584", "score": 1.0},
+                {"symbol": "600522", "score": 0.5},
             ],
         }
         decision = {
-            "summary": "市场弱势回避开仓",
-            "actions": [{"symbol": "000001", "side": "hold", "rationale": "观望"}],
+            "summary": "建仓中天科技",
+            "actions": [
+                {
+                    "symbol": "600522",
+                    "side": "买入",
+                    "quantity_pct": 20,
+                    "rationale": "首次建仓20%，买入100股需2770元",
+                }
+            ],
         }
+        decision, _parse_meta = parse_llm_decision(decision)
         targets, stats = llm_decision_to_targets(
             decision,
             candidate_pool=pool,
             portfolio=pf,
-            prices={"600519": 10.0, "000001": 8.0},
+            prices={"600522": 27.7, "600584": 10.0},
+            trade_date=date(2026, 5, 11),
+            top_k=4,
+            max_position_pct=40,
+            mechanical_targets=["600584"],
+            llm_failed=False,
+        )
+        self.assertIn("600522", targets)
+        self.assertEqual(stats.get("llm_buys"), 1)
+        self.assertEqual(stats.get("llm_chosen_symbols"), ["600522"])
+        self.assertEqual(stats.get("pool_rejected"), 0)
+        self.assertEqual(stats.get("llm_rejected_items"), [])
+
+    def test_parse_failed_holds_only(self) -> None:
+        pf = SimPortfolio(cash=500_000.0)
+        pool = {"symbols": ["600519"], "items": [{"symbol": "600519", "score": 1}]}
+        decision = {"summary": "bad", "actions": [], "_parse_failed": True}
+        targets, stats = llm_decision_to_targets(
+            decision,
+            candidate_pool=pool,
+            portfolio=pf,
+            prices={"600519": 11.0},
             trade_date=date(2026, 7, 1),
             top_k=4,
             max_position_pct=40,
             mechanical_targets=["600519"],
             llm_failed=False,
+            parse_failed=True,
         )
-        self.assertNotIn("600519", targets)
-        self.assertEqual(stats.get("pool_rejected"), 1)
-        items = stats.get("llm_rejected_items") or []
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]["symbol"], "600519")
-        self.assertIn("市场弱势", items[0]["rationale"])
+        self.assertEqual(targets, [])
+        self.assertTrue(stats.get("parse_failed"))
 
 
 class TestMechanicalRegression(unittest.IsolatedAsyncioTestCase):
