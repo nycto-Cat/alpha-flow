@@ -893,6 +893,26 @@ class TradePriceCorrection(Base):
     )
 
 
+class StateCorrection(Base):
+    """Append-only audit trail for paper state corrections (position cost / cash)."""
+
+    __tablename__ = "state_corrections"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)  # position_cost | cash
+    symbol: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    old_value: Mapped[float] = mapped_column(Float, nullable=False)
+    new_value: Mapped[float] = mapped_column(Float, nullable=False)
+    diff: Mapped[float] = mapped_column(Float, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    operator: Mapped[str] = mapped_column(String(64), nullable=False, default="local")
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 class TradeAccountDaily(Base):
     """EOD paper account equity snapshot."""
 

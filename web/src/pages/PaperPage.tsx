@@ -24,8 +24,8 @@ import { getChartTheme } from "../styles/tokens";
 import { formatCnDate, formatCnDateTime } from "../lib/dataAsOf";
 import { SignalReplayPanel } from "./paper/SignalReplayPanel";
 import { CorrectionsPanel } from "./paper/CorrectionsPanel";
-import { TradePriceCorrectionModal } from "./paper/TradePriceCorrectionModal";
-import type { Trade } from "./paper/tradeTypes";
+import { PositionCostCorrectionModal } from "./paper/PositionCostCorrectionModal";
+import { CashCorrectionModal } from "./paper/CashCorrectionModal";
 
 type Position = {
   id: string;
@@ -53,6 +53,22 @@ type Account = {
   total_assets: number;
   cumulative_pnl: number;
   cumulative_return: number;
+};
+
+type Trade = {
+  id: string;
+  symbol: string;
+  side: string;
+  price: number;
+  quantity: number;
+  amount: number;
+  commission: number;
+  tax: number;
+  fee_total?: number;
+  trade_time?: string | null;
+  trade_date?: string | null;
+  card_id?: string | null;
+  note?: string | null;
 };
 
 type EquityPoint = {
@@ -301,7 +317,8 @@ export function PaperPage() {
   const [experiments, setExperiments] = useState<any>(null);
   const [autoDraft, setAutoDraft] = useState<AutoConfig>({});
   const [autoSaving, setAutoSaving] = useState(false);
-  const [correctionTrade, setCorrectionTrade] = useState<Trade | null>(null);
+  const [costCorrectionPos, setCostCorrectionPos] = useState<Position | null>(null);
+  const [cashCorrectionOpen, setCashCorrectionOpen] = useState(false);
 
   useEffect(() => {
     if (location.pathname.endsWith("/replay")) {
@@ -719,23 +736,39 @@ export function PaperPage() {
       {/* 五项统计卡 */}
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
         {[
-          { label: "现金", value: fmt2(account?.cash), tone: "text-ink" },
-          { label: "持仓市值", value: fmt2(account?.market_value), tone: "text-ink" },
-          { label: "总资产", value: fmt2(account?.total_assets), tone: "text-ink" },
+          {
+            label: "现金",
+            value: fmt2(account?.cash),
+            tone: "text-ink",
+            action: (
+              <button
+                type="button"
+                className="mt-1 text-[11px] text-accent hover:underline"
+                onClick={() => setCashCorrectionOpen(true)}
+              >
+                修正现金
+              </button>
+            ),
+          },
+          { label: "持仓市值", value: fmt2(account?.market_value), tone: "text-ink", action: null },
+          { label: "总资产", value: fmt2(account?.total_assets), tone: "text-ink", action: null },
           {
             label: "累计收益（净）",
             value: `${fmtSignedMoney(account?.cumulative_pnl)}（${fmtSignedPct(account?.cumulative_return)}）`,
             tone: pnlTone(account?.cumulative_pnl),
+            action: null,
           },
           {
             label: vsMechLabel,
             value: vsMechValue,
             tone: isMechanicalAccount ? "text-muted" : pnlTone(vsMech),
+            action: null,
           },
         ].map((c) => (
           <div key={c.label} className="rounded-[8px] border border-line bg-panel px-4 py-3">
             <p className="text-[11px] text-muted">{c.label}</p>
             <p className={["mt-1 font-num text-[18px] font-semibold", c.tone].join(" ")}>{c.value}</p>
+            {c.action}
           </div>
         ))}
       </div>
@@ -987,21 +1020,30 @@ export function PaperPage() {
                       </p>
                     </TD>
                     <TD className="text-right">
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={!canManualTrade || sellable <= 0}
-                        title={
-                          !canManualTrade
-                            ? "请切换到「我的模拟盘」后卖出"
-                            : sellable <= 0
-                              ? "T+1，次日可卖"
-                              : "卖出"
-                        }
-                        onClick={(e) => openSell(p, e)}
-                      >
-                        卖出
-                      </Button>
+                      <div className="flex flex-col items-end gap-1">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => setCostCorrectionPos(p)}
+                        >
+                          修正成本
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={!canManualTrade || sellable <= 0}
+                          title={
+                            !canManualTrade
+                              ? "请切换到「我的模拟盘」后卖出"
+                              : sellable <= 0
+                                ? "T+1，次日可卖"
+                                : "卖出"
+                          }
+                          onClick={(e) => openSell(p, e)}
+                        >
+                          卖出
+                        </Button>
+                      </div>
                     </TD>
                   </TR>
                 ))}
@@ -1029,7 +1071,6 @@ export function PaperPage() {
                   <TH className="text-right">费用</TH>
                   <TH>理由</TH>
                   <TH>关联卡片</TH>
-                  <TH className="text-right">操作</TH>
                 </TR>
               </THead>
               <TBody>
@@ -1059,15 +1100,6 @@ export function PaperPage() {
                     <TD className="font-num text-[11px] text-muted">
                       {t.card_id ? t.card_id.slice(0, 8) : "—"}
                     </TD>
-                    <TD className="text-right">
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => setCorrectionTrade(t)}
-                      >
-                        修正价格
-                      </Button>
-                    </TD>
                   </TR>
                 ))}
               </TBody>
@@ -1076,7 +1108,7 @@ export function PaperPage() {
         )
       ) : null}
 
-      {tab === "corrections" ? <CorrectionsPanel key={selectedAccountId} /> : null}
+      {tab === "corrections" ? <CorrectionsPanel accountId={selectedAccountId} /> : null}
 
       {tab === "equity" ? (
         equity.length === 0 ? (
@@ -1435,12 +1467,26 @@ export function PaperPage() {
         。
       </p>
 
-      {correctionTrade ? (
-        <TradePriceCorrectionModal
-          trade={correctionTrade}
-          closedPosition={!(positions.some((p) => p.symbol === correctionTrade.symbol && p.quantity > 0))}
+      {costCorrectionPos ? (
+        <PositionCostCorrectionModal
+          position={costCorrectionPos}
+          accountId={selectedAccountId}
           open
-          onClose={() => setCorrectionTrade(null)}
+          onClose={() => setCostCorrectionPos(null)}
+          onSuccess={() => {
+            void refresh().catch((e: Error) => setError(e.message));
+          }}
+        />
+      ) : null}
+
+      {cashCorrectionOpen && account ? (
+        <CashCorrectionModal
+          accountId={selectedAccountId}
+          currentCash={account.cash}
+          totalAssets={account.total_assets}
+          cumulativePnl={account.cumulative_pnl}
+          open
+          onClose={() => setCashCorrectionOpen(false)}
           onSuccess={() => {
             void refresh().catch((e: Error) => setError(e.message));
           }}
