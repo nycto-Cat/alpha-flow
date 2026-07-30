@@ -1,6 +1,7 @@
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { AppShell } from "./layouts/AppShell";
 import { ChatPage } from "./pages/chat/ChatPage";
+import { CloseMatrixPage } from "./pages/CloseMatrixPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { FreshnessPage } from "./pages/FreshnessPage";
 import { JobsPage } from "./pages/JobsPage";
@@ -30,6 +31,7 @@ export default function App() {
           <Route path="logs" element={<LogsPage />} />
           <Route path="freshness" element={<FreshnessPage />} />
           <Route path="stocks" element={<StocksPage />} />
+          <Route path="market/heatmap" element={<CloseMatrixPage />} />
           <Route path="stock/:symbol" element={<StockPage />} />
           <Route path="tags" element={<TagsPage />} />
           <Route path="paper/replay" element={<PaperPage />} />

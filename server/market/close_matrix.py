@@ -1,0 +1,174 @@
+"""Close-price heat matrix for multi-symbol × trading-day comparison."""
+
+from __future__ import annotations
+
+import re
+from datetime import date, timedelta
+from typing import Any
+
+from sqlalchemy import select
+
+from server.market.symbol_sources import normalize_symbol
+from server.research.prediction_replay import trading_days_between
+from server.storage.db import get_session_factory
+from server.storage.models import StockDaily, StockSnapshot
+
+MAX_SYMBOLS = 20
+MAX_RANGE_DAYS = 93
+LOOKBACK_BUFFER_DAYS = 120
+
+_SYMBOL_RE = re.compile(r"^\d{6}$")
+
+
+def parse_symbol_list(raw: str) -> tuple[list[str], list[str]]:
+    """Return (valid normalized symbols, invalid tokens)."""
+    valid: list[str] = []
+    invalid: list[str] = []
+    seen: set[str] = set()
+    for part in (raw or "").split(","):
+        token = part.strip()
+        if not token:
+            continue
+        code = normalize_symbol(token)
+        if not _SYMBOL_RE.fullmatch(code):
+            invalid.append(token)
+            continue
+        if code not in seen:
+            seen.add(code)
+            valid.append(code)
+    return valid, invalid
+
+
+def validate_date_range(start: date, end: date) -> None:
+    if end < start:
+        raise ValueError("end before start")
+    if (end - start).days > MAX_RANGE_DAYS:
+        raise ValueError(f"range exceeds {MAX_RANGE_DAYS} calendar days")
+
+
+def _prev_trading_day(calendar: list[date], t: date) -> date | None:
+    for d in reversed(calendar):
+        if d < t:
+            return d
+    return None
+
+
+def change_direction(close: float | None, prev_close: float | None) -> str:
+    if close is None:
+        return "nodata"
+    if prev_close is None:
+        return "nodata"
+    if close > prev_close:
+        return "up"
+    if close < prev_close:
+        return "down"
+    return "flat"
+
+
+def build_symbol_rows(
+    symbol: str,
+    name: str,
+    display_days: list[date],
+    calendar: list[date],
+    closes_by_date: dict[str, float],
+) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    for td in display_days:
+        key = td.isoformat()
+        close_val = closes_by_date.get(key)
+        prev_day = _prev_trading_day(calendar, td)
+        prev_close = closes_by_date.get(prev_day.isoformat()) if prev_day else None
+        direction = change_direction(close_val, prev_close)
+        rows.append(
+            {
+                "trade_date": key,
+                "close": round(float(close_val), 2) if close_val is not None else None,
+                "prev_close": round(float(prev_close), 2) if prev_close is not None else None,
+                "change_direction": direction,
+            }
+        )
+    return {"symbol": symbol, "name": name or symbol, "rows": rows}
+
+
+async def _load_closes_bulk(
+    symbols: list[str],
+    dates: set[date],
+) -> dict[str, dict[str, float]]:
+    if not symbols or not dates:
+        return {}
+    factory = get_session_factory()
+    out: dict[str, dict[str, float]] = {s: {} for s in symbols}
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(StockDaily.symbol, StockDaily.trade_date, StockDaily.close).where(
+                    StockDaily.symbol.in_(symbols),
+                    StockDaily.trade_date.in_(sorted(dates)),
+                    StockDaily.close.isnot(None),
+                )
+            )
+        ).all()
+    for sym, td, close in rows:
+        code = normalize_symbol(sym)
+        if close is None or code not in out:
+            continue
+        out[code][td.isoformat()] = float(close)
+    return out
+
+
+async def _load_names(symbols: list[str]) -> dict[str, str]:
+    if not symbols:
+        return {}
+    factory = get_session_factory()
+    names: dict[str, str] = {}
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(StockSnapshot.symbol, StockSnapshot.name).where(
+                    StockSnapshot.symbol.in_(symbols)
+                )
+            )
+        ).all()
+    for sym, name in rows:
+        names[normalize_symbol(sym)] = str(name or sym)
+    for sym in symbols:
+        names.setdefault(sym, sym)
+    return names
+
+
+async def fetch_close_matrix(
+    symbols: list[str],
+    start: date,
+    end: date,
+) -> dict[str, Any]:
+    validate_date_range(start, end)
+    if not symbols:
+        raise ValueError("symbols required")
+    if len(symbols) > MAX_SYMBOLS:
+        raise ValueError(f"at most {MAX_SYMBOLS} symbols")
+
+    lookback_start = start - timedelta(days=LOOKBACK_BUFFER_DAYS)
+    calendar = trading_days_between(lookback_start, end)
+    display_days = [d for d in calendar if start <= d <= end]
+    if not display_days:
+        raise ValueError("no trading days in range")
+
+    query_dates = set(display_days)
+    for td in display_days:
+        prev = _prev_trading_day(calendar, td)
+        if prev:
+            query_dates.add(prev)
+
+    closes = await _load_closes_bulk(symbols, query_dates)
+    names = await _load_names(symbols)
+
+    items = [
+        build_symbol_rows(sym, names.get(sym, sym), display_days, calendar, closes.get(sym, {}))
+        for sym in symbols
+    ]
+    return {
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "trade_dates": [d.isoformat() for d in display_days],
+        "items": items,
+    }
