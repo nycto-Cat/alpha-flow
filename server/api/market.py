@@ -8,6 +8,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 
 from server.market.close_matrix import (
+    DEFAULT_ALL_PAGE_SIZE,
+    MAX_ALL_PAGE_SIZE,
     MAX_RANGE_DAYS,
     MAX_SYMBOLS,
     fetch_close_matrix,
@@ -35,6 +37,13 @@ async def api_close_matrix(
         None,
         description="comma-separated 6-digit codes; omit or 'all' for entire market",
     ),
+    offset: int = Query(0, ge=0, description="all-mode page offset"),
+    limit: int = Query(
+        DEFAULT_ALL_PAGE_SIZE,
+        ge=1,
+        le=MAX_ALL_PAGE_SIZE,
+        description="all-mode page size",
+    ),
 ) -> dict[str, Any]:
     start_d = _parse_iso(start, "start")
     end_d = _parse_iso(end, "end")
@@ -49,7 +58,7 @@ async def api_close_matrix(
     warnings: list[str] = []
     if is_all_symbols(symbols):
         try:
-            payload = await fetch_close_matrix(None, start_d, end_d)
+            payload = await fetch_close_matrix(None, start_d, end_d, offset=offset, limit=limit)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return payload

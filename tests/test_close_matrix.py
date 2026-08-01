@@ -202,29 +202,39 @@ class TestCloseMatrixApi(unittest.IsolatedAsyncioTestCase):
                                 return_value=cal,
                             ):
                                 with patch(
-                                    "server.market.close_matrix._load_closes_bulk",
-                                    new=AsyncMock(
-                                        return_value=(
-                                            mock_closes,
-                                            {"600519": "贵州茅台", "000001": "平安银行"},
-                                        )
-                                    ),
+                                    "server.market.close_matrix._count_distinct_symbols",
+                                    new=AsyncMock(return_value=2),
                                 ):
                                     with patch(
-                                        "server.market.close_matrix._load_names",
-                                        new=AsyncMock(
-                                            return_value={"600519": "茅台", "000001": "平安银行"}
-                                        ),
+                                        "server.market.close_matrix._load_symbol_page",
+                                        new=AsyncMock(return_value=["600519", "000001"]),
                                     ):
-                                        resp = await client.get(
-                                            "/api/market/close-matrix",
-                                            params={"start": "2026-07-25", "end": "2026-07-25"},
-                                        )
+                                        with patch(
+                                            "server.market.close_matrix._load_closes_bulk",
+                                            new=AsyncMock(
+                                                return_value=(
+                                                    mock_closes,
+                                                    {"600519": "贵州茅台", "000001": "平安银行"},
+                                                )
+                                            ),
+                                        ):
+                                            with patch(
+                                                "server.market.close_matrix._load_names",
+                                                new=AsyncMock(
+                                                    return_value={"600519": "茅台", "000001": "平安银行"}
+                                                ),
+                                            ):
+                                                resp = await client.get(
+                                                    "/api/market/close-matrix",
+                                                    params={"start": "2026-07-25", "end": "2026-07-25"},
+                                                )
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         self.assertTrue(body.get("all_symbols"))
         self.assertEqual(body.get("symbol_count"), 2)
         self.assertEqual(len(body["items"]), 2)
+        self.assertEqual(body["pagination"]["total"], 2)
+        self.assertFalse(body["pagination"]["has_more"])
 
     async def test_dual_use_supplement_from_kline(self) -> None:
         cal = [date(2026, 7, 24), date(2026, 7, 25), date(2026, 7, 28)]
@@ -255,17 +265,21 @@ class TestCloseMatrixApi(unittest.IsolatedAsyncioTestCase):
                                         return_value=(mock_bars, "em"),
                                     ):
                                         with patch(
-                                            "server.market.close_matrix._load_names",
-                                            new=AsyncMock(return_value={"000001": "平安银行"}),
+                                            "server.market.close_matrix._persist_dual_use_stock_rows",
+                                            new=AsyncMock(),
                                         ):
-                                            resp = await client.get(
-                                                "/api/market/close-matrix",
-                                                params={
-                                                    "symbols": "000001",
-                                                    "start": "2026-07-25",
-                                                    "end": "2026-07-28",
-                                                },
-                                            )
+                                            with patch(
+                                                "server.market.close_matrix._load_names",
+                                                new=AsyncMock(return_value={"000001": "平安银行"}),
+                                            ):
+                                                resp = await client.get(
+                                                    "/api/market/close-matrix",
+                                                    params={
+                                                        "symbols": "000001",
+                                                        "start": "2026-07-25",
+                                                        "end": "2026-07-28",
+                                                    },
+                                                )
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         self.assertEqual(body["items"][0]["name"], "平安银行")

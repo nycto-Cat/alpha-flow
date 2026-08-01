@@ -29,7 +29,15 @@ type MatrixResponse = {
   warnings?: string[];
   all_symbols?: boolean;
   symbol_count?: number;
+  pagination?: {
+    offset: number;
+    limit: number;
+    total: number;
+    has_more: boolean;
+  };
 };
+
+const ALL_PAGE_SIZE = 50;
 
 type DateMode = "month" | "custom";
 
@@ -87,6 +95,7 @@ export function CloseMatrixPage() {
   const [matrix, setMatrix] = useState<MatrixResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [page, setPage] = useState(0);
   const searchTimer = useRef<number | null>(null);
 
   const effectiveRange = useMemo(() => {
@@ -123,8 +132,14 @@ export function CloseMatrixPage() {
       });
       if (selected.length > 0) {
         qs.set("symbols", selected.map((s) => s.code).join(","));
+      } else {
+        qs.set("offset", String(page * ALL_PAGE_SIZE));
+        qs.set("limit", String(ALL_PAGE_SIZE));
       }
-      const data = await fetchJson<MatrixResponse>(`/api/market/close-matrix?${qs}`, { retries: 1 });
+      const data = await fetchJson<MatrixResponse>(`/api/market/close-matrix?${qs}`, {
+        retries: 1,
+        timeoutMs: 45_000,
+      });
       setMatrix(data);
     } catch (e) {
       setMatrix(null);
@@ -132,7 +147,11 @@ export function CloseMatrixPage() {
     } finally {
       setLoading(false);
     }
-  }, [selected, effectiveRange]);
+  }, [selected, effectiveRange, page]);
+
+  useEffect(() => {
+    setPage(0);
+  }, [effectiveRange.start, effectiveRange.end, selected]);
 
   useEffect(() => {
     void fetchMatrix();
@@ -163,13 +182,16 @@ export function CloseMatrixPage() {
 
   const showingAll = selected.length === 0;
   const rowCount = matrix?.symbol_count ?? matrix?.items.length ?? 0;
+  const pagination = matrix?.pagination;
+  const pageCount = pagination ? Math.max(1, Math.ceil(pagination.total / pagination.limit)) : 1;
+  const currentPage = pagination ? Math.floor(pagination.offset / pagination.limit) + 1 : 1;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4 p-5">
       <div>
         <h1 className="text-[20px] font-semibold text-ink">行情图块</h1>
         <p className="mt-1 text-[13px] text-muted">
-          默认展示全部股票 × 交易日收盘价矩阵；红涨绿跌（相对前一交易日收盘）。可搜索添加股票缩小比对范围（最多 20 只）。
+          默认分页展示全部股票（每页 {ALL_PAGE_SIZE} 只）× 交易日收盘价；红涨绿跌。可搜索添加股票缩小范围（最多 20 只）。
         </p>
       </div>
 
@@ -268,7 +290,10 @@ export function CloseMatrixPage() {
 
         <div className="flex flex-wrap items-center gap-2">
           {showingAll ? (
-            <Badge tone="info">全部股票{rowCount > 0 ? `（${rowCount} 只）` : ""}</Badge>
+            <Badge tone="info">
+              全部股票{rowCount > 0 ? `（共 ${rowCount} 只）` : ""}
+              {pagination ? ` · 第 ${currentPage}/${pageCount} 页` : ""}
+            </Badge>
           ) : (
             selected.map((s) => (
               <Badge key={s.code} tone="neutral">
@@ -287,6 +312,25 @@ export function CloseMatrixPage() {
           )}
         </div>
       </Card>
+
+      {showingAll && pagination && pageCount > 1 ? (
+        <div className="flex flex-wrap items-center gap-2 text-[13px]">
+          <Button size="sm" variant="ghost" disabled={loading || page <= 0} onClick={() => setPage((p) => p - 1)}>
+            上一页
+          </Button>
+          <span className="text-muted">
+            {pagination.offset + 1}–{pagination.offset + matrix!.items.length} / {pagination.total}
+          </span>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={loading || !pagination.has_more}
+            onClick={() => setPage((p) => p + 1)}
+          >
+            下一页
+          </Button>
+        </div>
+      ) : null}
 
       {error ? (
         <p className="rounded border border-down/40 bg-down/10 px-3 py-2 text-[13px] text-down">{error}</p>

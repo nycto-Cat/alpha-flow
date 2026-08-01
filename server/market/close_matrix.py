@@ -8,7 +8,7 @@ import re
 from datetime import date, timedelta
 from typing import Any
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, distinct, func, select
 
 from server.market.index_daily import SOURCE_INDEX
 from server.market.instrument_registry import is_index_only, resolve_stock
@@ -20,6 +20,8 @@ from server.storage.models import StockDaily
 MAX_SYMBOLS = 20
 MAX_RANGE_DAYS = 93
 LOOKBACK_BUFFER_DAYS = 120
+DEFAULT_ALL_PAGE_SIZE = 50
+MAX_ALL_PAGE_SIZE = 200
 
 # Stock codes that share bare symbols with archived indices (000001 上证 vs 平安银行).
 DUAL_USE_STOCK_CODES = frozenset({"000001", "000688"})
@@ -157,6 +159,55 @@ async def _load_closes_bulk(
     return out, names
 
 
+async def _count_distinct_symbols(display_days: list[date]) -> int:
+    """Approximate universe size from latest display session (fast single-day scan)."""
+    if not display_days:
+        return 0
+    anchor = max(display_days)
+    factory = get_session_factory()
+    async with factory() as db:
+        n = (
+            await db.execute(
+                select(func.count(distinct(StockDaily.symbol))).where(
+                    StockDaily.trade_date == anchor,
+                    StockDaily.close.isnot(None),
+                    _stock_daily_clause(),
+                )
+            )
+        ).scalar_one()
+    return int(n or 0)
+
+
+async def _load_symbol_page(display_days: list[date], offset: int, limit: int) -> list[str]:
+    if not display_days:
+        return []
+    anchor = max(display_days)
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(StockDaily.symbol)
+                .where(
+                    StockDaily.trade_date == anchor,
+                    StockDaily.close.isnot(None),
+                    _stock_daily_clause(),
+                )
+                .order_by(StockDaily.symbol)
+                .offset(offset)
+                .limit(limit)
+            )
+        ).all()
+    out: list[str] = []
+    seen: set[str] = set()
+    for (sym,) in rows:
+        code = normalize_symbol(sym)
+        if not _SYMBOL_RE.fullmatch(code) or is_index_only(code) or code in seen:
+            continue
+        seen.add(code)
+        out.append(code)
+    return out
+
+
 async def _load_names(symbols: list[str], daily_names: dict[str, str]) -> dict[str, str]:
     names = dict(daily_names)
     for sym in symbols:
@@ -180,16 +231,9 @@ async def _supplement_dual_use_closes(
     closes: dict[str, dict[str, float]],
 ) -> None:
     """Fill sparse dual-use stock rows from kline failover (read-only, no DB write)."""
-    if not query_dates:
+    if not query_dates or not symbols:
         return
-    if symbols:
-        targets = [s for s in symbols if s in DUAL_USE_STOCK_CODES]
-    else:
-        targets = [
-            s
-            for s in DUAL_USE_STOCK_CODES
-            if s in closes and _needs_kline_supplement(closes.get(s, {}), query_dates)
-        ]
+    targets = [s for s in symbols if s in DUAL_USE_STOCK_CODES]
     if not targets:
         return
 
@@ -197,10 +241,10 @@ async def _supplement_dual_use_closes(
     end_s = max(query_dates).isoformat()
     needed = {d.isoformat() for d in query_dates}
 
-    for sym in targets:
+    async def _fill(sym: str) -> None:
         by_date = closes.get(sym, {})
         if not _needs_kline_supplement(by_date, query_dates):
-            continue
+            return
         try:
             bars, tag = await asyncio.to_thread(
                 fetch_daily_hist_failover,
@@ -211,7 +255,7 @@ async def _supplement_dual_use_closes(
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("close matrix kline supplement failed %s: %s", sym, exc)
-            continue
+            return
         merged = dict(by_date)
         for bar in bars:
             day = str(bar.get("date") or "")[:10]
@@ -228,12 +272,46 @@ async def _supplement_dual_use_closes(
                 tag,
                 len(merged),
             )
+            await _persist_dual_use_stock_rows(sym, bars, tag, query_dates)
+
+    await asyncio.gather(*(_fill(sym) for sym in targets))
+
+
+async def _persist_dual_use_stock_rows(
+    symbol: str,
+    bars: list[dict[str, Any]],
+    source_tag: str,
+    query_dates: set[date],
+) -> None:
+    """Overwrite bare-code index collisions in stock_daily with stock EOD bars."""
+    from server.market.stock_daily_backfill import bars_to_daily_rows, upsert_daily_rows_sync
+
+    try:
+        info = resolve_stock(symbol)
+        name = str(info.get("name") or symbol)
+    except ValueError:
+        name = symbol
+    rows = bars_to_daily_rows(
+        symbol,
+        bars,
+        source_tag=source_tag,
+        name=name,
+        industry="",
+        trade_date_set=query_dates,
+    )
+    if not rows:
+        return
+    written = await asyncio.to_thread(upsert_daily_rows_sync, rows)
+    logger.info("close matrix repaired stock_daily %s rows=%d", symbol, written)
 
 
 async def fetch_close_matrix(
     symbols: list[str] | None,
     start: date,
     end: date,
+    *,
+    offset: int = 0,
+    limit: int = DEFAULT_ALL_PAGE_SIZE,
 ) -> dict[str, Any]:
     validate_date_range(start, end)
     all_mode = symbols is None
@@ -242,6 +320,11 @@ async def fetch_close_matrix(
             raise ValueError("symbols required")
         if len(symbols) > MAX_SYMBOLS:
             raise ValueError(f"at most {MAX_SYMBOLS} symbols")
+    else:
+        if offset < 0:
+            raise ValueError("offset must be >= 0")
+        if limit < 1 or limit > MAX_ALL_PAGE_SIZE:
+            raise ValueError(f"limit must be 1..{MAX_ALL_PAGE_SIZE}")
 
     lookback_start = start - timedelta(days=LOOKBACK_BUFFER_DAYS)
     calendar = trading_days_between(lookback_start, end)
@@ -255,19 +338,35 @@ async def fetch_close_matrix(
         if prev:
             query_dates.add(prev)
 
-    symbol_list = list(symbols) if symbols else None
-    closes, daily_names = await _load_closes_bulk(symbol_list, query_dates)
-    await _supplement_dual_use_closes(symbol_list, query_dates, closes)
+    pagination: dict[str, Any] | None = None
     if all_mode:
-        symbol_list = sorted(s for s in closes.keys() if not is_index_only(s))
+        total_symbols, symbol_list = await asyncio.gather(
+            _count_distinct_symbols(display_days),
+            _load_symbol_page(display_days, offset, limit),
+        )
+        pagination = {
+            "offset": offset,
+            "limit": limit,
+            "total": total_symbols,
+            "has_more": offset + len(symbol_list) < total_symbols,
+        }
+    else:
+        symbol_list = list(symbols or [])
+
+    closes, daily_names = await _load_closes_bulk(symbol_list or None, query_dates)
+    await _supplement_dual_use_closes(symbol_list, query_dates, closes)
+
     if not symbol_list:
-        return {
+        payload: dict[str, Any] = {
             "start": start.isoformat(),
             "end": end.isoformat(),
             "trade_dates": [d.isoformat() for d in display_days],
             "items": [],
-            "all_symbols": True,
+            "all_symbols": all_mode,
         }
+        if pagination:
+            payload["pagination"] = pagination
+        return payload
 
     names = await _load_names(symbol_list, daily_names)
 
@@ -275,7 +374,7 @@ async def fetch_close_matrix(
         build_symbol_rows(sym, names.get(sym, sym), display_days, calendar, closes.get(sym, {}))
         for sym in symbol_list
     ]
-    return {
+    payload = {
         "start": start.isoformat(),
         "end": end.isoformat(),
         "trade_dates": [d.isoformat() for d in display_days],
@@ -283,3 +382,7 @@ async def fetch_close_matrix(
         "all_symbols": all_mode,
         "symbol_count": len(items),
     }
+    if pagination:
+        payload["pagination"] = pagination
+        payload["symbol_count"] = pagination["total"]
+    return payload
