@@ -15,6 +15,7 @@ import {
 } from "../components/ui";
 import { useNotifyConnection } from "../hooks/useNotifyConnection";
 import { formatCnClock, formatCnDateTimeShort } from "../lib/dataAsOf";
+import { formatFactorTop3 } from "./predictions/formatters";
 
 type Proactive = {
   id: string;
@@ -375,19 +376,26 @@ export function DashboardPage() {
                     <TD className="font-num text-accent">{it.symbol}</TD>
                     <TD className="text-[13px]">{it.name || "—"}</TD>
                     <TD className="text-right font-num">
-                      {it.last == null ? "—" : Number(it.last).toFixed(2)}
+                      {/* PIT snapshot (price_at_predict) or legacy card snapshot (last) */}
+                      {it.price_at_predict != null
+                        ? Number(it.price_at_predict).toFixed(2)
+                        : it.last == null
+                          ? "—"
+                          : Number(it.last).toFixed(2)}
                     </TD>
                     <TD className="text-right font-num">
-                      {it.support_ma5 == null ? "—" : Number(it.support_ma5).toFixed(2)}
+                      {/* PIT snapshot (support_5d) or legacy card snapshot (support_ma5) */}
+                      {it.support_5d != null
+                        ? Number(it.support_5d).toFixed(2)
+                        : it.support_ma5 == null
+                          ? "—"
+                          : Number(it.support_ma5).toFixed(2)}
                     </TD>
                     <TD className="text-right font-num">
                       {it.score == null ? "—" : Number(it.score).toFixed(3)}
                     </TD>
                     <TD className="text-[12px] text-muted">
-                      {(it.contributions || [])
-                        .slice(0, 3)
-                        .map((c: any) => `${c.name}(${Number(c.contrib).toFixed(2)})`)
-                        .join(" · ") || "—"}
+                      {formatFactorTop3((it.contributions || it.top_factors || []).slice(0, 3))}
                     </TD>
                   </TR>
                 ))}
