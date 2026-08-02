@@ -14,6 +14,7 @@ from sqlalchemy.exc import ProgrammingError
 from server.memory import card_review as rev
 from server.research.composite import PRED_KIND, _to_a_code, next_trading_day, prediction_confidence
 from server.research.pit_snapshot import price_at_predict_pit, support_5d_pit
+from server.research.settlement_coverage import stock_daily_coverage
 from server.storage.db import get_session_factory
 from server.storage.models import AgentPrediction, StockDaily
 
@@ -96,6 +97,7 @@ async def persist_agent_predictions(result: dict[str, Any]) -> dict[str, Any]:
     target_s = str(result.get("target_date") or "")
     target_d = date.fromisoformat(target_s[:10]) if target_s else next_trading_day(pred_date)
     mean_icir = result.get("mean_abs_icir")
+    regime = str(result.get("regime") or "bull")
     long_items = list(result.get("long") or [])
     short_items = list(result.get("short") or [])
 
@@ -123,6 +125,7 @@ async def persist_agent_predictions(result: dict[str, Any]) -> dict[str, Any]:
                 "symbol": code,
                 "name": it.get("name"),
                 "direction": side,
+                "regime": regime,
                 "horizon": 1,
                 "source": PRED_SOURCE,
                 "confidence": conf,
@@ -176,8 +179,11 @@ async def persist_agent_predictions(result: dict[str, Any]) -> dict[str, Any]:
                 if existing.confidence is None and row.get("confidence") is not None:
                     existing.confidence = row["confidence"]
                     changed = True
-                if not existing.rationale and row.get("rationale"):
+                if existing.rationale is None and row.get("rationale"):
                     existing.rationale = row["rationale"]
+                    changed = True
+                if existing.regime is None and row.get("regime"):
+                    existing.regime = row["regime"]
                     changed = True
                 meta = dict(existing.meta or {})
                 for k, v in (row.get("meta") or {}).items():
@@ -192,7 +198,74 @@ async def persist_agent_predictions(result: dict[str, Any]) -> dict[str, Any]:
     return {"saved": len(rows), "upserted": upserted}
 
 
+async def _eod_close_exact(db: Any, symbol: str, trade_date: date) -> tuple[date | None, float | None]:
+    row = (
+        await db.execute(
+            select(StockDaily)
+            .where(
+                StockDaily.symbol == symbol,
+                StockDaily.trade_date == trade_date,
+                StockDaily.close.is_not(None),
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if row is None or row.close is None:
+        return None, None
+    return row.trade_date, float(row.close)
+
+
+async def _eod_close_fallback(
+    db: Any,
+    symbol: str,
+    on_or_before: date,
+    *,
+    after_date: date,
+) -> tuple[date | None, float | None]:
+    """Suspended stock: nearest close on or before target, strictly after predict_date."""
+    row = (
+        await db.execute(
+            select(StockDaily)
+            .where(
+                StockDaily.symbol == symbol,
+                StockDaily.trade_date <= on_or_before,
+                StockDaily.trade_date > after_date,
+                StockDaily.close.is_not(None),
+            )
+            .order_by(StockDaily.trade_date.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if row is None or row.close is None:
+        return None, None
+    return row.trade_date, float(row.close)
+
+
+async def _resolve_settle_price(
+    db: Any,
+    symbol: str,
+    target_date: date,
+    predict_date: date,
+    *,
+    archive_ok: bool,
+) -> tuple[date | None, float | None, str | None]:
+    """Return (price_date, price, settle_fallback_date_iso)."""
+    if not archive_ok:
+        return None, None, None
+    px_date, px = await _eod_close_exact(db, symbol, target_date)
+    if px is not None and px > 0:
+        return px_date, px, None
+    fb_date, fb_px = await _eod_close_fallback(db, symbol, target_date, after_date=predict_date)
+    if fb_px is not None and fb_px > 0 and fb_date is not None:
+        return fb_date, fb_px, fb_date.isoformat()
+    return None, None, None
+
+
 async def _eod_close(db: Any, symbol: str, on_or_before: date) -> tuple[date | None, float | None]:
+    """Legacy helper — exact day or last close on/before (tests)."""
+    px_date, px = await _eod_close_exact(db, symbol, on_or_before)
+    if px is not None:
+        return px_date, px
     row = (
         await db.execute(
             select(StockDaily)
@@ -210,35 +283,72 @@ async def _eod_close(db: Any, symbol: str, on_or_before: date) -> tuple[date | N
     return row.trade_date, float(row.close)
 
 
-async def _settle_row(db: Any, row: AgentPrediction, *, as_of: date) -> bool:
+async def _settle_row(
+    db: Any,
+    row: AgentPrediction,
+    *,
+    as_of: date,
+    deferred_dates: dict[str, str],
+    coverage_cache: dict[str, dict[str, Any]],
+) -> bool:
     changed = False
     baseline = row.price_at_predict
     if baseline is None or baseline <= 0:
         return False
     view = _view_for_direction(str(row.direction or "long"))
     pred_d = row.predict_date
+    meta = dict(row.meta or {})
+
+    async def _archive_ok(d: date) -> bool:
+        key = d.isoformat()
+        if key in deferred_dates:
+            return False
+        if key not in coverage_cache:
+            coverage_cache[key] = await stock_daily_coverage(db, d)
+        cov = coverage_cache[key]
+        if not cov.get("ok"):
+            deferred_dates[key] = "deferred_archive_pending"
+            return False
+        return True
 
     t1_date = row.target_date or next_trading_day(pred_d)
     if row.ret_t1 is None and t1_date <= as_of:
-        _, rp = await _eod_close(db, row.symbol, t1_date)
+        archive_ok = await _archive_ok(t1_date)
+        px_date, rp, fb_iso = await _resolve_settle_price(
+            db, row.symbol, t1_date, pred_d, archive_ok=archive_ok
+        )
         if rp is not None and rp > 0:
             ret = (rp - baseline) / baseline
             _, hit, _ = rev.judge_t1_direction(view, ret)
             row.ret_t1 = round(ret, 6)
             row.hit_t1 = hit
+            if fb_iso:
+                meta["settle_fallback_date_t1"] = fb_iso
+                meta["settle_price_date_t1"] = fb_iso
+            elif px_date:
+                meta["settle_price_date_t1"] = px_date.isoformat()
             changed = True
 
     t5_date = _nth_trading_day_after(pred_d, 5)
     if t5_date and row.ret_t5 is None and t5_date <= as_of:
-        _, rp5 = await _eod_close(db, row.symbol, t5_date)
+        archive_ok = await _archive_ok(t5_date)
+        px_date, rp5, fb_iso = await _resolve_settle_price(
+            db, row.symbol, t5_date, pred_d, archive_ok=archive_ok
+        )
         if rp5 is not None and rp5 > 0:
             ret5 = (rp5 - baseline) / baseline
             _, hit5, _ = rev.judge_verdict(view, ret5)
             row.ret_t5 = round(ret5, 6)
             row.hit_t5 = hit5
+            if fb_iso:
+                meta["settle_fallback_date_t5"] = fb_iso
+                meta["settle_price_date_t5"] = fb_iso
+            elif px_date:
+                meta["settle_price_date_t5"] = px_date.isoformat()
             changed = True
 
     if changed:
+        row.meta = meta
         row.settled_at = datetime.now(timezone.utc)
     return changed
 
@@ -281,6 +391,8 @@ async def settle_predictions(*, as_of: date | None = None, limit: int = 2000) ->
     skipped = 0
     skipped_symbols: list[str] = []
     warnings: list[str] = []
+    deferred_dates: dict[str, str] = {}
+    coverage_cache: dict[str, dict[str, Any]] = {}
 
     async with factory() as db:
         rows = (
@@ -298,7 +410,13 @@ async def settle_predictions(*, as_of: date | None = None, limit: int = 2000) ->
                 skipped_symbols.append(label)
                 warnings.append(f"{label}: no baseline price")
                 continue
-            if await _settle_row(db, row, as_of=today):
+            if await _settle_row(
+                db,
+                row,
+                as_of=today,
+                deferred_dates=deferred_dates,
+                coverage_cache=coverage_cache,
+            ):
                 settled += 1
         await db.commit()
 
@@ -308,12 +426,20 @@ async def settle_predictions(*, as_of: date | None = None, limit: int = 2000) ->
             skipped,
             ", ".join(skipped_symbols[:10]),
         )
+    if deferred_dates:
+        logger.warning(
+            "settle_predictions deferred %d trade date(s) pending archive: %s",
+            len(deferred_dates),
+            ", ".join(sorted(deferred_dates.keys())[:10]),
+        )
 
     return {
         "ok": True,
         "settled": settled,
         "skipped_no_baseline": skipped,
         "skipped_symbols": skipped_symbols[:50],
+        "deferred_archive_pending": deferred_dates,
+        "coverage": {k: v for k, v in list(coverage_cache.items())[:20]},
         "warnings": warnings[:20],
         "as_of": today.isoformat(),
     }
@@ -361,6 +487,51 @@ async def backfill_missing_baselines(*, dry_run: bool = False) -> dict[str, Any]
     }
 
 
+async def reset_polluted_settlements(*, dry_run: bool = True) -> dict[str, Any]:
+    """Clear bogus zero-return settlements (archive-before-target contamination)."""
+    factory = get_session_factory()
+    affected: list[str] = []
+    by_predict_date: dict[str, int] = {}
+    async with factory() as db:
+        rows = (await db.execute(select(AgentPrediction))).scalars().all()
+        for row in rows:
+            if row.ret_t1 is None:
+                continue
+            if abs(float(row.ret_t1)) >= 1e-12:
+                continue
+            if row.hit_t1 is True:
+                continue
+            polluted = True
+            label = f"{row.symbol}@{row.predict_date}"
+            affected.append(label)
+            key = row.predict_date.isoformat()
+            by_predict_date[key] = by_predict_date.get(key, 0) + 1
+            if not dry_run:
+                meta = dict(row.meta or {})
+                row.ret_t1 = None
+                row.hit_t1 = None
+                row.ret_t5 = None
+                row.hit_t5 = None
+                row.settled_at = None
+                for k in (
+                    "settle_price_date_t1",
+                    "settle_fallback_date_t1",
+                    "settle_price_date_t5",
+                    "settle_fallback_date_t5",
+                ):
+                    meta.pop(k, None)
+                row.meta = meta
+        if not dry_run:
+            await db.commit()
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "affected_rows": len(affected),
+        "by_predict_date": dict(sorted(by_predict_date.items())),
+        "affected_sample": affected[:50],
+    }
+
+
 def prediction_row_brief(row: AgentPrediction) -> dict[str, Any]:
     direction = str(row.direction or "long")
     meta = dict(row.meta or {})
@@ -375,6 +546,7 @@ def prediction_row_brief(row: AgentPrediction) -> dict[str, Any]:
         "symbol": row.symbol,
         "name": row.name,
         "direction": direction,
+        "regime": row.regime,
         "side": direction,
         "view": _view_for_direction(direction),
         "horizon": row.horizon,

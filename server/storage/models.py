@@ -1013,6 +1013,7 @@ class AgentPrediction(Base):
     symbol: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
     name: Mapped[str | None] = mapped_column(String(64), nullable=True)
     direction: Mapped[str] = mapped_column(String(16), nullable=False, default="long")
+    regime: Mapped[str | None] = mapped_column(String(8), nullable=True)
     horizon: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     source: Mapped[str] = mapped_column(String(64), nullable=False, default="composite")
     confidence: Mapped[float | None] = mapped_column(Float, nullable=True)

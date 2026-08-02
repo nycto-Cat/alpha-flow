@@ -417,8 +417,11 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
         <div>
           <h2 className="text-[15px] font-semibold text-ink">预测战绩</h2>
           <p className="mt-1 text-[12px] text-muted">
-            近30日方向命中率 · 每日预测IC（Spearman）· Top20 vs 沪深300 累计超额 · 模型预测仅供参考
+            近30日方向命中率（agent_predictions 已结算 T+1）· 每日预测 IC · 累计超额
           </p>
+          {stats?.methodology ? (
+            <p className="mt-1 max-w-3xl text-[11px] text-muted">{stats.methodology}</p>
+          ) : null}
         </div>
         <Button variant="secondary" size="sm" disabled={running} onClick={() => void runNow()}>
           {running ? "生成中…" : "立即生成 T+1"}
@@ -430,8 +433,8 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
           <p className="text-ink">{diagMessage || "战绩暂无数据点，请先补齐收盘数据并运行卡片回检。"}</p>
           {diag ? (
             <p className="mt-2 font-num text-[11px]">
-              pred_cards={diag.pred_cards ?? 0} · judged={diag.judged ?? 0} · no_price=
-              {diag.no_price ?? 0} · unreviewed={diag.unreviewed ?? 0}
+              source={diag.source ?? "agent_predictions"} · rows={diag.pred_rows ?? diag.pred_cards ?? 0} ·
+              judged={diag.judged ?? 0} · pending={diag.pending_settle ?? diag.unreviewed ?? 0}
               {diag.bench_missing ? " · bench_missing" : ""}
             </p>
           ) : null}
@@ -463,6 +466,29 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
           <p className="text-[11px] text-muted">目标日 {latest?.target_date || "—"} · {latest?.count || 0} 只</p>
         </article>
       </div>
+
+      {stats?.by_direction || stats?.by_regime ? (
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {(
+            [
+              ["看多", stats?.by_direction?.long],
+              ["看空", stats?.by_direction?.short],
+              ["bull", stats?.by_regime?.bull],
+              ["bear", stats?.by_regime?.bear],
+            ] as const
+          ).map(([label, block]) => (
+            <article key={label} className="rounded-[8px] border border-line bg-panel px-4 py-3">
+              <p className="text-[11px] text-muted">{label} 命中率</p>
+              <p className="font-num mt-1 text-[20px] text-ink">
+                {block?.hit_rate == null ? "—" : `${(Number(block.hit_rate) * 100).toFixed(0)}%`}
+              </p>
+              <p className="text-[11px] text-muted">
+                {block?.hits ?? 0}/{block?.reviewed ?? 0}
+              </p>
+            </article>
+          ))}
+        </div>
+      ) : null}
 
       <div className="grid gap-4 lg:grid-cols-3">
         <Card>

@@ -8,7 +8,7 @@ from typing import Any
 
 from sqlalchemy import func, select
 
-from server.research.composite import PRED_KIND, spearman_ic
+from server.research.composite import PRED_KIND, next_trading_day, spearman_ic
 from server.storage.db import get_session_factory
 from server.storage.models import AnalysisCard, StockDaily
 
@@ -422,7 +422,162 @@ def compute_prediction_diag(
 
 
 async def prediction_stats(*, days: int = 30) -> dict[str, Any]:
-    """Near-term scoreboard for Research「预测战绩」panel."""
+    """Scoreboard from ``agent_predictions`` only (settled T+1 sample, PIT discipline)."""
+    from server.storage.models import AgentPrediction
+
+    days = max(5, min(int(days), 120))
+    cutoff = date.today() - timedelta(days=days * 2)
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(AgentPrediction)
+                .where(AgentPrediction.predict_date >= cutoff)
+                .order_by(AgentPrediction.predict_date.asc())
+            )
+        ).scalars().all()
+
+        hs300_rows = int(
+            (
+                await db.execute(
+                    select(func.count())
+                    .select_from(StockDaily)
+                    .where(StockDaily.symbol == "000300", StockDaily.close.is_not(None))
+                )
+            ).scalar_one()
+            or 0
+        )
+        probe_end = date.today()
+        probe_start = probe_end - timedelta(days=14)
+        bench_probe = await _hs300_ret(db, probe_start, probe_end)
+        bench_probe_ok = bench_probe is not None
+
+        by_day: dict[str, list[AgentPrediction]] = {}
+        for r in rows:
+            by_day.setdefault(r.predict_date.isoformat(), []).append(r)
+
+        daily: list[dict[str, Any]] = []
+        hit_curve: list[dict[str, Any]] = []
+        excess_curve: list[dict[str, Any]] = []
+        cum_excess = 0.0
+
+        for day in sorted(by_day.keys())[-days:]:
+            group = by_day[day]
+            reviewed = [c for c in group if c.hit_t1 in (True, False)]
+            hits = sum(1 for c in reviewed if c.hit_t1 is True)
+            hit_rate = (hits / len(reviewed)) if reviewed else None
+
+            scores_ic = [float(c.score) for c in reviewed if c.score is not None and c.ret_t1 is not None]
+            rets_ic = [float(c.ret_t1) for c in reviewed if c.score is not None and c.ret_t1 is not None]
+            pic = spearman_ic(scores_ic, rets_ic) if len(scores_ic) >= 5 else None
+
+            longs = [
+                c
+                for c in group
+                if c.direction == "long" and c.ret_t1 is not None
+            ]
+            basket = None
+            bench = None
+            day_excess = None
+            if longs:
+                basket = float(sum(float(c.ret_t1) for c in longs) / len(longs))
+                pred_d = date.fromisoformat(day)
+                tgt = longs[0].target_date or next_trading_day(pred_d)
+                bench = await _hs300_ret(db, pred_d, tgt)
+                if basket is not None and bench is not None:
+                    day_excess = basket - bench
+                    cum_excess += day_excess
+
+            daily.append(
+                {
+                    "prediction_date": day,
+                    "n": len(group),
+                    "reviewed": len(reviewed),
+                    "hits": hits,
+                    "hit_rate": round(hit_rate, 4) if hit_rate is not None else None,
+                    "prediction_ic": round(pic, 4) if pic is not None else None,
+                    "basket_ret": round(basket, 6) if basket is not None else None,
+                    "bench_ret": round(bench, 6) if bench is not None else None,
+                    "excess": round(day_excess, 6) if day_excess is not None else None,
+                }
+            )
+            if hit_rate is not None:
+                hit_curve.append({"date": day, "hit_rate": round(hit_rate, 4)})
+            if day_excess is not None:
+                excess_curve.append(
+                    {"date": day, "cum_excess": round(cum_excess, 6), "excess": round(day_excess, 6)}
+                )
+
+        all_reviewed = [c for c in rows if c.hit_t1 in (True, False)]
+        overall_hits = sum(1 for c in all_reviewed if c.hit_t1 is True)
+        overall_rate = (overall_hits / len(all_reviewed)) if all_reviewed else None
+
+        def _rate(subset: list[AgentPrediction]) -> dict[str, Any]:
+            judged = [c for c in subset if c.hit_t1 in (True, False)]
+            h = sum(1 for c in judged if c.hit_t1 is True)
+            r = (h / len(judged)) if judged else None
+            return {"reviewed": len(judged), "hits": h, "hit_rate": round(r, 4) if r is not None else None}
+
+        by_direction = {
+            "long": _rate([c for c in rows if c.direction == "long"]),
+            "short": _rate([c for c in rows if c.direction == "short"]),
+        }
+        by_regime = {
+            "bull": _rate([c for c in rows if (c.regime or "bull") == "bull"]),
+            "bear": _rate([c for c in rows if c.regime == "bear"]),
+        }
+
+        pending = sum(1 for c in rows if c.hit_t1 is None and c.ret_t1 is None)
+        mean_icir = None
+        for c in rows:
+            m = (c.meta or {}).get("mean_abs_icir")
+            if m is not None:
+                mean_icir = float(m)
+                break
+
+        diag = {
+            "source": "agent_predictions",
+            "pred_rows": len(rows),
+            "judged": len(all_reviewed),
+            "pending_settle": pending,
+            "bench_missing": (hs300_rows < 60) or (not bench_probe_ok),
+            "hs300_rows": hs300_rows,
+        }
+        if len(all_reviewed) == 0 and pending > 0:
+            diag["message"] = f"{len(rows)} 条预测中 {pending} 条待结算（T+1 归档完成后自动回检）。"
+        elif len(all_reviewed) == 0:
+            diag["message"] = "窗口内无已结算预测样本。"
+        elif diag["bench_missing"]:
+            diag["message"] = "沪深300 基准日线不足，累计超额曲线暂不可用。"
+        else:
+            diag["message"] = None
+
+    return {
+        "days": days,
+        "source": "agent_predictions",
+        "methodology": (
+            "命中率 = agent_predictions 已结算 T+1（hit_t1 非空）样本；"
+            "中性带阈值 0（看多 ret>0 命中）；按 predict_date 聚合；"
+            "分方向/分 regime 见 by_direction / by_regime。"
+        ),
+        "overall_hit_rate": round(overall_rate, 4) if overall_rate is not None else None,
+        "overall_hits": overall_hits,
+        "overall_reviewed": len(all_reviewed),
+        "by_direction": by_direction,
+        "by_regime": by_regime,
+        "mean_abs_icir": mean_icir,
+        "daily": daily,
+        "hit_curve": hit_curve,
+        "ic_bars": [{"date": d["prediction_date"], "prediction_ic": d["prediction_ic"]} for d in daily],
+        "excess_curve": excess_curve,
+        "diag": diag,
+        "disclaimer": "多因子模型输出；模型预测仅供参考，不构成投资建议。",
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+async def _prediction_stats_legacy_cards(*, days: int = 30) -> dict[str, Any]:
+    """Legacy analysis_cards scoreboard (deprecated for UI)."""
     days = max(5, min(int(days), 120))
     cutoff = date.today() - timedelta(days=days * 2)  # calendar buffer
     factory = get_session_factory()

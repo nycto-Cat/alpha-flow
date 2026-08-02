@@ -535,6 +535,19 @@ def rank_by_composite(
     else:
         score_day = date.fromisoformat(date_s[:10]) if date_s else expected_qlib_coverage_date()
     weight_as_of = as_of if as_of is not None else score_day
+
+    from server.config import get_settings
+    from server.research.prediction_regime import prediction_regime_asof
+
+    regime, regime_meta = prediction_regime_asof(score_day)
+    settings = get_settings()
+    if regime == "bear":
+        eff_top_n = max(1, min(int(settings.pred_short_regime_long_n), 50))
+        eff_bottom_n = max(1, min(int(settings.pred_short_regime_short_n), 50))
+    else:
+        eff_top_n = max(1, min(int(top_n), 50))
+        eff_bottom_n = max(1, min(int(bottom_n), 50))
+
     fresh, reason, cov_last = assert_qlib_fresh_for_prediction(as_of=score_day)
     if not fresh:
         return {
@@ -608,8 +621,8 @@ def rank_by_composite(
     )
 
     ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
-    long_n = max(1, min(int(top_n), 50))
-    short_n = max(1, min(int(bottom_n), 50))
+    long_n = eff_top_n
+    short_n = eff_bottom_n
     long_items = []
     for i, (sym, sc) in enumerate(ranked[:long_n], 1):
         long_items.append(
@@ -669,6 +682,10 @@ def rank_by_composite(
         "factors_dropped": dropped,
         "mean_abs_icir": round(mean_icir, 6),
         "weight_source": "learned" if n_learned else "fallback_icir",
+        "regime": regime,
+        "regime_meta": regime_meta,
+        "long_n": long_n,
+        "short_n": short_n,
         "long": long_items,
         "short": short_items,
         "icir_lookback_hint": ICIR_LOOKBACK_HINT,

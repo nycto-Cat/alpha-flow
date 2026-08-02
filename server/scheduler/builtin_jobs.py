@@ -651,6 +651,19 @@ async def job_close_snapshot(job_id: str, **_kw: Any) -> dict[str, Any]:
         f"今日收盘快照 {n} 只（归档 stock_daily 个股 {archived} 行"
         f" + 指数 {archived_idx} 行，估值转存 {valuation_n} 行，交易日 {td}）"
     )
+    settle_note = ""
+    try:
+        from server.research.agent_predictions import settle_predictions
+
+        settle = await settle_predictions()
+        settle_note = (
+            f"；预测结算 {int(settle.get('settled') or 0)} 条"
+            f"（延期 {len(settle.get('deferred_archive_pending') or {})} 日）"
+        )
+    except Exception as settle_exc:  # noqa: BLE001
+        logger.warning("post-archive settle_predictions failed: %s", settle_exc)
+        settle_note = f"；预测结算跳过（{settle_exc}）"
+    body += settle_note
     return await publish_proactive(
         job_id=job_id,
         title="收盘快照",
@@ -1211,10 +1224,10 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
     {
         "id": "builtin_settle_predictions",
         "name": "预测战绩结算",
-        "cron": "15 18 * * *",
+        "cron": "10 16 * * mon-fri",
         "role_id": "risk_officer",
         "handler": "settle_predictions",
-        "prompt": "agent_predictions T+1/T+5 回检收益结算",
+        "prompt": "agent_predictions T+1/T+5 回检（归档覆盖率≥80%后结算；不足则延期）",
         "push_mode": "timeline_only",
     },
     {

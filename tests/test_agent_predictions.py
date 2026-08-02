@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 import unittest.mock
+from contextlib import contextmanager
 from datetime import date
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -97,6 +98,20 @@ class PitDisciplineTests(unittest.TestCase):
 
 
 class SettleTests(unittest.IsolatedAsyncioTestCase):
+    @contextmanager
+    def _settle_mocks(self, t1_date: date, price: float, *, fb: str | None = None):
+        with (
+            patch(
+                "server.research.agent_predictions.stock_daily_coverage",
+                new=AsyncMock(return_value={"ok": True, "ratio": 0.9, "trade_date": t1_date.isoformat()}),
+            ),
+            patch(
+                "server.research.agent_predictions._resolve_settle_price",
+                new=AsyncMock(return_value=(t1_date, price, fb)),
+            ),
+        ):
+            yield
+
     async def test_settle_row_writes_ret_t1(self) -> None:
         from server.research.agent_predictions import _settle_row
 
@@ -108,16 +123,66 @@ class SettleTests(unittest.IsolatedAsyncioTestCase):
         row.price_at_predict = 100.0
         row.ret_t1 = None
         row.ret_t5 = None
+        row.meta = {}
 
         db = MagicMock()
-        with patch(
-            "server.research.agent_predictions._eod_close",
-            new=AsyncMock(return_value=(date(2026, 7, 2), 102.0)),
-        ):
-            changed = await _settle_row(db, row, as_of=date(2026, 7, 5))
+        cov: dict[str, dict] = {}
+        deferred: dict[str, str] = {}
+        with self._settle_mocks(date(2026, 7, 2), 102.0):
+            changed = await _settle_row(
+                db,
+                row,
+                as_of=date(2026, 7, 5),
+                deferred_dates=deferred,
+                coverage_cache=cov,
+            )
         self.assertTrue(changed)
         self.assertAlmostEqual(float(row.ret_t1), 0.02)
         self.assertTrue(row.hit_t1)
+
+    async def test_settle_defers_when_archive_not_ready(self) -> None:
+        from server.research.agent_predictions import _settle_row
+
+        row = MagicMock()
+        row.symbol = "600519"
+        row.predict_date = date(2026, 7, 31)
+        row.target_date = date(2026, 8, 3)
+        row.direction = "long"
+        row.price_at_predict = 100.0
+        row.ret_t1 = None
+        row.ret_t5 = None
+        row.meta = {}
+
+        db = MagicMock()
+        deferred: dict[str, str] = {}
+        cov: dict[str, dict] = {}
+        with patch(
+            "server.research.agent_predictions.stock_daily_coverage",
+            new=AsyncMock(return_value={"ok": False, "ratio": 0.1, "trade_date": "2026-08-03"}),
+        ):
+            changed = await _settle_row(
+                db,
+                row,
+                as_of=date(2026, 8, 3),
+                deferred_dates=deferred,
+                coverage_cache=cov,
+            )
+        self.assertFalse(changed)
+        self.assertIn("2026-08-03", deferred)
+
+    async def test_settle_fallback_requires_price_after_predict_date(self) -> None:
+        from server.research.agent_predictions import _eod_close_fallback
+
+        db = MagicMock()
+        row_obj = MagicMock()
+        row_obj.trade_date = date(2026, 7, 30)
+        row_obj.close = 99.0
+        mock_result = MagicMock()
+        mock_result.scalar_one_or_none.return_value = row_obj
+        db.execute = AsyncMock(return_value=mock_result)
+        td, px = await _eod_close_fallback(db, "600519", date(2026, 8, 3), after_date=date(2026, 7, 31))
+        self.assertEqual(td, date(2026, 7, 30))
+        self.assertEqual(px, 99.0)
 
     async def test_settle_row_idempotent_when_ret_t1_set(self) -> None:
         from server.research.agent_predictions import _settle_row
@@ -131,13 +196,19 @@ class SettleTests(unittest.IsolatedAsyncioTestCase):
         row.ret_t1 = 0.02
         row.hit_t1 = True
         row.ret_t5 = None
+        row.meta = {}
 
         db = MagicMock()
-        with patch(
-            "server.research.agent_predictions._eod_close",
-            new=AsyncMock(return_value=(date(2026, 7, 8), 98.0)),
-        ):
-            changed = await _settle_row(db, row, as_of=date(2026, 7, 10))
+        cov: dict[str, dict] = {}
+        deferred: dict[str, str] = {}
+        with self._settle_mocks(date(2026, 7, 8), 98.0):
+            changed = await _settle_row(
+                db,
+                row,
+                as_of=date(2026, 7, 10),
+                deferred_dates=deferred,
+                coverage_cache=cov,
+            )
         self.assertTrue(changed)
         self.assertIsNotNone(row.ret_t5)
 

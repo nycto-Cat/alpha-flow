@@ -106,6 +106,10 @@ class Settings(BaseSettings):
     consult_enabled: bool = Field(default=True, alias="CONSULT_ENABLED")
     consult_top_n: int = Field(default=10, alias="CONSULT_TOP_N")
 
+    # Composite prediction book sizing in bear regime (index < MA20)
+    pred_short_regime_long_n: int = Field(default=10, alias="PRED_SHORT_REGIME_LONG_N")
+    pred_short_regime_short_n: int = Field(default=20, alias="PRED_SHORT_REGIME_SHORT_N")
+
     # Plugin placeholders
     qlib_data_dir: str = Field(default="", alias="QLIB_DATA_DIR")
 
