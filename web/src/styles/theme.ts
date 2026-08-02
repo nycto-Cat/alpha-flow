@@ -1,17 +1,10 @@
 /**
- * Theme presets — 6 dark + 4 light financial terminal variants.
+ * Theme presets — 2 dark + 2 light eye-care variants.
  */
 
-export const DARK_THEME_IDS = [
-  "gold",
-  "velvet",
-  "evergreen",
-  "ember",
-  "nord",
-  "tokyo",
-] as const;
+export const DARK_THEME_IDS = ["ink", "pine"] as const;
 
-export const LIGHT_THEME_IDS = ["daybreak", "mist", "glacier", "peach"] as const;
+export const LIGHT_THEME_IDS = ["paper", "celadon"] as const;
 
 export const THEME_IDS = [...DARK_THEME_IDS, ...LIGHT_THEME_IDS] as const;
 export type ThemeId = (typeof THEME_IDS)[number];
@@ -20,9 +13,19 @@ export const THEME_STORAGE_KEY = "alphaflow.theme";
 
 /** Legacy id → current id (localStorage migration). */
 const LEGACY_MAP: Record<string, ThemeId> = {
-  moss: "evergreen",
-  slate: "velvet",
-  umber: "ember",
+  gold: "ink",
+  velvet: "ink",
+  ember: "ink",
+  nord: "pine",
+  tokyo: "pine",
+  evergreen: "pine",
+  moss: "pine",
+  slate: "ink",
+  umber: "ink",
+  daybreak: "paper",
+  peach: "paper",
+  mist: "celadon",
+  glacier: "celadon",
 };
 
 export type ThemePreset = {
@@ -36,75 +39,33 @@ export type ThemePreset = {
 };
 
 export const THEME_PRESETS: Record<ThemeId, ThemePreset> = {
-  gold: {
-    label: "暗金 Espresso Ivory",
-    description: "浓缩咖啡黑 · 象牙强调",
+  ink: {
+    label: "暖墨 Warm Ink",
+    description: "暖灰深色 · 柔沙强调 · 护眼主选",
     scheme: "dark",
-    swatch: "#E1DCC9",
-    palette: ["#0B0805", "#1F150C", "#2B1D11", "#E1DCC9"],
+    swatch: "#C8B08A",
+    palette: ["#1B1917", "#232019", "#2B2823", "#C8B08A"],
   },
-  velvet: {
-    label: "靛海 Indigo Teal",
-    description: "深靛蓝 · 青碧强调",
+  pine: {
+    label: "松烟 Pine Smoke",
+    description: "松绿深色 · 灰绿强调",
     scheme: "dark",
-    swatch: "#36ADA3",
-    palette: ["#121358", "#1A1C66", "#232F72", "#36ADA3"],
+    swatch: "#93AC9B",
+    palette: ["#171C1A", "#1F2623", "#283029", "#93AC9B"],
   },
-  evergreen: {
-    label: "苍岭 Moss",
-    description: "苔原深绿 · 橄榄绿强调",
-    scheme: "dark",
-    swatch: "#8BAE66",
-    palette: ["#1B211A", "#232B21", "#2C3629", "#8BAE66"],
-  },
-  ember: {
-    label: "赤陶 Ember",
-    description: "深陶棕 · 暖橙强调",
-    scheme: "dark",
-    swatch: "#E77B49",
-    palette: ["#1F0D0A", "#2B1410", "#3A1C15", "#E77B49"],
-  },
-  nord: {
-    label: "极光薄荷 Mint Aurora",
-    description: "深青黑 · 薄荷强调",
-    scheme: "dark",
-    swatch: "#B0E4CC",
-    palette: ["#091413", "#0F1D1A", "#162723", "#B0E4CC"],
-  },
-  tokyo: {
-    label: "岩夜 Taupe Night",
-    description: "深夜蓝 · 灰褐强调",
-    scheme: "dark",
-    swatch: "#CAAA98",
-    palette: ["#202940", "#28304A", "#333B57", "#CAAA98"],
-  },
-  daybreak: {
-    label: "杏光 Apricot",
-    description: "暖杏浅色 · 杏橙强调",
+  paper: {
+    label: "暖纸 Warm Paper",
+    description: "米白暖纸 · 哑金强调 · 护眼主选",
     scheme: "light",
-    swatch: "#DB8956",
-    palette: ["#FBF6EC", "#FFFFFF", "#F6EBD9", "#DB8956"],
+    swatch: "#A08B5F",
+    palette: ["#F4F0E6", "#FBF8F0", "#EAE4D5", "#A08B5F"],
   },
-  mist: {
-    label: "苔径 Sage",
-    description: "米灰浅色 · 苔绿强调",
+  celadon: {
+    label: "青瓷 Celadon",
+    description: "青灰浅色 · 黛绿强调",
     scheme: "light",
-    swatch: "#778873",
-    palette: ["#F7F4EC", "#FFFFFF", "#EDE8DB", "#778873"],
-  },
-  glacier: {
-    label: "浅滩 Shoal",
-    description: "冰蓝浅色 · 海蓝强调",
-    scheme: "light",
-    swatch: "#5E8FB8",
-    palette: ["#F4F8FA", "#FFFFFF", "#E9F1F5", "#5E8FB8"],
-  },
-  peach: {
-    label: "樱雾 Blossom",
-    description: "樱粉浅色 · 雾紫强调",
-    scheme: "light",
-    swatch: "#A687C9",
-    palette: ["#FAF4F0", "#FFFFFF", "#F5E9E6", "#A687C9"],
+    swatch: "#6E8F7D",
+    palette: ["#F0F3F0", "#F8FAF8", "#E4EAE4", "#6E8F7D"],
   },
 };
 
@@ -131,7 +92,7 @@ export function getStoredTheme(): ThemeId {
   } catch {
     /* ignore */
   }
-  return "gold";
+  return "ink";
 }
 
 export function applyTheme(theme: ThemeId): void {

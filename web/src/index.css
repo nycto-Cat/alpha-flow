@@ -1,7 +1,7 @@
 @import "tailwindcss";
 
 /*
- * AlphaFlow design tokens — 6 dark + 4 light via html[data-theme]
+ * AlphaFlow design tokens — 2 dark + 2 light eye-care via html[data-theme]
  * 涨跌红绿 / warn / info / fresh / stale 全主题固定语义色，不随主题漂移。
  */
 
@@ -21,15 +21,15 @@
   --sidebar-collapsed: 64px;
   --topbar-height: 56px;
 
-  /* Defaults = gold */
-  --color-base: #0b0805;
-  --color-panel: #1f150c;
-  --color-elevated: #2b1d11;
-  --color-line: #3e2c1a;
-  --color-ink: #efe9dc;
-  --color-muted: #9c8c76;
-  --color-accent: #e1dcc9;
-  --color-accent-dim: #7a6f57;
+  /* Defaults = ink */
+  --color-base: #1b1917;
+  --color-panel: #232019;
+  --color-elevated: #2b2823;
+  --color-line: #38332b;
+  --color-ink: #dcd6c9;
+  --color-muted: #8f8676;
+  --color-accent: #c8b08a;
+  --color-accent-dim: #7a6b52;
   /* Fixed financial semantics */
   --color-up: #c2453a;
   --color-down: #3e7a5e;
@@ -55,136 +55,70 @@
   --table-hover: color-mix(in srgb, var(--color-elevated) 70%, transparent);
 }
 
-/* ── 1. gold 暗金 Espresso Ivory（colorhunt #000000 #1F150C #412D15 #E1DCC9） ── */
+/* ── 1. ink 暖墨（深色·默认） ── */
 :root,
-html[data-theme="gold"] {
+html[data-theme="ink"],
+html[data-theme="gold"],
+html[data-theme="velvet"],
+html[data-theme="ember"],
+html[data-theme="slate"],
+html[data-theme="umber"] {
   color-scheme: dark;
-  --color-base: #0b0805;
-  --color-panel: #1f150c;
-  --color-elevated: #2b1d11;
-  --color-line: #3e2c1a;
-  --color-ink: #efe9dc;
-  --color-muted: #9c8c76;
-  --color-accent: #e1dcc9;
-  --color-accent-dim: #7a6f57;
+  --color-base: #1b1917;
+  --color-panel: #232019;
+  --color-elevated: #2b2823;
+  --color-line: #38332b;
+  --color-ink: #dcd6c9;
+  --color-muted: #8f8676;
+  --color-accent: #c8b08a;
+  --color-accent-dim: #7a6b52;
 }
 
-/* ── 2. velvet 靛海 Indigo Teal（colorhunt #121358 #232F72 #2F578A #36ADA3） ── */
-html[data-theme="velvet"] {
-  color-scheme: dark;
-  --color-base: #121358;
-  --color-panel: #1a1c66;
-  --color-elevated: #232f72;
-  --color-line: #30397e;
-  --color-ink: #e3e6f8;
-  --color-muted: #8d93c4;
-  --color-accent: #36ada3;
-  --color-accent-dim: #2a7a72;
-}
-
-/* ── 3. evergreen 苍岭 Moss（兼容旧 moss；colorhunt #1B211A #628141 #8BAE66 #EBD5AB） ── */
+/* ── 2. pine 松烟（深色） ── */
+html[data-theme="pine"],
+html[data-theme="nord"],
+html[data-theme="tokyo"],
 html[data-theme="evergreen"],
 html[data-theme="moss"] {
   color-scheme: dark;
-  --color-base: #1b211a;
-  --color-panel: #232b21;
-  --color-elevated: #2c3629;
-  --color-line: #3a4736;
-  --color-ink: #e6eae0;
-  --color-muted: #8e9a88;
-  --color-accent: #8bae66;
-  --color-accent-dim: #5a7345;
+  --color-base: #171c1a;
+  --color-panel: #1f2623;
+  --color-elevated: #283029;
+  --color-line: #35403a;
+  --color-ink: #d7deda;
+  --color-muted: #86948c;
+  --color-accent: #93ac9b;
+  --color-accent-dim: #5a7263;
 }
 
-/* ── 4. ember 赤陶 Ember（colorhunt #60241E #95271D #B34A44 #E77B49） ── */
-html[data-theme="ember"] {
-  color-scheme: dark;
-  --color-base: #1f0d0a;
-  --color-panel: #2b1410;
-  --color-elevated: #3a1c15;
-  --color-line: #4e2820;
-  --color-ink: #f3e4d9;
-  --color-muted: #ac9184;
-  --color-accent: #e77b49;
-  --color-accent-dim: #9a4e2e;
-}
-
-/* ── 5. nord 极光薄荷 Mint Aurora（colorhunt #091413 #285A48 #408A71 #B0E4CC） ── */
-html[data-theme="nord"] {
-  color-scheme: dark;
-  --color-base: #091413;
-  --color-panel: #0f1d1a;
-  --color-elevated: #162723;
-  --color-line: #203530;
-  --color-ink: #e2ede8;
-  --color-muted: #7e968e;
-  --color-accent: #b0e4cc;
-  --color-accent-dim: #408a71;
-}
-
-/* ── 6. tokyo 岩夜 Taupe Night（colorhunt #202940 #4B4038 #9A8678 #CAAA98） ── */
-html[data-theme="tokyo"] {
-  color-scheme: dark;
-  --color-base: #202940;
-  --color-panel: #28304a;
-  --color-elevated: #333b57;
-  --color-line: #3e4662;
-  --color-ink: #e9e4dd;
-  --color-muted: #98918a;
-  --color-accent: #caaa98;
-  --color-accent-dim: #8a7360;
-}
-
-/* ── 7. daybreak 杏光 Apricot（colorhunt #FFBE91 #FFDDB0 #FFFCE1 #CFEBFF） ── */
-html[data-theme="daybreak"] {
-  color-scheme: light;
-  --color-base: #fbf6ec;
-  --color-panel: #ffffff;
-  --color-elevated: #f6ebd9;
-  --color-line: #e4d7c0;
-  --color-ink: #2e2820;
-  --color-muted: #7d7466;
-  --color-accent: #db8956;
-  --color-accent-dim: #b06b3e;
-}
-
-/* ── 8. mist 苔径 Sage（colorhunt #FDF6ED #DCCFC0 #A1BC98 #778873） ── */
-html[data-theme="mist"] {
-  color-scheme: light;
-  --color-base: #f7f4ec;
-  --color-panel: #ffffff;
-  --color-elevated: #ede8db;
-  --color-line: #d8d0be;
-  --color-ink: #29322c;
-  --color-muted: #6f7d71;
-  --color-accent: #778873;
-  --color-accent-dim: #5a6b56;
-}
-
-/* ── 9. glacier 浅滩 Shoal（colorhunt #F9E8A2 #B4E1EB #95BDD7 #78A4CB） ── */
-html[data-theme="glacier"] {
-  color-scheme: light;
-  --color-base: #f4f8fa;
-  --color-panel: #ffffff;
-  --color-elevated: #e9f1f5;
-  --color-line: #d2dee5;
-  --color-ink: #22303c;
-  --color-muted: #6a7c8c;
-  --color-accent: #5e8fb8;
-  --color-accent-dim: #47719a;
-}
-
-/* ── 10. peach 樱雾 Blossom（colorhunt #FBEFE5 #FFE2E2 #F5CBCB #C5B3D3） ── */
+/* ── 3. paper 暖纸（浅色） ── */
+html[data-theme="paper"],
+html[data-theme="daybreak"],
 html[data-theme="peach"] {
   color-scheme: light;
-  --color-base: #faf4f0;
-  --color-panel: #ffffff;
-  --color-elevated: #f5e9e6;
-  --color-line: #e6d4cf;
-  --color-ink: #33262b;
-  --color-muted: #8c7378;
-  --color-accent: #a687c9;
-  --color-accent-dim: #8666a8;
+  --color-base: #f4f0e6;
+  --color-panel: #fbf8f0;
+  --color-elevated: #eae4d5;
+  --color-line: #d9d1be;
+  --color-ink: #3a352c;
+  --color-muted: #7e7663;
+  --color-accent: #a08b5f;
+  --color-accent-dim: #7d6c47;
+}
+
+/* ── 4. celadon 青瓷（浅色） ── */
+html[data-theme="celadon"],
+html[data-theme="mist"],
+html[data-theme="glacier"] {
+  color-scheme: light;
+  --color-base: #f0f3f0;
+  --color-panel: #f8faf8;
+  --color-elevated: #e4eae4;
+  --color-line: #d0dad0;
+  --color-ink: #2f3833;
+  --color-muted: #6e7e74;
+  --color-accent: #6e8f7d;
+  --color-accent-dim: #52705f;
 }
 
 /* Light scheme: slightly stronger muted text for badges / banners */

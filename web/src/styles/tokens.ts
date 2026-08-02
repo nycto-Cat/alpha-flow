@@ -22,11 +22,11 @@ export type DesignTokens = {
 };
 
 const FALLBACK: DesignTokens = {
-  bg: { base: "#0B0805", panel: "#1F150C", elevated: "#2B1D11" },
-  border: { line: "#3E2C1A" },
-  text: { primary: "#EFE9DC", muted: "#9C8C76" },
-  accent: "#E1DCC9",
-  accentDim: "#7A6F57",
+  bg: { base: "#1B1917", panel: "#232019", elevated: "#2B2823" },
+  border: { line: "#38332B" },
+  text: { primary: "#DCD6C9", muted: "#8F8676" },
+  accent: "#C8B08A",
+  accentDim: "#7A6B52",
   up: "#C2453A",
   down: "#3E7A5E",
   warn: "#C98A2D",
@@ -72,7 +72,7 @@ export function getTokens(): DesignTokens {
 /** Live-updating tokens for React (re-reads on theme change). */
 export function useThemeTokens(): { tokens: DesignTokens; themeId: ThemeId } {
   const [themeId, setThemeId] = useState<ThemeId>(() =>
-    typeof document !== "undefined" ? getStoredTheme() : "gold",
+    typeof document !== "undefined" ? getStoredTheme() : "ink",
   );
   const [tokens, setTokens] = useState<DesignTokens>(getTokens);
 

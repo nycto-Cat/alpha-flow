@@ -676,7 +676,7 @@ export function SettingsPage() {
           <Badge tone="muted">10 套</Badge>
         </div>
         <p className="text-[13px] text-muted">
-          6 深色 + 4 浅色。涨跌红绿全主题固定；切换后图表立即跟随。
+          2 深色 + 2 浅色 · 护眼柔和。涨跌红绿全主题固定；切换后图表立即跟随。
         </p>
 
         <div className="flex items-center gap-2 pt-1">
@@ -742,7 +742,7 @@ export function SettingsPage() {
           模型密钥、插件环境变量等请通过服务端 <code className="text-accent">.env</code> 与「插件」页管理。
         </p>
         <div className="border-t border-line px-4 py-3">
-          <Button variant="secondary" size="sm" onClick={() => selectTheme("gold")}>
+          <Button variant="secondary" size="sm" onClick={() => selectTheme("ink")}>
             恢复默认主题
           </Button>
         </div>
