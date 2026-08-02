@@ -64,6 +64,9 @@ async def append_run_log(
     status: str,
     message: str = "",
     detail: dict[str, Any] | None = None,
+    attempt: int = 1,
+    failure_class: str | None = None,
+    scheduled_retry_at: datetime | None = None,
 ) -> None:
     factory = get_session_factory()
     async with factory() as db:
@@ -74,6 +77,9 @@ async def append_run_log(
                 status=status,
                 message=message[:4000],
                 detail=dict(detail or {}),
+                attempt=int(attempt),
+                failure_class=failure_class,
+                scheduled_retry_at=scheduled_retry_at,
             )
         )
         job = await db.get(ScheduledJob, job_id)

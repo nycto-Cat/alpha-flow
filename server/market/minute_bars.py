@@ -504,17 +504,76 @@ async def ingest_symbol_day_tx(
     }
 
 
+async def probe_minute_bars_ready(
+    *,
+    trade_date: date,
+    universe: str = "all",
+    sample_size: int = 5,
+    min_bars: int = 40,
+) -> dict[str, Any]:
+    """Probe whether intraday minute bars are available for trade_date (monitor check)."""
+    import random
+
+    symbols = await list_universe_symbols()
+    if not symbols:
+        return {
+            "ready": False,
+            "trade_date": trade_date.isoformat(),
+            "message": "empty universe",
+            "sample_size": 0,
+        }
+    n = min(max(1, sample_size), len(symbols))
+    sample = symbols if len(symbols) <= n else random.sample(symbols, n)
+    hits: list[dict[str, Any]] = []
+    for sym in sample:
+        try:
+            bars, src = await asyncio.to_thread(fetch_minute_bars_daily, sym, "5")
+            day_bars = _filter_bars_on_date(bars, trade_date)
+            hits.append(
+                {
+                    "symbol": sym,
+                    "bars": len(day_bars),
+                    "source": src,
+                    "ok": len(day_bars) >= min_bars,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            hits.append({"symbol": sym, "bars": 0, "error": str(exc), "ok": False})
+    ok_n = sum(1 for h in hits if h.get("ok"))
+    ready = ok_n >= max(1, (n + 1) // 2)
+    first_ready_at = datetime.now(CN_TZ).isoformat() if ready else None
+    return {
+        "ready": ready,
+        "trade_date": trade_date.isoformat(),
+        "universe": universe,
+        "sample_size": n,
+        "min_bars": min_bars,
+        "hits": hits,
+        "ok_samples": ok_n,
+        "first_ready_at": first_ready_at,
+        "message": "minute bars ready" if ready else f"only {ok_n}/{n} samples ready",
+    }
+
+
 async def run_minute_bars_job(
     *,
     trade_date: date | None = None,
     periods: tuple[str, ...] = ("5", "30"),
     limit: int | None = None,
+    monitor_id: str | None = None,
+    resume_from: int = 0,
+    commit_every: int | None = None,
 ) -> dict[str, Any]:
-    """Full-market daily ingest from Tencent (5m + 30m)."""
+    """Full-market daily ingest from Tencent (5m + 30m) with segmented commit + resume."""
+    from server.config import get_settings
     from server.market.capital_flow import resolve_trade_date
 
+    settings = get_settings()
+    ce = max(1, int(commit_every or settings.replay_commit_every))
     td = await resolve_trade_date(trade_date)
-    # Monthly retention for 5m on the 1st
+    t0 = time.perf_counter()
+    ready_at: str | None = None
+
     retained = 0
     if datetime.now(CN_TZ).day == 1:
         retained = await cleanup_old_5m_bars()
@@ -523,25 +582,38 @@ async def run_minute_bars_job(
     if limit is not None:
         symbols = symbols[: max(0, int(limit))]
     total = len(symbols)
+    start_idx = max(0, int(resume_from))
     ok = 0
     fail = 0
     written = 0
     tx_fail = 0
-    for i, sym in enumerate(symbols, 1):
+    for i, sym in enumerate(symbols[start_idx:], start_idx + 1):
         try:
             res = await ingest_symbol_day_tx(sym, trade_date=td, periods=periods)
             written += int(res.get("written") or 0)
             ok += 1
-            if res.get("errors"):
-                # partial
-                pass
+            if ready_at is None and int(res.get("written") or 0) > 0:
+                ready_at = datetime.now(CN_TZ).isoformat()
         except Exception as exc:  # noqa: BLE001
             fail += 1
             tx_fail += 1
             if fail <= 8:
                 logger.warning("minute_bars fail %s: %s", sym, exc)
-        if i % 200 == 0:
+        if i % 200 == 0 or i % ce == 0:
             sched_log.info("minute_bars progress %d/%d ok=%d fail=%d", i, total, ok, fail)
+        if monitor_id and (i % ce == 0 or i == total):
+            from server.scheduler.monitors import update_monitor_progress
+
+            await update_monitor_progress(
+                monitor_id,
+                {
+                    "resume_from": i,
+                    "ingest_ok": ok,
+                    "ingest_fail": fail,
+                    "written": written,
+                    "trade_date": td.isoformat(),
+                },
+            )
 
     if tx_fail == 0:
         await record_source_ok(SOURCE_TX, note=f"day={td} ok={ok}/{total}")
@@ -549,6 +621,16 @@ async def run_minute_bars_job(
         await record_source_fail(SOURCE_TX, error=f"day={td} fail={fail}/{total}")
 
     coverage = (ok / total) if total else 0.0
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    sched_log.info(
+        "minute_bars complete td=%s ready_at=%s done_at=%s elapsed_ms=%s ok=%d/%d",
+        td.isoformat(),
+        ready_at,
+        datetime.now(CN_TZ).isoformat(),
+        elapsed_ms,
+        ok,
+        total,
+    )
     return {
         "trade_date": td.isoformat(),
         "universe": total,
@@ -558,6 +640,10 @@ async def run_minute_bars_job(
         "coverage": round(coverage, 4),
         "periods": list(periods),
         "retained_5m_deleted": retained,
+        "resume_from": start_idx,
+        "data_ready_at": ready_at,
+        "ingest_completed_at": datetime.now(CN_TZ).isoformat(),
+        "elapsed_ms": elapsed_ms,
     }
 
 

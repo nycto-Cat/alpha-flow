@@ -252,9 +252,58 @@ class JobRunLog(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     message: Mapped[str] = mapped_column(Text, nullable=False, default="")
     detail: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    scheduled_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    failure_class: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+class Monitor(Base):
+    """Delayed wake / readiness polling (P1-7)."""
+
+    __tablename__ = "monitors"
+    __table_args__ = (Index("ix_monitors_status_next_check", "status", "next_check_at"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    check_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    params: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    next_check_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    check_interval_sec: Mapped[int] = mapped_column(Integer, nullable=False, default=300)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=24)
+    timeout_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    recovery_policy: Mapped[str] = mapped_column(String(32), nullable=False, default="create_recovery_issue")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    on_success_action: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    last_result: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_by: Mapped[str] = mapped_column(String(64), nullable=False, default="system")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class RecoveryIssue(Base):
+    """Visible recovery task for persistent / escalated failures (P1-6)."""
+
+    __tablename__ = "recovery_issues"
+    __table_args__ = (Index("ix_recovery_issues_status_created", "status", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source_task: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_handler: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    error_summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    suggested_action: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="open")
+    failure_class: Mapped[str] = mapped_column(String(32), nullable=False, default="unknown")
+    escalated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class ProactiveMessage(Base):

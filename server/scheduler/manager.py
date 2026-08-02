@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -10,6 +11,7 @@ from zoneinfo import ZoneInfo
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from sqlalchemy import select
 
 from server.config import Settings, get_settings
@@ -79,8 +81,25 @@ async def start_scheduler(settings: Settings | None = None) -> AsyncIOScheduler 
     await ensure_builtins(settings)
     await reconcile_jobs(settings)
     sched.resume()
+    sched.add_job(
+        _monitor_poll_tick,
+        trigger=IntervalTrigger(minutes=1),
+        id="alphaflow_monitor_poll",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
     logger.info("APScheduler started tz=%s", settings.timezone)
     return sched
+
+
+async def _monitor_poll_tick() -> None:
+    try:
+        from server.scheduler.monitors import poll_scheduler_ticks
+
+        await poll_scheduler_ticks()
+    except Exception:  # noqa: BLE001
+        logger.exception("monitor/retry poll tick failed")
 
 
 async def stop_scheduler() -> None:
@@ -179,19 +198,23 @@ def _upsert_aps_job(sched: AsyncIOScheduler, row: ScheduledJob, timezone: str) -
 async def execute_job(job_id: str, **kwargs: Any) -> dict[str, Any]:
     from fastapi.encoders import jsonable_encoder
 
+    recovery_retry = bool(kwargs.pop("_recovery_retry", False))
+    recovery_state: dict[str, Any] = dict(kwargs.pop("_recovery_state", None) or {})
+    attempt = int(recovery_state.get("attempt") or 1) if recovery_retry else 1
+
     factory = get_session_factory()
     async with factory() as db:
         row = await db.get(ScheduledJob, job_id)
         if row is None:
-            await append_run_log(job_id, status="error", message="job definition not found")
+            await append_run_log(job_id, status="error", message="job definition not found", attempt=attempt)
             return {"ok": False, "error": "not found"}
         handler_name = row.handler
         prompt = row.prompt
         role_id = row.role_id
         enabled = row.enabled
 
-    if not enabled:
-        await append_run_log(job_id, status="skipped", message="job disabled")
+    if not enabled and not recovery_retry:
+        await append_run_log(job_id, status="skipped", message="job disabled", attempt=attempt)
         return {"ok": False, "skipped": True, "job_id": job_id, "status": "skipped"}
 
     settings = get_settings()
@@ -200,18 +223,17 @@ async def execute_job(job_id: str, **kwargs: Any) -> dict[str, Any]:
 
         if handler_name in YIELD_ON_REPLAY_HANDLERS and await replay_is_running():
             msg = "skipped: signal replay running (SCHED_YIELD_ON_REPLAY)"
-            sched_log.info("job %s %s", job_id, msg)
-            await append_run_log(job_id, status="skipped", message=msg)
+            logger.info("job %s %s", job_id, msg)
+            await append_run_log(job_id, status="skipped", message=msg, attempt=attempt)
             return {"ok": False, "skipped": True, "job_id": job_id, "status": "skipped", "reason": msg}
 
-    await append_run_log(job_id, status="running", message="手动/调度触发执行中")
+    await append_run_log(job_id, status="running", message="手动/调度触发执行中", attempt=attempt)
 
     handler = HANDLERS.get(handler_name) or HANDLERS["custom"]
     try:
         result = await handler(job_id, prompt=prompt, role_id=role_id, **kwargs)
         if not isinstance(result, dict):
             result = {"ok": True, "result": result}
-        # Drop bulky nested payloads that often break JSON encoding (numpy, etc.)
         slim = {
             k: v
             for k, v in result.items()
@@ -219,11 +241,61 @@ async def execute_job(job_id: str, **kwargs: Any) -> dict[str, Any]:
         }
         slim["job_id"] = job_id
         slim.setdefault("ok", True)
+
+        if result.get("skipped"):
+            from server.scheduler.recovery import clear_job_recovery
+
+            await clear_job_recovery(job_id)
+            return jsonable_encoder(slim)
+
+        if result.get("ok") is False or result.get("error"):
+            err_msg = str(result.get("error") or result.get("message") or "job failed")
+            from server.scheduler.recovery import clear_job_recovery, process_job_failure
+
+            recovery_out = await process_job_failure(
+                job_id,
+                handler_name,
+                err_msg,
+            )
+            slim["recovery"] = recovery_out
+            await append_run_log(
+                job_id,
+                status="error",
+                message=err_msg[:4000],
+                detail={**slim, "recovery": recovery_out},
+                attempt=attempt,
+                failure_class=recovery_out.get("failure_class"),
+                scheduled_retry_at=(
+                    datetime.fromisoformat(recovery_out["scheduled_retry_at"].replace("Z", "+00:00"))
+                    if recovery_out.get("scheduled_retry_at")
+                    else None
+                ),
+            )
+            return jsonable_encoder(slim)
+
+        from server.scheduler.recovery import clear_job_recovery
+
+        await clear_job_recovery(job_id)
         return jsonable_encoder(slim)
     except Exception as exc:  # noqa: BLE001
         logger.exception("job %s failed", job_id)
-        await append_run_log(job_id, status="error", message=str(exc))
-        return {"ok": False, "error": str(exc), "job_id": job_id, "status": "error"}
+        from server.scheduler.recovery import process_job_failure
+
+        recovery_out = await process_job_failure(job_id, handler_name, str(exc), exc=exc)
+        await append_run_log(
+            job_id,
+            status="error",
+            message=str(exc),
+            detail={"recovery": recovery_out},
+            attempt=attempt,
+            failure_class=recovery_out.get("failure_class"),
+            scheduled_retry_at=(
+                datetime.fromisoformat(recovery_out["scheduled_retry_at"].replace("Z", "+00:00"))
+                if recovery_out.get("scheduled_retry_at")
+                else None
+            ),
+        )
+        return {"ok": False, "error": str(exc), "job_id": job_id, "status": "error", "recovery": recovery_out}
 
 
 async def list_jobs() -> list[dict[str, Any]]:
@@ -383,6 +455,11 @@ async def list_logs(job_id: str | None = None, *, limit: int = 50) -> list[dict[
                 "status": r.status,
                 "message": r.message,
                 "detail": r.detail,
+                "attempt": getattr(r, "attempt", 1),
+                "failure_class": getattr(r, "failure_class", None),
+                "scheduled_retry_at": (
+                    r.scheduled_retry_at.isoformat() if getattr(r, "scheduled_retry_at", None) else None
+                ),
                 "created_at": r.created_at.isoformat() if r.created_at else None,
             }
             for r in rows

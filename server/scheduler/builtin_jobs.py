@@ -911,12 +911,60 @@ async def job_capital_flow(job_id: str, **_kw: Any) -> dict[str, Any]:
     return {**pub, **result, "divergence": div_payload}
 
 
+async def job_minute_bars_watch(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """15:00 创建 minute_bars_ready monitor，数据源就绪后触发落库（替代固定 15:40）。"""
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+
+    from server.market.capital_flow import resolve_trade_date
+    from server.scheduler.monitors import create_monitor
+
+    td = await resolve_trade_date(None)
+    cn = datetime.now(ZoneInfo("Asia/Shanghai"))
+    timeout_local = cn.replace(hour=20, minute=0, second=0, microsecond=0)
+    timeout_at = timeout_local.astimezone(timezone.utc)
+
+    mon = await create_monitor(
+        name=f"minute_bars_{td.isoformat()}",
+        check_type="minute_bars_ready",
+        params={"trade_date": td.isoformat(), "universe": "all", "sample_size": 5, "min_bars": 40},
+        check_interval_sec=300,
+        max_attempts=24,
+        timeout_at=timeout_at,
+        recovery_policy="create_recovery_issue",
+        on_success_action={
+            "type": "run_handler",
+            "handler": "minute_bars",
+            "job_id": "builtin_minute_bars_ingest",
+        },
+        dedupe_key=f"minute_bars:{td.isoformat()}",
+        created_by=job_id,
+    )
+    await append_run_log(
+        job_id,
+        status="ok",
+        message=f"monitor created {mon.get('id')} for {td.isoformat()}",
+        detail={"monitor": mon},
+    )
+    return {"ok": True, "monitor": mon, "trade_date": td.isoformat()}
+
+
 async def job_minute_bars(job_id: str, **_kw: Any) -> dict[str, Any]:
-    """15:40 全市场分钟线落库：当日 5m + 30m（腾讯主源，东财降级）。"""
+    """全市场分钟线落库：当日 5m + 30m（腾讯主源，东财降级）；支持 monitor 断点续传。"""
     from server.market import minute_bars as mb
 
+    monitor_id = _kw.get("monitor_id")
+    monitor_params = _kw.get("monitor_params") or {}
+    resume_from = int(_kw.get("resume_from") or monitor_params.get("resume_from") or 0)
+    if monitor_id and not resume_from:
+        from server.scheduler.monitors import get_monitor
+
+        mon = await get_monitor(str(monitor_id))
+        if mon:
+            resume_from = int((mon.get("last_result") or {}).get("resume_from") or 0)
+
     try:
-        result = await mb.run_minute_bars_job()
+        result = await mb.run_minute_bars_job(monitor_id=monitor_id, resume_from=resume_from)
     except Exception as exc:  # noqa: BLE001
         err = f"{type(exc).__name__}: {exc}"
         await append_run_log(job_id, status="error", message=err[:4000], detail={"error": err})
@@ -1164,6 +1212,7 @@ HANDLERS: dict[str, Any] = {
     "close_snapshot": job_close_snapshot,
     "capital_flow": job_capital_flow,
     "minute_bars": job_minute_bars,
+    "minute_bars_watch": job_minute_bars_watch,
     "supply_chain_extract": job_supply_chain_extract,
     "data_reconcile": job_data_reconcile,
     "valuation_backfill": job_valuation_backfill,
@@ -1347,11 +1396,11 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
     },
     {
         "id": "builtin_minute_bars",
-        "name": "分钟线落库",
-        "cron": "40 15 * * mon-fri",
+        "name": "分钟线就绪监测",
+        "cron": "0 15 * * mon-fri",
         "role_id": "data_analyst",
-        "handler": "minute_bars",
-        "prompt": "全市场当日 5/30 分钟线 upsert（腾讯主源，东财降级）；月初清理 5m 超 6 个月",
+        "handler": "minute_bars_watch",
+        "prompt": "收盘后创建 minute_bars_ready monitor（300s 轮询，20:00 超时）；就绪即触发落库",
         "push_mode": "job_session",
     },
     {

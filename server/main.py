@@ -22,6 +22,7 @@ from server.api.plugins import router as plugins_router
 from server.api.research import router as research_router
 from server.api.settings import router as settings_router
 from server.api.system import router as system_router
+from server.api.monitors import router as monitors_router
 from server.api.stocks import router as stocks_router
 from server.api.classification import router as classification_router
 from server.api.capital import router as capital_router
@@ -114,6 +115,7 @@ app.include_router(plugins_router)
 app.include_router(research_router)
 app.include_router(settings_router)
 app.include_router(system_router)
+app.include_router(monitors_router)
 app.include_router(classification_router)
 app.include_router(capital_router)
 app.include_router(supply_chain_router)

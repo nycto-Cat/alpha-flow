@@ -81,6 +81,8 @@ export function JobsPage() {
   const [drawer, setDrawer] = useState(false);
   const [editing, setEditing] = useState<JobItem | null>(null);
   const [form, setForm] = useState<FormState>(emptyForm);
+  const [monitors, setMonitors] = useState<any[]>([]);
+  const [recoveryIssues, setRecoveryIssues] = useState<any[]>([]);
 
   const load = useCallback(async () => {
     const res = await fetch("/api/jobs");
@@ -89,9 +91,32 @@ export function JobsPage() {
     setItems(data.items || []);
   }, []);
 
+  const loadMonitors = useCallback(async () => {
+    const res = await fetch("/api/monitors?limit=30");
+    if (res.ok) {
+      const data = await res.json();
+      setMonitors(data.items || []);
+    }
+  }, []);
+
+  const loadRecovery = useCallback(async () => {
+    const res = await fetch("/api/recovery-issues?status=open");
+    if (res.ok) {
+      const data = await res.json();
+      setRecoveryIssues(data.items || []);
+    }
+  }, []);
+
   useEffect(() => {
     void load().catch((e: Error) => setError(e.message));
-  }, [load]);
+    void loadMonitors();
+    void loadRecovery();
+    const t = window.setInterval(() => {
+      void loadMonitors();
+      void loadRecovery();
+    }, 60_000);
+    return () => window.clearInterval(t);
+  }, [load, loadMonitors, loadRecovery]);
 
   const toggle = async (job: JobItem) => {
     const res = await fetch(`/api/jobs/${job.id}/enable`, {
@@ -217,6 +242,113 @@ export function JobsPage() {
         <Banner tone="up">
           <span>{error}</span>
         </Banner>
+      ) : null}
+
+      {recoveryIssues.length > 0 ? (
+        <div className="rounded-[8px] border border-warn/40 bg-warn/5 p-4 space-y-3">
+          <h2 className="text-[13px] font-semibold text-ink">恢复中心</h2>
+          <p className="text-[12px] text-muted">open 状态的 recovery_issues — 持久/升级失败需人工处理</p>
+          <Table>
+            <THead>
+              <TR>
+                <TH>来源任务</TH>
+                <TH>分类</TH>
+                <TH>错误摘要</TH>
+                <TH>时间</TH>
+                <TH>操作</TH>
+              </TR>
+            </THead>
+            <TBody>
+              {recoveryIssues.map((iss) => (
+                <TR key={iss.id}>
+                  <TD className="text-[12px]">{iss.source_task}</TD>
+                  <TD>
+                    <Badge tone={iss.escalated ? "up" : "warn"}>
+                      {iss.failure_class}
+                      {iss.escalated ? " ↑" : ""}
+                    </Badge>
+                  </TD>
+                  <TD className="max-w-[280px] truncate text-[12px]" title={iss.error_summary}>
+                    {iss.error_summary}
+                  </TD>
+                  <TD className="text-[12px] text-muted">
+                    {iss.created_at ? formatCnDateTime(iss.created_at) : "—"}
+                  </TD>
+                  <TD>
+                    <div className="flex gap-2">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() =>
+                          void fetch(`/api/recovery-issues/${iss.id}/retry`, { method: "POST" })
+                            .then(() => loadRecovery())
+                            .catch((e: Error) => setError(e.message))
+                        }
+                      >
+                        立即重试
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          void fetch(`/api/recovery-issues/${iss.id}/done`, { method: "POST" })
+                            .then(() => loadRecovery())
+                            .catch((e: Error) => setError(e.message))
+                        }
+                      >
+                        标记 done
+                      </Button>
+                    </div>
+                  </TD>
+                </TR>
+              ))}
+            </TBody>
+          </Table>
+        </div>
+      ) : null}
+
+      {monitors.length > 0 ? (
+        <div className="rounded-[8px] border border-line bg-panel p-4 space-y-3">
+          <h2 className="text-[13px] font-semibold text-ink">Monitor 监测</h2>
+          <Table>
+            <THead>
+              <TR>
+                <TH>名称</TH>
+                <TH>类型</TH>
+                <TH>状态</TH>
+                <TH>次数</TH>
+                <TH>下次检查</TH>
+              </TR>
+            </THead>
+            <TBody>
+              {monitors.slice(0, 15).map((m) => (
+                <TR key={m.id}>
+                  <TD className="text-[12px]">{m.name}</TD>
+                  <TD className="text-[12px] text-muted">{m.check_type}</TD>
+                  <TD>
+                    <Badge
+                      tone={
+                        m.status === "done"
+                          ? "fresh"
+                          : m.status === "active"
+                            ? "info"
+                            : "warn"
+                      }
+                    >
+                      {m.status}
+                    </Badge>
+                  </TD>
+                  <TD className="font-num text-[12px]">
+                    {m.attempts}/{m.max_attempts}
+                  </TD>
+                  <TD className="text-[12px] text-muted">
+                    {m.next_check_at ? formatCnDateTime(m.next_check_at) : "—"}
+                  </TD>
+                </TR>
+              ))}
+            </TBody>
+          </Table>
+        </div>
       ) : null}
 
       <div className="rounded-[8px] border border-line bg-panel">
