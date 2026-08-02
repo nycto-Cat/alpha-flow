@@ -507,28 +507,15 @@ def _operator_catalog_text() -> str:
 
 
 def _parse_json_array(text: str) -> list[Any]:
-    raw = (text or "").strip()
-    if raw.startswith("```"):
-        lines = raw.splitlines()
-        if lines:
-            lines = lines[1:]
-        if lines and lines[-1].strip().startswith("```"):
-            lines = lines[:-1]
-        raw = "\n".join(lines).strip()
-        if raw.lower().startswith("json"):
-            raw = raw[4:].strip()
-    start = raw.find("[")
-    end = raw.rfind("]")
-    if start < 0 or end < 0 or end <= start:
-        # single object → wrap
-        obj_s = raw.find("{")
-        obj_e = raw.rfind("}")
-        if obj_s >= 0 and obj_e > obj_s:
-            one = json.loads(raw[obj_s : obj_e + 1])
-            return [one] if isinstance(one, dict) else []
-        return []
-    data = json.loads(raw[start : end + 1])
-    return data if isinstance(data, list) else []
+    """Deprecated — use llm_json + FactorCandidateList. Kept for legacy tests only."""
+    from server.core.llm_json_parse import decode_json_payload
+
+    payload = decode_json_payload(text)
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        return [payload]
+    return []
 
 
 def _normalize_llm_item(item: Any, *, default_family: str) -> dict[str, Any] | None:
@@ -679,7 +666,8 @@ def _build_mining_messages(
         + "\n".join(top_lines)
         + "\n\n输出要求：只输出 JSON 数组，元素形如\n"
         '{"expression":"Mean($close,10)/$close","family":"ma",'
-        '"hypothesis":"短期均线相对位置刻画动量均值回归，对拥挤交易有预测力"}\n'
+        '"hypothesis":"短期均线相对位置刻画动量均值回归，对拥挤交易有预测力",'
+        '"fields_used":["$close"]}\n'
         "每个候选必须附可读的经济学假设（hypothesis）；不要 markdown。"
     )
     if rewrite_payload:
@@ -715,29 +703,39 @@ async def _llm_generate_candidates(
     )
     weak = _weak_families(top10, family)
     provider = ModelProvider(get_settings())
-    meta: dict[str, Any] = {"rounds": 0, "rewrites": 0, "raw_errors": []}
+    meta: dict[str, Any] = {"rounds": 0, "rewrites": 0, "raw_errors": [], "parse_skipped": 0}
 
     async def _call(msgs: list[dict[str, str]]) -> list[dict[str, Any]]:
-        text = await provider.complete_text(msgs, temperature=0.4, max_tokens=4096)
-        try:
-            arr = _parse_json_array(text)
-        except (json.JSONDecodeError, TypeError, ValueError) as exc:
-            meta["raw_errors"].append(f"json_parse:{exc}")
-            nudge = list(msgs) + [
-                {
-                    "role": "user",
-                    "content": "上一次不是合法 JSON 数组。请只输出 JSON 数组，不要解释。",
-                }
-            ]
-            text2 = await provider.complete_text(nudge, temperature=0.0, max_tokens=4096)
-            arr = _parse_json_array(text2)
+        from server.core.llm_json import REASON_PARSE_ERROR, llm_json, root_model_items
+        from server.core.llm_schemas import FactorCandidateList
+
+        parsed = await llm_json(
+            msgs,
+            FactorCandidateList,
+            retries=1,
+            context="factor_mining.candidates",
+            temperature=0.4,
+            max_tokens=4096,
+            provider=provider,
+        )
+        if parsed is None:
+            meta["raw_errors"].append(REASON_PARSE_ERROR)
+            return []
         out: list[dict[str, Any]] = []
-        for item in arr:
-            norm = _normalize_llm_item(
-                item, default_family=family if family not in ("all", "*") else "price"
-            )
+        for item in root_model_items(parsed):
+            try:
+                norm = _normalize_llm_item(
+                    item.model_dump(),
+                    default_family=family if family not in ("all", "*") else "price",
+                )
+            except Exception as exc:  # noqa: BLE001
+                meta["parse_skipped"] = int(meta.get("parse_skipped") or 0) + 1
+                meta["raw_errors"].append(f"{REASON_PARSE_ERROR}:{exc}")
+                continue
             if norm:
                 out.append(norm)
+            else:
+                meta["parse_skipped"] = int(meta.get("parse_skipped") or 0) + 1
         return out
 
     messages = _build_mining_messages(

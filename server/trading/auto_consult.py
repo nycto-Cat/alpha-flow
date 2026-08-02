@@ -8,6 +8,8 @@ from typing import Any
 
 from sqlalchemy import select
 
+from server.core.llm_json import REASON_LLM_UNAVAILABLE, REASON_PARSE_ERROR, llm_json
+from server.core.llm_schemas import ExpertConsultOutput, RiskOfficerOutput, StrategyManagerDecision
 from server.core.roles import get_role, load_roles
 from server.market.symbol_sources import normalize_symbol
 from server.storage.db import get_session_factory
@@ -31,6 +33,7 @@ EXPERT_OUTPUT_HINT = """只输出 JSON（不要 markdown）：
       "rating": "bullish|neutral|bearish",
       "score": 0,
       "rationale": "简短依据，引用给定字段",
+      "confidence": 0.8,
       "cites": ["ma5=10.5"]
     }
   ],
@@ -40,10 +43,11 @@ EXPERT_OUTPUT_HINT = """只输出 JSON（不要 markdown）：
 
 RISK_REVIEW_HINT = """只输出 JSON（不要 markdown）：
 {
-  "decision": "pass|veto",
+  "verdict": "approve|veto",
   "reason": "审核结论",
   "flags": ["可选问题标签"]
 }
+verdict=approve 表示可执行；verdict=veto 表示一票否决。
 veto 条件示例：策略与专家意见严重冲突且无说明；买卖理由引用池外字段；明显量纲错误；收益承诺。"""
 
 _FIELD_DISCIPLINE = (
@@ -51,6 +55,10 @@ _FIELD_DISCIPLINE = (
     "引用数值必须原样引用（含小数点与单位），不得换算或放大；"
     "禁止凭记忆补充行业、市值、业务等信息。"
 )
+
+RISK_STATUS_PASS = "risk_officer_pass"
+RISK_STATUS_VETO = "risk_officer_veto"
+RISK_STATUS_UNAVAILABLE = "risk_officer_unavailable"
 
 
 async def _load_symbol_news(symbols: list[str], *, per_symbol: int = 3) -> dict[str, list[dict[str, str]]]:
@@ -196,55 +204,59 @@ def _user_for_role(
     return EXPERT_OUTPUT_HINT
 
 
-def _normalize_expert_result(role_id: str, data: Any) -> dict[str, Any]:
-    if not isinstance(data, dict):
-        return {"role_id": role_id, "opinions": [], "summary": "", "error": "invalid_json"}
-    opinions = data.get("opinions") if isinstance(data.get("opinions"), list) else []
+def _normalize_expert_result(role_id: str, data: ExpertConsultOutput | None) -> dict[str, Any]:
+    if data is None:
+        return {
+            "role_id": role_id,
+            "opinions": [],
+            "summary": "",
+            "absent": True,
+            "error_code": REASON_PARSE_ERROR,
+        }
+    opinions = data.opinions
     clean: list[dict[str, Any]] = []
     for op in opinions:
-        if not isinstance(op, dict):
-            continue
-        sym = normalize_symbol(str(op.get("symbol") or ""))
+        sym = normalize_symbol(str(op.symbol or ""))
         if not sym:
             continue
         clean.append(
             {
                 "symbol": sym,
-                "rating": str(op.get("rating") or "neutral"),
-                "score": op.get("score"),
-                "rationale": str(op.get("rationale") or ""),
-                "cites": list(op.get("cites") or []) if isinstance(op.get("cites"), list) else [],
+                "rating": op.rating,
+                "score": op.score,
+                "rationale": op.rationale,
+                "confidence": op.confidence,
+                "cites": list(op.cites or []),
             }
         )
     return {
         "role_id": role_id,
         "opinions": clean,
-        "summary": str(data.get("summary") or ""),
+        "summary": data.summary,
+        "role_id_declared": data.role_id,
     }
 
 
 async def _call_one_expert(role_id: str, user: str, provider: Any) -> dict[str, Any]:
-    from server.core.model_provider import ModelProviderError
-
     load_roles()
     role = get_role(role_id)
     system = (role.system_prompt or "") + "\n" + _FIELD_DISCIPLINE
-    try:
-        data = await provider.complete_json(
-            [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            temperature=0.1,
-            max_tokens=2048,
-        )
-        return _normalize_expert_result(role_id, data)
-    except ModelProviderError as exc:
-        logger.warning("expert %s failed: %s", role_id, exc)
-        return {"role_id": role_id, "opinions": [], "summary": "", "error": str(exc)}
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("expert %s error: %s", role_id, exc)
-        return {"role_id": role_id, "opinions": [], "summary": "", "error": str(exc)}
+    parsed = await llm_json(
+        [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        ExpertConsultOutput,
+        retries=1,
+        context=f"auto_consult.expert.{role_id}",
+        temperature=0.1,
+        max_tokens=2048,
+        provider=provider,
+    )
+    if parsed is None:
+        logger.warning("expert %s absent: %s", role_id, REASON_PARSE_ERROR)
+        return _normalize_expert_result(role_id, None)
+    return _normalize_expert_result(role_id, parsed)
 
 
 async def run_expert_consult(
@@ -261,7 +273,7 @@ async def run_expert_consult(
     _ = quotes  # reserved for future quote enrichment
     items = _pool_items(candidate_pool)[: max(3, min(10, int(top_n)))]
     if not items:
-        return {"experts": [], "by_symbol": {}, "summaries": {}, "top_n": top_n}
+        return {"experts": [], "by_symbol": {}, "summaries": {}, "top_n": top_n, "absent_roles": []}
 
     symbols = [str(it.get("symbol") or "") for it in items if it.get("symbol")]
     news = await _load_symbol_news(symbols)
@@ -290,6 +302,7 @@ async def run_expert_consult(
     ]
     results = await asyncio.gather(*tasks)
 
+    absent_roles = [str(r.get("role_id") or "") for r in results if r.get("absent")]
     by_symbol: dict[str, dict[str, dict[str, Any]]] = {}
     summaries: dict[str, str] = {}
     for r in results:
@@ -307,6 +320,7 @@ async def run_expert_consult(
         "by_symbol": by_symbol,
         "summaries": summaries,
         "top_n": top_n,
+        "absent_roles": absent_roles,
     }
 
 
@@ -321,6 +335,9 @@ def format_expert_consult_block(consult: dict[str, Any] | None) -> str:
     if not summaries and not by_sym:
         return ""
     lines = ["【专家会诊】"]
+    absent = consult.get("absent_roles") or []
+    if absent:
+        lines.append(f"- 缺席专家（解析失败）: {', '.join(absent)}")
     for rid in EXPERT_ROLE_IDS:
         summary = (consult.get("summaries") or {}).get(rid)
         if summary:
@@ -352,6 +369,46 @@ def consult_meta_light(consult: dict[str, Any] | None) -> dict[str, Any]:
         "expert_count": len(consult.get("experts") or []),
         "symbol_count": len(consult.get("by_symbol") or {}),
         "top_n": consult.get("top_n"),
+        "absent_roles": list(consult.get("absent_roles") or []),
+    }
+
+
+def _risk_review_from_output(data: RiskOfficerOutput | None) -> dict[str, Any]:
+    if data is None:
+        return {
+            "decision": "unavailable",
+            "status": RISK_STATUS_UNAVAILABLE,
+            "verdict": None,
+            "reason": "风控官输出解析失败",
+            "flags": [],
+            "error_code": REASON_PARSE_ERROR,
+        }
+    verdict = data.verdict
+    if verdict == "veto":
+        return {
+            "decision": "veto",
+            "status": RISK_STATUS_VETO,
+            "verdict": verdict,
+            "reason": data.reason,
+            "flags": list(data.flags or []),
+        }
+    return {
+        "decision": "pass",
+        "status": RISK_STATUS_PASS,
+        "verdict": verdict,
+        "reason": data.reason,
+        "flags": list(data.flags or []),
+    }
+
+
+def _risk_unavailable_review(reason: str, *, error_code: str) -> dict[str, Any]:
+    return {
+        "decision": "unavailable",
+        "status": RISK_STATUS_UNAVAILABLE,
+        "verdict": None,
+        "reason": reason,
+        "flags": [],
+        "error_code": error_code,
     }
 
 
@@ -362,8 +419,9 @@ async def review_decision(
     bundle: dict[str, Any],
     progress: dict[str, Any],
     candidate_pool: dict[str, Any],
+    timeout_s: float = 90.0,
 ) -> dict[str, Any]:
-    """Risk officer LLM review; default pass on failure."""
+    """Risk officer LLM review — fail-closed on failure/timeout/parse error."""
     from server.config import get_settings
     from server.core.model_provider import ModelProvider, ModelProviderError
 
@@ -373,43 +431,47 @@ async def review_decision(
 
     acc = bundle.get("account") or {}
     expert_blob = format_expert_consult_block(consult).strip() or "（无专家会诊）"
-    actions = decision.get("actions") or []
     user = (
         f"【目标进度】收益 {progress.get('current_return_pct')}% / 目标 {progress.get('target_return_pct')}%\n"
         f"【账户】现金 {acc.get('cash')} 总资产 {acc.get('total_assets')}\n"
         f"【候选池数量】{candidate_pool.get('count')}\n"
         f"{expert_blob}\n"
         f"【策略经理决策 JSON】\n{decision}\n"
-        "请审核上述决策是否可执行；若存在严重问题输出 veto。"
+        "请审核上述决策是否可执行；若存在严重问题输出 verdict=veto。"
     )
 
     settings = get_settings()
     provider = ModelProvider(settings)
-    try:
-        data = await provider.complete_json(
+
+    async def _run_review() -> dict[str, Any]:
+        parsed = await llm_json(
             [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
+            RiskOfficerOutput,
+            retries=1,
+            context="auto_consult.risk_officer",
             temperature=0.0,
             max_tokens=1024,
+            provider=provider,
         )
-        if not isinstance(data, dict):
-            return {"decision": "pass", "reason": "风控返回非对象，默认放行", "flags": [], "risk_review_error": "invalid_json"}
-        decision_s = str(data.get("decision") or "pass").lower()
-        if decision_s not in {"pass", "veto"}:
-            decision_s = "pass"
-        return {
-            "decision": decision_s,
-            "reason": str(data.get("reason") or ""),
-            "flags": list(data.get("flags") or []) if isinstance(data.get("flags"), list) else [],
-        }
+        return _risk_review_from_output(parsed)
+
+    try:
+        return await asyncio.wait_for(_run_review(), timeout=timeout_s)
+    except asyncio.TimeoutError:
+        logger.warning("risk_officer review timeout (fail-closed)")
+        return _risk_unavailable_review(
+            f"风控官调用超时（>{timeout_s}s）",
+            error_code=REASON_LLM_UNAVAILABLE,
+        )
     except ModelProviderError as exc:
-        logger.warning("risk_officer review failed: %s", exc)
-        return {"decision": "pass", "reason": "", "flags": [], "risk_review_error": str(exc)}
+        logger.warning("risk_officer review failed (fail-closed): %s", exc)
+        return _risk_unavailable_review(str(exc), error_code=REASON_LLM_UNAVAILABLE)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("risk_officer review error: %s", exc)
-        return {"decision": "pass", "reason": "", "flags": [], "risk_review_error": str(exc)}
+        logger.warning("risk_officer review error (fail-closed): %s", exc)
+        return _risk_unavailable_review(str(exc), error_code=REASON_LLM_UNAVAILABLE)
 
 
 def apply_risk_veto(decision: dict[str, Any], review: dict[str, Any]) -> dict[str, Any]:
@@ -431,3 +493,54 @@ def apply_risk_veto(decision: dict[str, Any], review: dict[str, Any]) -> dict[st
     out["summary"] = f"风控否决 — {reason or '见 rationale'}"
     out["risk_review"] = review
     return out
+
+
+def apply_risk_unavailable(decision: dict[str, Any], review: dict[str, Any]) -> dict[str, Any]:
+    """Fail-closed: all hold when risk officer unavailable."""
+    reason = str(review.get("reason") or "风控官不可用").strip()
+    hold_rationale = f"风控官不可用（fail-closed）：{reason}。当日不执行买卖，维持观望。"
+    out = dict(decision)
+    out["actions"] = [
+        {
+            "symbol": "",
+            "side": "hold",
+            "quantity_pct": 0,
+            "rationale": hold_rationale,
+            "pool_override": False,
+        }
+    ]
+    out["summary"] = f"风控不可用 — {reason or '见 rationale'}"
+    out["risk_review"] = review
+    return out
+
+
+def apply_risk_gate(decision: dict[str, Any], review: dict[str, Any]) -> dict[str, Any]:
+    """Apply veto or fail-closed unavailable semantics."""
+    status = str(review.get("status") or "")
+    decision_s = str(review.get("decision") or "").lower()
+    if decision_s == "veto" or status == RISK_STATUS_VETO:
+        return apply_risk_veto(decision, review)
+    if decision_s == "unavailable" or status == RISK_STATUS_UNAVAILABLE:
+        return apply_risk_unavailable(decision, review)
+    out = dict(decision)
+    out["risk_review"] = review
+    return out
+
+
+def risk_review_label(review: dict[str, Any] | None) -> str:
+    """Human-readable risk review status for UI/logs."""
+    if not review:
+        return "未知"
+    status = str(review.get("status") or "")
+    if status == RISK_STATUS_VETO:
+        return "风控 veto"
+    if status == RISK_STATUS_UNAVAILABLE:
+        return "风控不可用"
+    if status == RISK_STATUS_PASS:
+        return "风控通过"
+    decision = str(review.get("decision") or "").lower()
+    if decision == "veto":
+        return "风控 veto"
+    if decision == "unavailable":
+        return "风控不可用"
+    return "风控通过"

@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import unittest
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from server.core.llm_schemas import RiskOfficerOutput, StrategyManagerDecision
+
 from server.trading.auto_consult import (
+    apply_risk_gate,
+    apply_risk_unavailable,
     apply_risk_veto,
     format_expert_consult_block,
-    run_expert_consult,
     review_decision,
+    risk_review_label,
+    run_expert_consult,
+    RISK_STATUS_UNAVAILABLE,
 )
 
 
@@ -96,12 +103,13 @@ class TestRunExpertConsult(unittest.IsolatedAsyncioTestCase):
 
         captured: dict[str, Any] = {}
 
-        async def _fake_complete(messages, **_kw):  # noqa: ANN001
-            captured["messages"] = messages
-            return {"summary": "hold", "actions": [{"symbol": "", "side": "hold", "quantity_pct": 0, "rationale": "观望因专家分歧且目标进度充足，暂不调整仓位结构。"}]}
-
-        provider = MagicMock()
-        provider.complete_json = AsyncMock(side_effect=_fake_complete)
+        async def _fake_llm_json(prompt, schema, **_kw):  # noqa: ANN001
+            captured["schema"] = schema
+            captured["messages"] = prompt
+            return StrategyManagerDecision(
+                summary="hold",
+                actions=[],
+            )
 
         consult = {
             "summaries": {"technical_analyst": "偏强"},
@@ -110,7 +118,7 @@ class TestRunExpertConsult(unittest.IsolatedAsyncioTestCase):
         }
 
         with (
-            patch("server.core.model_provider.ModelProvider", return_value=provider),
+            patch("server.core.llm_json.llm_json", new=AsyncMock(side_effect=_fake_llm_json)),
             patch(
                 "server.research.composite.enrich_prediction_market_fields",
                 return_value={"_coverage": {"total": 0}},
@@ -128,6 +136,7 @@ class TestRunExpertConsult(unittest.IsolatedAsyncioTestCase):
 
         user = captured["messages"][1]["content"]
         system = captured["messages"][0]["content"]
+        self.assertEqual(captured["schema"].__name__, "StrategyManagerDecision")
         self.assertIn("【专家会诊】", user)
         self.assertIn("technical_analyst: 偏强", user)
         self.assertIn("score=0.978", user)
@@ -183,6 +192,42 @@ class TestRiskReviewIntegration(unittest.IsolatedAsyncioTestCase):
         meta = persist.call_args.kwargs.get("meta_extra") or {}
         self.assertIn("expert_consult", meta)
         self.assertEqual(meta["risk_review"]["decision"], "veto")
+
+    async def test_risk_officer_unavailable_fail_closed(self) -> None:
+        from server.core.llm_schemas import RiskOfficerOutput
+        from server.trading.auto_consult import apply_risk_gate
+
+        decision = {
+            "summary": "买",
+            "actions": [{"symbol": "600519", "side": "buy", "quantity_pct": 20, "rationale": "x" * 60}],
+        }
+        review = {
+            "decision": "unavailable",
+            "status": RISK_STATUS_UNAVAILABLE,
+            "reason": "timeout",
+            "error_code": "llm_unavailable",
+        }
+        out = apply_risk_gate(decision, review)
+        self.assertEqual(out["actions"][0]["side"], "hold")
+        self.assertIn("fail-closed", out["actions"][0]["rationale"])
+        self.assertEqual(risk_review_label(review), "风控不可用")
+
+    async def test_review_decision_timeout_fail_closed(self) -> None:
+        async def _slow(*_a, **_k):
+            await asyncio.sleep(2)
+            return RiskOfficerOutput(verdict="approve")
+
+        with patch("server.trading.auto_consult.llm_json", new=AsyncMock(side_effect=_slow)):
+            review = await review_decision(
+                {"summary": "x", "actions": []},
+                {},
+                bundle={"account": {}},
+                progress={},
+                candidate_pool={"count": 0},
+                timeout_s=0.05,
+            )
+        self.assertEqual(review["status"], RISK_STATUS_UNAVAILABLE)
+        self.assertEqual(review["decision"], "unavailable")
 
 
 if __name__ == "__main__":

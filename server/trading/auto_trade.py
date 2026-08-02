@@ -395,22 +395,35 @@ async def llm_decide(
         "综合专家意见做决策；多角色冲突时须在 rationale 中说明取舍依据。"
     )
     try:
-        data = await provider.complete_json(
+        from server.core.llm_json import llm_json
+        from server.core.llm_schemas import StrategyManagerDecision
+
+        parsed = await llm_json(
             [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
+            StrategyManagerDecision,
+            retries=1,
+            context="auto_trade.strategy_manager",
             temperature=0.2,
             max_tokens=2048,
+            provider=provider,
         )
-        if not isinstance(data, dict):
+        if parsed is None:
             return {
-                "summary": "模型未返回对象",
+                "summary": "模型输出解析失败",
                 "actions": [
-                    {"symbol": "", "side": "hold", "quantity_pct": 0, "rationale": "模型输出异常，今日观望"}
+                    {
+                        "symbol": "",
+                        "side": "hold",
+                        "quantity_pct": 0,
+                        "rationale": "决策 JSON 未通过 schema 校验（parse_error），今日观望",
+                    }
                 ],
+                "_parse_failed": True,
             }
-        return data
+        return parsed.model_dump()
     except ModelProviderError as exc:
         logger.warning("auto_trade LLM failed: %s", exc)
         return {
@@ -451,10 +464,11 @@ async def run_auto_trade(*, as_of: date | None = None, force: bool = False) -> d
     """Main entry for builtin_auto_trade job (session + interval gated unless force)."""
     from server.plugins.akshare_bridge import is_cn_a_session
     from server.trading.auto_consult import (
-        apply_risk_veto,
+        apply_risk_gate,
         consult_meta_light,
         review_decision,
         run_expert_consult,
+        risk_review_label,
     )
     from server.trading.candidate_pool import build_candidate_pool, clamp_quantity_pct
     from server.trading import mechanical as mech
@@ -582,9 +596,10 @@ async def run_auto_trade(*, as_of: date | None = None, force: bool = False) -> d
         progress=progress,
         candidate_pool=candidate_pool,
     )
-    decision = apply_risk_veto(decision, risk_review)
+    decision = apply_risk_gate(decision, risk_review)
     if "risk_review" not in decision:
         decision["risk_review"] = risk_review
+    logger.info("auto_trade risk_review status=%s", risk_review_label(risk_review))
 
     actions_raw = list(decision.get("actions") or [])
     if not actions_raw:

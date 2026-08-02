@@ -367,22 +367,19 @@ class TestAutoTradePromptEnrich(unittest.IsolatedAsyncioTestCase):
 
         from server.trading import auto_trade as at
 
+        from server.core.llm_schemas import StrategyManagerDecision
+
         captured: dict[str, Any] = {}
 
-        async def _fake_complete(messages, **_kw):  # noqa: ANN001
-            captured["messages"] = messages
-            return {
-                "summary": "观望",
-                "actions": [
-                    {"symbol": "", "side": "hold", "quantity_pct": 0, "rationale": "空仓观望"}
-                ],
-            }
-
-        provider = MagicMock()
-        provider.complete_json = AsyncMock(side_effect=_fake_complete)
+        async def _fake_llm_json(prompt, schema, **_kw):  # noqa: ANN001
+            captured["messages"] = prompt
+            return StrategyManagerDecision(
+                summary="观望",
+                actions=[],
+            )
 
         with (
-            patch("server.core.model_provider.ModelProvider", return_value=provider),
+            patch("server.core.llm_json.llm_json", new=AsyncMock(side_effect=_fake_llm_json)),
             patch(
                 "server.research.composite.enrich_prediction_market_fields",
                 return_value={

@@ -10,6 +10,7 @@ from typing import Any
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI, AuthenticationError
 
 from server.config import Settings, get_settings
+from server.core.llm_json_parse import decode_json_payload, supports_guided_json
 
 
 class ModelProviderError(Exception):
@@ -161,6 +162,53 @@ class ModelProvider:
             return content
         return reasoning
 
+    async def complete_structured_text(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        json_schema: dict[str, Any] | None = None,
+        temperature: float = 0.0,
+        max_tokens: int | None = 4096,
+    ) -> str:
+        """Completion with structured-output hints (guided JSON or json_object mode)."""
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": list(messages),
+            "stream": True,
+            "temperature": temperature,
+        }
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+        if json_schema and supports_guided_json(self.settings):
+            kwargs["extra_body"] = {"guided_json": json_schema}
+        elif json_schema:
+            kwargs["response_format"] = {"type": "json_object"}
+        try:
+            stream = await self._client.chat.completions.create(**kwargs)
+        except TypeError:
+            # Older OpenAI client without extra_body — strict prompt only
+            kwargs.pop("extra_body", None)
+            if "response_format" not in kwargs and json_schema:
+                kwargs["response_format"] = {"type": "json_object"}
+            stream = await self._client.chat.completions.create(**kwargs)
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        async for raw in stream:
+            if not raw.choices:
+                continue
+            delta = raw.choices[0].delta
+            text = getattr(delta, "content", None) or None
+            reasoning = getattr(delta, "reasoning_content", None) or None
+            if text:
+                content_parts.append(text)
+            if reasoning:
+                reasoning_parts.append(reasoning)
+        content = "".join(content_parts).strip()
+        reasoning = "".join(reasoning_parts).strip()
+        if content:
+            return content
+        return reasoning
+
     async def complete_json(
         self,
         messages: Sequence[dict[str, Any]],
@@ -168,36 +216,24 @@ class ModelProvider:
         temperature: float = 0.0,
         max_tokens: int | None = 4096,
     ) -> dict[str, Any]:
+        """Deprecated: use server.core.llm_json.llm_json with a Pydantic schema."""
+        import warnings
+
+        warnings.warn(
+            "ModelProvider.complete_json is deprecated; use llm_json() with Pydantic schema",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         text = await self.complete_text(
             messages, temperature=temperature, max_tokens=max_tokens, prefer_content=False
         )
         try:
-            return _parse_json_object(text)
-        except ModelProviderError:
-            nudge = list(messages) + [
-                {
-                    "role": "user",
-                    "content": (
-                        "上一次没有得到可用 JSON。请只输出一个 JSON 对象："
-                        '{"steps":[{"id":1,"title":"...","role":"data_analyst","tool":"query_quote","arguments":{"symbol":"<用户问题中的股票代码>"}}]}'
-                        " — 不要 markdown，不要解释。"
-                        "示例中的代码仅为格式演示，arguments.symbol 必须取用户问题中的实际标的；"
-                        "无明确标的时禁止虚构代码填充。"
-                        "资金流/选股（无明确个股代码）禁止先查单只默认股票："
-                        "首选 capital_flow_rank / rank_by_composite / screen_stocks；"
-                        "资金流入+因子上涨：capital_flow_rank(scope=stock,top_n=50) → "
-                        "rank_by_composite(top_n=50,同日) → intersect_rankings；"
-                        "禁止文本臆断交集；日期须对齐。"
-                        "资金流向类问题禁止仅用 query_quote：行业/板块流入流出用 capital_flow_rank；"
-                        "轮动/离场用 market_capital_trend + capital_rotation；"
-                        "个股资金用 query_capital_flow；背离用 query_flow_divergence；须保留口径标注。"
-                    ),
-                }
-            ]
-            text = await self.complete_text(
-                nudge, temperature=0.0, max_tokens=max_tokens, prefer_content=False
-            )
-            return _parse_json_object(text)
+            data = decode_json_payload(text)
+        except ValueError as exc:
+            raise ModelProviderError(str(exc)) from exc
+        if not isinstance(data, dict):
+            raise ModelProviderError("JSON root must be an object")
+        return data
 
     def _friendly(self, exc: Exception) -> str:
         if isinstance(exc, AuthenticationError):
@@ -239,24 +275,18 @@ def assemble_tool_calls(chunks_tool_calls: list[ToolCallDelta]) -> list[Assemble
 
 
 def _parse_json_object(text: str) -> dict[str, Any]:
-    text = text.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines:
-            lines = lines[1:]
-        if lines and lines[-1].strip().startswith("```"):
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
-        if text.lower().startswith("json"):
-            text = text[4:].strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end < 0 or end <= start:
-        raise ModelProviderError(f"Model did not return JSON object: {text[:200]}")
+    """Deprecated legacy parser — do not use in new code; see llm_json.decode_json_payload."""
+    import warnings
+
+    warnings.warn(
+        "_parse_json_object is deprecated; use server.core.llm_json.llm_json",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     try:
-        data = json.loads(text[start : end + 1])
-    except json.JSONDecodeError as exc:
-        raise ModelProviderError(f"Invalid JSON from model: {exc}") from exc
+        data = decode_json_payload(text)
+    except ValueError as exc:
+        raise ModelProviderError(str(exc)) from exc
     if not isinstance(data, dict):
         raise ModelProviderError("JSON root must be an object")
     return data
