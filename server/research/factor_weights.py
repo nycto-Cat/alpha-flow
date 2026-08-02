@@ -9,6 +9,8 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from server.config import get_settings
+from server.research.icir_guard import is_icir_blocked
 from server.storage.db import get_session_factory
 from server.storage.models import AnalysisCard, Factor, FactorEvaluation, FactorWeight
 
@@ -49,6 +51,48 @@ def _ema_abs_icir(abs_icirs: list[float]) -> float:
     return float(sum(a * b for a, b in zip(abs_icirs, w)))
 
 
+def _weight_caps() -> tuple[float, float]:
+    s = get_settings()
+    return float(s.factor_weight_base_cap), float(s.factor_weight_abs_cap)
+
+
+def apply_base_cap(base: float, detail: dict[str, Any]) -> float:
+    base_cap, _ = _weight_caps()
+    if base > base_cap:
+        detail["base_capped"] = round(base, 8)
+        return base_cap
+    return base
+
+
+def apply_final_caps(
+    raw_final: float,
+    prev_final: float | None,
+) -> tuple[float, dict[str, Any]]:
+    """Relative prev±2× clamp then absolute ceiling."""
+    _, abs_cap = _weight_caps()
+    flags: dict[str, Any] = {}
+    final = raw_final
+    if prev_final is not None and prev_final > 1e-12:
+        lo = prev_final * _CHANGE_LO
+        hi = prev_final * _CHANGE_HI
+        clamped = max(lo, min(hi, raw_final))
+        if abs(clamped - raw_final) > 1e-12:
+            flags["rel_clamped"] = True
+        final = clamped
+    if final > abs_cap:
+        flags["abs_capped"] = True
+        final = abs_cap
+    return float(final), flags
+
+
+def normalize_final_weights(raw_finals: list[float]) -> list[float]:
+    """Sum-to-1 normalization for persisted final_weight column."""
+    total = sum(max(0.0, float(x)) for x in raw_finals)
+    if total <= 1e-12:
+        return [0.0 for _ in raw_finals]
+    return [max(0.0, float(x)) / total for x in raw_finals]
+
+
 def base_weight_from_metrics(
     *,
     icirs: list[float],
@@ -86,6 +130,7 @@ def base_weight_from_metrics(
         base *= 0.7
         detail["win_rate_penalty"] = 0.7
 
+    base = apply_base_cap(float(base), detail)
     return float(base), n_evals, detail
 
 
@@ -123,6 +168,8 @@ def compute_base_weight(
     for r in rows:
         meta = r.meta if isinstance(r.meta, dict) else {}
         if meta.get("status") == "failed":
+            continue
+        if is_icir_blocked(meta):
             continue
         if r.icir is None or r.ic is None:
             continue
@@ -284,6 +331,8 @@ async def run_reweight(*, as_of: datetime | None = None, job_id: str | None = No
             await db.execute(select(Factor).where(Factor.status == "valid").order_by(Factor.name.asc()))
         ).scalars().all()
 
+        pending: list[dict[str, Any]] = []
+
         for f in factors:
             fid = f.id
             fname = f.name
@@ -302,29 +351,54 @@ async def run_reweight(*, as_of: datetime | None = None, job_id: str | None = No
             raw_final = float(base) * float(m)
             prev = await db.run_sync(_prev)
             prev_final = float(prev.final_weight) if prev is not None else None
-            if prev_final is not None and prev_final > 1e-12:
-                lo = prev_final * _CHANGE_LO
-                hi = prev_final * _CHANGE_HI
-                final = max(lo, min(hi, raw_final))
-                clamped = abs(final - raw_final) > 1e-12
-            else:
-                final = raw_final
-                clamped = False
+            final_capped, cap_flags = apply_final_caps(raw_final, prev_final)
+
+            pending.append(
+                {
+                    "factor_id": fid,
+                    "name": fname,
+                    "base": float(base),
+                    "m": float(m),
+                    "n_evals": n_evals,
+                    "n_cards": n_cards,
+                    "raw_hr": raw_hr,
+                    "base_detail": base_detail,
+                    "out_detail": out_detail,
+                    "raw_final": raw_final,
+                    "final_capped": final_capped,
+                    "cap_flags": cap_flags,
+                    "prev_final": prev_final,
+                }
+            )
+
+        norm_finals = normalize_final_weights([p["final_capped"] for p in pending])
+        weight_sum = sum(norm_finals)
+
+        for p, final_norm in zip(pending, norm_finals):
+            fid = p["factor_id"]
+            fname = p["name"]
+            prev_final = p["prev_final"]
+            final = final_norm
+            raw_final = p["raw_final"]
+            final_capped = p["final_capped"]
 
             row = FactorWeight(
                 factor_id=fid,
                 computed_at=now,
-                base_weight=float(base),
-                outcome_multiplier=float(m),
+                base_weight=p["base"],
+                outcome_multiplier=p["m"],
                 final_weight=float(final),
-                n_evals=int(n_evals),
-                n_cards=int(n_cards),
-                hit_rate=raw_hr,
+                n_evals=int(p["n_evals"]),
+                n_cards=int(p["n_cards"]),
+                hit_rate=p["raw_hr"],
                 meta={
-                    "base_detail": base_detail,
-                    "outcome_detail": out_detail,
+                    "base_detail": p["base_detail"],
+                    "outcome_detail": p["out_detail"],
                     "raw_final": round(raw_final, 8),
-                    "clamped": clamped,
+                    "raw_capped": round(final_capped, 8),
+                    "normalized": True,
+                    "weight_sum_pre_norm": round(weight_sum, 8),
+                    **p["cap_flags"],
                     "prev_final": prev_final,
                     "factor_name": fname,
                 },
@@ -351,10 +425,13 @@ async def run_reweight(*, as_of: datetime | None = None, job_id: str | None = No
                     "name": fname,
                     "prev": prev_final,
                     "final": round(final, 6),
+                    "raw_capped": round(final_capped, 6),
                     "delta": None if delta is None else round(delta, 6),
                     "direction": direction,
                 }
             )
+            n_cards = int(p["n_cards"])
+            raw_hr = p["raw_hr"]
             if n_cards >= 20 and raw_hr is not None and raw_hr < 0.45:
                 decay_suggestions.append(
                     {

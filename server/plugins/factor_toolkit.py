@@ -142,24 +142,29 @@ def calc_icir(
         ics = [0.0]
     mean = sum(ics) / len(ics)
     var = sum((x - mean) ** 2 for x in ics) / len(ics)
-    std = math.sqrt(var) or 1e-9
-    icir = mean / std
+    std = math.sqrt(var)
+    from server.research.icir_guard import guard_icir
+
+    icir, guard = guard_icir(mean=mean, std=std)
     _LAST_SUCCESS = datetime.now(timezone.utc)
     _LAST_ASOF = ds.data_asof if ds else _LAST_SUCCESS
     _LAST_SOURCE = (ds.source if ds else "") or "plugin.factor_toolkit"
     mode = (ds.data or {}).get("mode") if ds else "demo"
-    data = {
+    data: dict[str, Any] = {
         "ic_mean": round(mean, 6),
         "ic_std": round(std, 6),
-        "icir": round(icir, 6),
+        "icir": round(icir, 6) if icir is not None else None,
         "window": window,
         "rolling": rolling,
         "data_source": ds.source if ds else "demo",
         "dataset_mode": mode,
     }
+    if guard:
+        data["icir_guard"] = guard
+    icir_disp = data["icir"] if data["icir"] is not None else "blocked"
     return ToolResult(
         data=data,
-        summary=f"因子 ICIR={data['icir']}（IC均值 {data['ic_mean']}，qlib_bridge/{mode}）",
+        summary=f"因子 ICIR={icir_disp}（IC均值 {data['ic_mean']}，qlib_bridge/{mode}）",
         source="plugin.factor_toolkit.calc_icir",
         data_asof=_LAST_ASOF,
     )

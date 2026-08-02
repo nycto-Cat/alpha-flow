@@ -110,6 +110,10 @@ class Settings(BaseSettings):
     pred_short_regime_long_n: int = Field(default=10, alias="PRED_SHORT_REGIME_LONG_N")
     pred_short_regime_short_n: int = Field(default=20, alias="PRED_SHORT_REGIME_SHORT_N")
 
+    # Factor weight caps (ICIR → base → final pipeline)
+    factor_weight_base_cap: float = Field(default=5.0, alias="ALPHAFLOW_FACTOR_WEIGHT_BASE_CAP")
+    factor_weight_abs_cap: float = Field(default=10.0, alias="ALPHAFLOW_FACTOR_WEIGHT_ABS_CAP")
+
     # Plugin placeholders
     qlib_data_dir: str = Field(default="", alias="QLIB_DATA_DIR")
 

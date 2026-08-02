@@ -734,7 +734,7 @@ async def evaluate_and_store_factor(
                 start_date=str(metrics.get("start_date")),
                 end_date=str(metrics.get("end_date")),
                 ic=float(ic_raw),
-                icir=float(icir_raw),
+                icir=float(icir_raw) if icir_raw is not None else None,
                 ic_win_rate=float(sp.get("ic_win_rate") or 0),
                 layer_annual=list(sp.get("layer_annual") or []),
                 long_short_sharpe=float(sp.get("long_short_sharpe") or 0),
@@ -747,6 +747,7 @@ async def evaluate_and_store_factor(
                     "dataset_mode": metrics.get("dataset_mode"),
                     "pipeline": metrics.get("meta_source"),
                     "window_key": window_key,
+                    **dict(sp.get("icir_guard") or {}),
                 },
             )
             written.append(result["evaluation"]["id"])

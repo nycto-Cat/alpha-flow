@@ -22,6 +22,7 @@ from server.core.tools import run_tool
 from server.research.alt_factors import ORIGIN_ALT, build_alt_panel, is_alt_expression, parse_alt_expression
 from server.research.factor_provenance import PROVENANCE_MINED_LLM
 from server.research.expr_eval import apply_expression, attach_forward_returns
+from server.research.icir_guard import metrics_from_ic_series as _metrics_from_ic_series
 from server.research.expression_engine import (
     ALLOWED_FIELDS,
     ALLOWED_FUNCS,
@@ -199,17 +200,6 @@ def _daily_ic(panel: list[dict[str, Any]], dates: set[str]) -> list[dict[str, An
     return series
 
 
-def _metrics_from_ic_series(series: list[dict[str, Any]]) -> dict[str, float]:
-    ics = [float(x["ic"]) for x in series if x.get("ic") is not None]
-    if not ics:
-        return {"ic": 0.0, "icir": 0.0, "ic_win_rate": 0.0}
-    mean = sum(ics) / len(ics)
-    var = sum((x - mean) ** 2 for x in ics) / len(ics)
-    std = math.sqrt(var) or 1e-9
-    win = sum(1 for x in ics if x > 0) / len(ics)
-    return {"ic": mean, "icir": mean / std, "ic_win_rate": win}
-
-
 def _layer_annual(panel: list[dict[str, Any]], dates: set[str], layers: int = 5) -> tuple[list[float], float]:
     pairs: list[tuple[float, float]] = []
     for r in panel:
@@ -347,14 +337,19 @@ def _evaluate_from_panel(
         series = _daily_ic(panel, dset)
         m = _metrics_from_ic_series(series)
         layers, sharpe = _layer_annual(panel, dset)
-        splits[name] = {
-            **{k: round(float(v), 6) for k, v in m.items()},
+        split_row: dict[str, Any] = {
+            "ic": round(float(m["ic"]), 6),
+            "icir": round(float(m["icir"]), 6) if m.get("icir") is not None else None,
+            "ic_win_rate": round(float(m["ic_win_rate"]), 6),
             "layer_annual": layers,
             "long_short_sharpe": sharpe,
             "ic_series": series,
             "n_days": len(series),
             "monotonic": _layer_monotonic(layers),
         }
+        if m.get("icir_guard"):
+            split_row["icir_guard"] = m["icir_guard"]
+        splits[name] = split_row
 
     test = splits["test"]
     if int(test.get("n_days") or 0) <= 0:
@@ -371,8 +366,11 @@ def _evaluate_from_panel(
         parsed = parse_alt_expression(expression) or {}
         reverse = bool(parsed.get("reverse"))
     ic_v = abs(float(test["ic"]))
-    icir_v = abs(float(test["icir"])) if reverse else float(test["icir"])
-    passed = ic_v >= PASS_IC and icir_v >= PASS_ICIR and bool(test["monotonic"])
+    if test.get("icir") is None:
+        passed = False
+    else:
+        icir_v = abs(float(test["icir"])) if reverse else float(test["icir"])
+        passed = ic_v >= PASS_IC and icir_v >= PASS_ICIR and bool(test["monotonic"])
     from server.research.date_window import resolve_research_window_iso
 
     start_iso, end_iso = resolve_research_window_iso(start, end)
