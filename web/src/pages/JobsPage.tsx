@@ -1,9 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Banner, Button, Drawer } from "../components/ui";
 import { Table, TBody, TD, TH, THead, TR } from "../components/ui/Table";
 import { formatCnDateTime } from "../lib/dataAsOf";
 
 type PushMode = "new_session" | "job_session" | "timeline_only";
+
+type JobProgress = {
+  stage: string;
+  pct?: number | null;
+  at?: string | null;
+  run_id?: string | null;
+};
 
 type JobItem = {
   id: string;
@@ -19,6 +26,27 @@ type JobItem = {
   last_run_at: string | null;
   next_run_at: string | null;
   last_error: string | null;
+  progress?: JobProgress | null;
+};
+
+type RunItem = {
+  run_id: string;
+  started_at: string | null;
+  finished_at: string | null;
+  terminal: string;
+  last_stage: string | null;
+  pct: number | null;
+  log_rows: number;
+};
+
+type LogItem = {
+  id: string;
+  job_id: string;
+  run_id: string | null;
+  status: string;
+  message: string;
+  detail?: Record<string, unknown>;
+  created_at: string | null;
 };
 
 function isCardReviewJob(job: JobItem): boolean {
@@ -57,6 +85,13 @@ const PUSH_BADGE: Record<PushMode, string> = {
   timeline_only: "仅时间线",
 };
 
+const TERMINAL_TONE = (t: string): "fresh" | "info" | "up" | "muted" => {
+  if (t === "ok" || t === "pushed") return "fresh";
+  if (t === "running") return "info";
+  if (t === "error" || t === "blocked") return "up";
+  return "muted";
+};
+
 type FormState = {
   name: string;
   cron: string;
@@ -73,14 +108,21 @@ const emptyForm = (): FormState => ({
   push_mode: "job_session",
 });
 
+const POLL_MS = 3000;
+const POLL_MAX_MS = 30 * 60 * 1000;
+
 export function JobsPage() {
   const [items, setItems] = useState<JobItem[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const [logs, setLogs] = useState<any[]>([]);
+  const [logs, setLogs] = useState<LogItem[]>([]);
+  const [runs, setRuns] = useState<RunItem[]>([]);
   const [logJob, setLogJob] = useState<string | null>(null);
   const [drawer, setDrawer] = useState(false);
   const [editing, setEditing] = useState<JobItem | null>(null);
   const [form, setForm] = useState<FormState>(emptyForm);
+  const [liveRunId, setLiveRunId] = useState<string | null>(null);
+  const [liveText, setLiveText] = useState("");
+  const pollStartedRef = useRef<number | null>(null);
 
   const load = useCallback(async () => {
     const res = await fetch("/api/jobs");
@@ -92,6 +134,25 @@ export function JobsPage() {
   useEffect(() => {
     void load().catch((e: Error) => setError(e.message));
   }, [load]);
+
+  useEffect(() => {
+    const hasRunning = items.some((j) => j.last_status === "running");
+    if (!hasRunning) {
+      pollStartedRef.current = null;
+      return;
+    }
+    if (pollStartedRef.current === null) {
+      pollStartedRef.current = Date.now();
+    }
+    const elapsed = Date.now() - (pollStartedRef.current ?? Date.now());
+    if (elapsed >= POLL_MAX_MS) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void load().catch((e: Error) => setError(e.message));
+    }, POLL_MS);
+    return () => window.clearTimeout(timer);
+  }, [items, load]);
 
   const toggle = async (job: JobItem) => {
     const res = await fetch(`/api/jobs/${job.id}/enable`, {
@@ -105,7 +166,7 @@ export function JobsPage() {
 
   const runNow = async (id: string, opts?: { reviewAgain?: boolean }) => {
     setError(null);
-    // Optimistic: show running immediately (previous status stays until this)
+    pollStartedRef.current = Date.now();
     setItems((prev) =>
       prev.map((j) =>
         j.id === id
@@ -129,16 +190,7 @@ export function JobsPage() {
     if (data.ok === false && data.error) {
       setError(data.error);
     }
-    // Poll a few times — publish/append_run_log may finish just after response
     await load();
-    for (const ms of [800, 1600, 3200]) {
-      await new Promise((r) => window.setTimeout(r, ms));
-      await load();
-      const row = (await fetch("/api/jobs").then((r) => r.json())).items?.find(
-        (j: JobItem) => j.id === id,
-      );
-      if (row && row.last_status && row.last_status !== "running") break;
-    }
   };
 
   const forceCardReview = async (id: string) => {
@@ -147,12 +199,76 @@ export function JobsPage() {
     await runNow(id, { reviewAgain: true });
   };
 
+  const refreshLogDrawer = useCallback(async (id: string) => {
+    const [runsRes, logsRes] = await Promise.all([
+      fetch(`/api/jobs/${id}/runs`),
+      fetch(`/api/jobs/${id}/logs?limit=200`),
+    ]);
+    if (!runsRes.ok) throw new Error(await runsRes.text());
+    if (!logsRes.ok) throw new Error(await logsRes.text());
+    setRuns(((await runsRes.json()).items || []) as RunItem[]);
+    setLogs(((await logsRes.json()).items || []) as LogItem[]);
+  }, []);
+
   const openLogs = async (id: string) => {
     setLogJob(id);
-    const res = await fetch(`/api/jobs/${id}/logs`);
-    if (!res.ok) throw new Error(await res.text());
-    setLogs((await res.json()).items || []);
+    setLiveRunId(null);
+    setLiveText("");
+    await refreshLogDrawer(id);
   };
+
+  useEffect(() => {
+    if (!logJob || !liveRunId) return;
+    let cancelled = false;
+    let offset = 0;
+
+    const run = runs.find((r) => r.run_id === liveRunId);
+    const terminal = run?.terminal ?? "running";
+
+    const tick = async () => {
+      if (cancelled || !logJob) return;
+      try {
+        const res = await fetch(
+          `/api/jobs/${logJob}/runs/${liveRunId}/log?offset=${offset}`,
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          text?: string;
+          next_offset?: number;
+        };
+        if (data.text) {
+          setLiveText((prev) => prev + data.text);
+        }
+        if (typeof data.next_offset === "number") {
+          offset = data.next_offset;
+        }
+      } catch {
+        /* ignore tail errors */
+      }
+    };
+
+    void tick();
+    if (terminal === "running") {
+      const timer = window.setInterval(() => void tick(), POLL_MS);
+      return () => {
+        cancelled = true;
+        window.clearInterval(timer);
+      };
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [logJob, liveRunId, runs]);
+
+  useEffect(() => {
+    if (!logJob) return;
+    const hasRunningRun = runs.some((r) => r.terminal === "running");
+    if (!hasRunningRun) return;
+    const timer = window.setInterval(() => {
+      void refreshLogDrawer(logJob).catch(() => undefined);
+    }, POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [logJob, runs, refreshLogDrawer]);
 
   const openCreate = () => {
     setEditing(null);
@@ -198,6 +314,19 @@ export function JobsPage() {
     setEditing(null);
     await load();
   };
+
+  const toggleLiveLog = (runId: string) => {
+    if (liveRunId === runId) {
+      setLiveRunId(null);
+      setLiveText("");
+      return;
+    }
+    setLiveRunId(runId);
+    setLiveText("");
+  };
+
+  const legacyLogs = logs.filter((l) => !l.run_id);
+  const logsByRun = (runId: string) => logs.filter((l) => l.run_id === runId);
 
   const pushHint = PUSH_MODE_OPTIONS.find((o) => o.value === form.push_mode)?.hint;
 
@@ -266,6 +395,19 @@ export function JobsPage() {
                   >
                     {j.last_status || "—"}
                   </Badge>
+                  {j.progress ? (
+                    <div className="mt-1 max-w-[200px]">
+                      <p className="text-[10px] text-info">{j.progress.stage}</p>
+                      {j.progress.pct != null ? (
+                        <div className="mt-0.5 h-1 rounded bg-elevated">
+                          <div
+                            className="h-1 rounded bg-accent"
+                            style={{ width: `${Math.min(100, Math.max(0, j.progress.pct))}%` }}
+                          />
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
                   {j.last_status === "error" && j.last_error ? (
                     <p className="mt-0.5 max-w-[180px] truncate text-[10px] text-up" title={j.last_error}>
                       {j.last_error}
@@ -419,19 +561,72 @@ export function JobsPage() {
         </div>
       </Drawer>
 
-      <Drawer open={!!logJob} onClose={() => setLogJob(null)} title={`执行日志 · ${logJob || ""}`}>
-        <ul className="space-y-2 text-[12px]">
-          {logs.length === 0 ? <li className="text-muted">暂无日志</li> : null}
-          {logs.map((l) => (
-            <li key={l.id} className="rounded-[6px] border border-line bg-base px-3 py-2">
-              <div className="flex justify-between gap-2">
-                <Badge tone={l.status === "blocked" ? "up" : "fresh"}>{l.status}</Badge>
-                <span className="text-muted">{formatCnDateTime(l.created_at)}</span>
+      <Drawer
+        open={!!logJob}
+        onClose={() => {
+          setLogJob(null);
+          setLiveRunId(null);
+          setLiveText("");
+        }}
+        title={`执行日志 · ${logJob || ""}`}
+      >
+        <div className="space-y-3 text-[12px]">
+          {runs.length === 0 && legacyLogs.length === 0 ? (
+            <p className="text-muted">暂无日志</p>
+          ) : null}
+          {runs.map((run) => (
+            <div key={run.run_id} className="rounded-[6px] border border-line bg-base px-3 py-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Badge tone={TERMINAL_TONE(run.terminal)}>{run.terminal}</Badge>
+                  <span className="font-mono text-[10px] text-muted">{run.run_id}</span>
+                </div>
+                <Button size="sm" variant="ghost" onClick={() => toggleLiveLog(run.run_id)}>
+                  {liveRunId === run.run_id ? "收起实时日志" : "实时日志"}
+                </Button>
               </div>
-              <p className="mt-1 text-ink">{l.message}</p>
-            </li>
+              <p className="mt-1 text-[11px] text-muted">
+                {run.started_at ? formatCnDateTime(run.started_at) : "—"}
+                {" → "}
+                {run.finished_at ? formatCnDateTime(run.finished_at) : "—"}
+                {run.last_stage ? ` · ${run.last_stage}` : ""}
+                {run.pct != null ? ` (${run.pct}%)` : ""}
+              </p>
+              {liveRunId === run.run_id ? (
+                <pre className="mt-2 max-h-[320px] overflow-auto whitespace-pre-wrap font-mono text-[11px] text-ink">
+                  {liveText || "（等待日志…）"}
+                </pre>
+              ) : null}
+              <ul className="mt-2 space-y-1 border-t border-line pt-2">
+                {logsByRun(run.run_id).map((l) => (
+                  <li key={l.id} className="rounded-[4px] bg-panel px-2 py-1">
+                    <div className="flex justify-between gap-2">
+                      <Badge tone={l.status === "blocked" ? "up" : "fresh"}>{l.status}</Badge>
+                      <span className="text-muted">{formatCnDateTime(l.created_at)}</span>
+                    </div>
+                    <p className="mt-0.5 text-ink">{l.message}</p>
+                  </li>
+                ))}
+              </ul>
+            </div>
           ))}
-        </ul>
+          {legacyLogs.length > 0 ? (
+            <div className="rounded-[6px] border border-line bg-base px-3 py-2">
+              <p className="mb-2 text-[11px] font-medium text-muted">历史（未分组）</p>
+              <ul className="space-y-1">
+                {legacyLogs.map((l) => (
+                  <li key={l.id} className="rounded-[4px] bg-panel px-2 py-1">
+                    <div className="flex justify-between gap-2">
+                      <Badge tone={l.status === "blocked" ? "up" : "fresh"}>{l.status}</Badge>
+                      <span className="text-muted">{formatCnDateTime(l.created_at)}</span>
+                    </div>
+                    <p className="mt-0.5 text-ink">{l.message}</p>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </div>
       </Drawer>
     </div>
   );

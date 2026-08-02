@@ -9,7 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import create_engine, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -562,6 +562,7 @@ def run_backfill(
     reset_checkpoint: bool = False,
     progress_every: int = 500,
     only_dates: list[date] | None = None,
+    on_progress: Callable[[str, str, float | None], None] | None = None,
 ) -> dict[str, Any]:
     """Backfill stock_daily for [start,end] trading days across universe.
 
@@ -600,6 +601,15 @@ def run_backfill(
     codes = resolve_universe(universe)
     sched_log.info("stock_daily backfill universe_size=%d", len(codes))
 
+    def _emit_progress(stage: str, message: str, pct: float | None, *, force: bool = False) -> None:
+        if on_progress is not None:
+            on_progress(stage, message, pct)
+            return
+        from server.scheduler.run_context import current_run, report_progress_sync
+
+        if current_run()[0]:
+            report_progress_sync(stage, message, pct, force=force)
+
     try:
         snap_meta = load_snapshot_meta_map_sync()
     except Exception as exc:  # noqa: BLE001
@@ -627,6 +637,8 @@ def run_backfill(
     end_s = end_d.isoformat()
     window = make_window(start_s, end_s)
     current_source = "—"
+
+    _emit_progress("stock_daily_backfill", f"行情回填开始 0/{total}", 0.0 if total else None, force=True)
 
     try:
         skip_no_data = preload_active_no_data_skips(window)
@@ -701,6 +713,10 @@ def run_backfill(
             if consec_conn_fail >= circuit_threshold:
                 circuit_tripped = True
             finished = already_done + processed
+            if processed % 50 == 0 or processed == len(pending):
+                pct = (finished / total * 100.0) if total else None
+                stage = f"backfill {finished}/{total}（失败 {new_fail}）"
+                _emit_progress(stage, f"行情回填 {finished}/{total}", pct)
             if processed % max(1, progress_every) == 0 or processed == len(pending):
                 run_attempted = max(1, new_ok + new_fail + new_no_data)
                 rate = (new_ok / run_attempted) * 100.0 if pending else 100.0
@@ -838,5 +854,12 @@ def run_backfill(
         len(failed),
         source_counts,
         summary["failed_symbols"][:20],
+    )
+    done_n = already_done + new_ok
+    _emit_progress(
+        "完成",
+        f"行情回填完成 {done_n}/{total}（失败 {len(failed)}）",
+        100.0 if total else None,
+        force=True,
     )
     return summary

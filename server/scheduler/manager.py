@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -10,9 +12,10 @@ from zoneinfo import ZoneInfo
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.triggers.cron import CronTrigger
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from server.config import Settings, get_settings
+from server.log_manage import LOG_DIR
 from server.scheduler.builtin_jobs import BUILTIN_SPECS, HANDLERS
 from server.scheduler.dispatcher import run_scheduled_job
 from server.scheduler.publish import append_run_log
@@ -20,6 +23,8 @@ from server.storage.db import get_session_factory
 from server.storage.models import JobRunLog, ScheduledJob
 
 logger = logging.getLogger("alphaflow.scheduler")
+
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 _scheduler: AsyncIOScheduler | None = None
 
@@ -198,20 +203,39 @@ def _upsert_aps_job(sched: AsyncIOScheduler, row: ScheduledJob, timezone: str) -
 async def execute_job(job_id: str, **kwargs: Any) -> dict[str, Any]:
     from fastapi.encoders import jsonable_encoder
 
+    from server.scheduler.run_context import bind_loop, bind_run, new_run_id
+
+    run_id = new_run_id()
+    bind_run(job_id, run_id)
+    try:
+        bind_loop(asyncio.get_running_loop())
+    except RuntimeError:
+        pass
+
     factory = get_session_factory()
     async with factory() as db:
         row = await db.get(ScheduledJob, job_id)
         if row is None:
-            await append_run_log(job_id, status="error", message="job definition not found")
-            return {"ok": False, "error": "not found"}
+            await append_run_log(
+                job_id,
+                status="error",
+                message="job definition not found",
+                run_id=run_id,
+            )
+            return {"ok": False, "error": "not found", "run_id": run_id}
         handler_name = row.handler
         prompt = row.prompt
         role_id = row.role_id
         enabled = row.enabled
 
     if not enabled:
-        await append_run_log(job_id, status="skipped", message="job disabled")
-        return {"ok": False, "skipped": True, "job_id": job_id, "status": "skipped"}
+        await append_run_log(
+            job_id,
+            status="skipped",
+            message="job disabled",
+            run_id=run_id,
+        )
+        return {"ok": False, "skipped": True, "job_id": job_id, "status": "skipped", "run_id": run_id}
 
     settings = get_settings()
     if settings.sched_yield_on_replay and handler_name != "auto_trade":
@@ -219,30 +243,54 @@ async def execute_job(job_id: str, **kwargs: Any) -> dict[str, Any]:
 
         if handler_name in YIELD_ON_REPLAY_HANDLERS and await replay_is_running():
             msg = "skipped: signal replay running (SCHED_YIELD_ON_REPLAY)"
-            sched_log.info("job %s %s", job_id, msg)
-            await append_run_log(job_id, status="skipped", message=msg)
-            return {"ok": False, "skipped": True, "job_id": job_id, "status": "skipped", "reason": msg}
+            logger.info("job %s %s", job_id, msg)
+            await append_run_log(job_id, status="skipped", message=msg, run_id=run_id)
+            return {
+                "ok": False,
+                "skipped": True,
+                "job_id": job_id,
+                "status": "skipped",
+                "reason": msg,
+                "run_id": run_id,
+            }
 
-    await append_run_log(job_id, status="running", message="手动/调度触发执行中")
+    await append_run_log(
+        job_id,
+        status="running",
+        message="执行中",
+        detail={"run_id": run_id},
+        run_id=run_id,
+    )
 
     handler = HANDLERS.get(handler_name) or HANDLERS["custom"]
     try:
         result = await handler(job_id, prompt=prompt, role_id=role_id, **kwargs)
         if not isinstance(result, dict):
             result = {"ok": True, "result": result}
-        # Drop bulky nested payloads that often break JSON encoding (numpy, etc.)
         slim = {
             k: v
             for k, v in result.items()
             if k not in ("details", "trades", "equity", "benchmark_equity", "result")
         }
         slim["job_id"] = job_id
+        slim["run_id"] = run_id
         slim.setdefault("ok", True)
+        if slim.get("skipped"):
+            pass
+        else:
+            summary = str(slim.get("message") or slim.get("summary") or "ok")[:200]
+            await append_run_log(
+                job_id,
+                status="ok",
+                message=summary,
+                detail={"run_id": run_id},
+                run_id=run_id,
+            )
         return jsonable_encoder(slim)
     except Exception as exc:  # noqa: BLE001
         logger.exception("job %s failed", job_id)
-        await append_run_log(job_id, status="error", message=str(exc))
-        return {"ok": False, "error": str(exc), "job_id": job_id, "status": "error"}
+        await append_run_log(job_id, status="error", message=str(exc), run_id=run_id)
+        return {"ok": False, "error": str(exc), "job_id": job_id, "run_id": run_id, "status": "error"}
 
 
 async def list_jobs() -> list[dict[str, Any]]:
@@ -259,6 +307,32 @@ async def list_jobs() -> list[dict[str, Any]]:
         rows = (
             await db.execute(select(ScheduledJob).order_by(ScheduledJob.builtin.desc(), ScheduledJob.name))
         ).scalars().all()
+
+        running_ids = [r.id for r in rows if r.last_status == "running"]
+        progress_map: dict[str, dict[str, Any]] = {}
+        if running_ids:
+            for jid in running_ids:
+                log_row = (
+                    await db.execute(
+                        select(JobRunLog)
+                        .where(
+                            JobRunLog.job_id == jid,
+                            JobRunLog.status == "running",
+                        )
+                        .order_by(JobRunLog.created_at.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if log_row is None:
+                    continue
+                detail = log_row.detail or {}
+                progress_map[jid] = {
+                    "stage": detail.get("stage") or log_row.message,
+                    "pct": detail.get("pct"),
+                    "at": log_row.created_at.isoformat() if log_row.created_at else None,
+                    "run_id": log_row.run_id or detail.get("run_id"),
+                }
+
         return [
             {
                 "id": r.id,
@@ -275,6 +349,11 @@ async def list_jobs() -> list[dict[str, Any]]:
                 "last_error": r.last_error,
                 "next_run_at": next_map.get(r.id),
                 "timezone": settings.timezone,
+                **(
+                    {"progress": progress_map[r.id]}
+                    if r.last_status == "running" and r.id in progress_map
+                    else {}
+                ),
             }
             for r in rows
         ]
@@ -399,6 +478,7 @@ async def list_logs(job_id: str | None = None, *, limit: int = 50) -> list[dict[
             {
                 "id": r.id,
                 "job_id": r.job_id,
+                "run_id": r.run_id,
                 "status": r.status,
                 "message": r.message,
                 "detail": r.detail,
@@ -406,6 +486,92 @@ async def list_logs(job_id: str | None = None, *, limit: int = 50) -> list[dict[
             }
             for r in rows
         ]
+
+
+async def list_runs(job_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+    factory = get_session_factory()
+    async with factory() as db:
+        grouped = (
+            await db.execute(
+                select(
+                    JobRunLog.run_id,
+                    func.min(JobRunLog.created_at).label("started_at"),
+                    func.max(JobRunLog.created_at).label("finished_at"),
+                    func.count().label("log_rows"),
+                )
+                .where(JobRunLog.job_id == job_id, JobRunLog.run_id.is_not(None))
+                .group_by(JobRunLog.run_id)
+                .order_by(func.min(JobRunLog.created_at).desc())
+                .limit(limit)
+            )
+        ).all()
+
+        items: list[dict[str, Any]] = []
+        for g in grouped:
+            run_id = g.run_id
+            if not run_id:
+                continue
+            terminal_row = (
+                await db.execute(
+                    select(JobRunLog.status)
+                    .where(
+                        JobRunLog.job_id == job_id,
+                        JobRunLog.run_id == run_id,
+                        JobRunLog.status != "running",
+                    )
+                    .order_by(JobRunLog.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            terminal = terminal_row or "running"
+
+            last_running = (
+                await db.execute(
+                    select(JobRunLog)
+                    .where(
+                        JobRunLog.job_id == job_id,
+                        JobRunLog.run_id == run_id,
+                        JobRunLog.status == "running",
+                    )
+                    .order_by(JobRunLog.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+
+            last_stage: str | None = None
+            pct: float | None = None
+            if last_running is not None:
+                detail = last_running.detail or {}
+                last_stage = str(detail.get("stage") or last_running.message or "")
+                raw_pct = detail.get("pct")
+                pct = float(raw_pct) if raw_pct is not None else None
+
+            items.append(
+                {
+                    "run_id": run_id,
+                    "started_at": g.started_at.isoformat() if g.started_at else None,
+                    "finished_at": g.finished_at.isoformat() if g.finished_at else None,
+                    "terminal": terminal,
+                    "last_stage": last_stage,
+                    "pct": pct,
+                    "log_rows": int(g.log_rows or 0),
+                }
+            )
+        return items
+
+
+def read_run_log_file(job_id: str, run_id: str, *, offset: int = 0) -> dict[str, Any]:
+    if not _RUN_ID_RE.match(job_id) or not _RUN_ID_RE.match(run_id):
+        raise ValueError("invalid job_id or run_id")
+    path = LOG_DIR / "jobs" / job_id / f"{run_id}.log"
+    if not path.is_file():
+        return {"text": "", "next_offset": 0, "exists": False}
+    with path.open("rb") as fh:
+        fh.seek(max(0, offset))
+        data = fh.read()
+    text = data.decode("utf-8", errors="replace")
+    next_offset = offset + len(data)
+    return {"text": text, "next_offset": next_offset, "exists": True}
 
 
 async def scheduler_status() -> dict[str, Any]:

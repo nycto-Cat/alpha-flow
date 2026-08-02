@@ -1108,10 +1108,19 @@ async def run_factor_eval_job(
 
     written: list[str] = []
     details: list[dict[str, Any]] = []
-    for f in selected:
+    n_sel = len(selected)
+    from server.scheduler.run_context import report_progress
+
+    await report_progress("加载因子", f"评估 0/{n_sel}", 0.0 if n_sel else None, force=True)
+    for i, f in enumerate(selected, 1):
         res = await evaluate_and_store_factor(f, start=start_iso, end=end_iso)
         details.append(res)
         written.extend(res.get("evaluation_ids") or [])
+        await report_progress(
+            f"评估 {i}/{n_sel}",
+            f"评估 {i}/{n_sel}",
+            (i / n_sel * 100.0) if n_sel else None,
+        )
 
     return {
         "evaluations_written": len(written),

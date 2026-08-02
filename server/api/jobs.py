@@ -129,9 +129,30 @@ async def api_delete_job(job_id: str) -> dict[str, Any]:
 async def api_job_logs(
     job_id: str,
     limit: int = Query(50, ge=1, le=200),
+    run_id: str | None = Query(None),
 ) -> dict[str, Any]:
     items = await sched_mgr.list_logs(job_id, limit=limit)
+    if run_id:
+        items = [i for i in items if i.get("run_id") == run_id]
     return {"items": items, "count": len(items)}
+
+
+@router.get("/api/jobs/{job_id}/runs")
+async def api_job_runs(job_id: str) -> dict[str, Any]:
+    items = await sched_mgr.list_runs(job_id)
+    return {"items": items, "count": len(items)}
+
+
+@router.get("/api/jobs/{job_id}/runs/{run_id}/log")
+async def api_job_run_log_file(
+    job_id: str,
+    run_id: str,
+    offset: int = Query(0, ge=0),
+) -> dict[str, Any]:
+    try:
+        return sched_mgr.read_run_log_file(job_id, run_id, offset=offset)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.get("/api/proactive")

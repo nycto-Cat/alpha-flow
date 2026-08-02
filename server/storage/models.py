@@ -249,6 +249,7 @@ class JobRunLog(Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     job_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     message: Mapped[str] = mapped_column(Text, nullable=False, default="")
     detail: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)

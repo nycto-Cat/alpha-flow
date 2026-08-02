@@ -1423,6 +1423,8 @@ async def run_mining_job(*, max_candidates: int = 20, family: str = "all") -> di
     job_run_id = uuid4().hex
     t_job = time.perf_counter()
 
+    from server.scheduler.run_context import report_progress
+
     data_health = await check_mining_data_health()
 
     t_mine = time.perf_counter()
@@ -1450,6 +1452,7 @@ async def run_mining_job(*, max_candidates: int = 20, family: str = "all") -> di
         if len(filtered) >= max_candidates:
             break
     mine_ms = round((time.perf_counter() - t_mine) * 1000)
+    await report_progress("LLM 生成候选", f"候选 {len(filtered)} 个", None, force=True)
 
     recent = await _recent_attempted_records(30)
     ban_hashes = {str(r.get("hash") or "") for r in recent if r.get("hash")}
@@ -1461,6 +1464,12 @@ async def run_mining_job(*, max_candidates: int = 20, family: str = "all") -> di
         filtered, ban_hashes=ban_hashes, library_hashes=library_hashes
     )
     pre_dedup_ms = round((time.perf_counter() - t_pre) * 1000)
+    await report_progress(
+        "规范化去重",
+        f"预去重后 {len(survivors)} 个",
+        None,
+        force=True,
+    )
 
     lib_factors = await load_valid_library_factors()
     lib_by_id = {f.id: f for f in lib_factors}
@@ -1498,6 +1507,7 @@ async def run_mining_job(*, max_candidates: int = 20, family: str = "all") -> di
     )
     cand_vectors = vectors_from_panels({e: panels.get(e, []) for e in cand_exprs})
     eval_ms = round((time.perf_counter() - t_eval) * 1000)
+    await report_progress("批量评估", f"评估 {len(cand_exprs)} 个表达式", None, force=True)
 
     t_dedup = time.perf_counter()
     corr_by_expr: dict[str, dict[str, Any]] = {}
@@ -1509,6 +1519,7 @@ async def run_mining_job(*, max_candidates: int = 20, family: str = "all") -> di
         vec = cand_vectors.get(expr) or []
         corr_by_expr[expr] = correlation_from_vectors(vec, library_vectors)
     dedup_ms = round((time.perf_counter() - t_dedup) * 1000)
+    await report_progress("相关性筛选", f"通过相关性 {len(corr_by_expr)} 个", None, force=True)
 
     accepted = 0
     rejected = 0

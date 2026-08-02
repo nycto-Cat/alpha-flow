@@ -298,8 +298,18 @@ async def job_freshness_scan(job_id: str, **_kw: Any) -> dict[str, Any]:
 
 async def job_factor_eval(job_id: str, **_kw: Any) -> dict[str, Any]:
     from server.research.factors import run_factor_eval_job
+    from server.scheduler.run_context import report_progress
 
+    await report_progress("加载因子", "加载待评估因子", force=True)
     result = await run_factor_eval_job()
+    processed = int(result.get("processed") or 0)
+    written = int(result.get("evaluations_written") or 0)
+    await report_progress(
+        "完成",
+        f"完成 {written}/{processed} 通过",
+        100.0 if processed else None,
+        force=True,
+    )
     n = int(result.get("evaluations_written") or 0)
     win = result.get("window") or {}
     promote = result.get("promote") or {}
@@ -327,12 +337,19 @@ async def job_factor_eval(job_id: str, **_kw: Any) -> dict[str, Any]:
 async def job_factor_mining(job_id: str, **_kw: Any) -> dict[str, Any]:
     """22:00 自主因子挖掘闭环：mine → evaluate → 去重入库。"""
     from server.research.factor_mining import run_mining_job
+    from server.scheduler.run_context import report_progress
 
+    await report_progress("LLM 生成候选", "LLM 生成候选", force=True)
     result = await run_mining_job(max_candidates=20, family="all")
-    health = result.get("health") or {}
     accepted = int(result.get("accepted") or 0)
-    rejected = int(result.get("rejected") or 0) + int(result.get("invalid") or 0)
     duplicates = int(result.get("duplicates") or 0)
+    await report_progress(
+        "入库",
+        f"入库 {accepted} 新增/{duplicates} 重复",
+        force=True,
+    )
+    health = result.get("health") or {}
+    rejected = int(result.get("rejected") or 0) + int(result.get("invalid") or 0)
     timing = result.get("timing_ms") or {}
     funnel = result.get("funnel") or {}
     degraded = bool(result.get("degraded_data"))
@@ -416,7 +433,9 @@ async def job_qlib_data_update(
         update_dataset_incremental,
     )
     from server.plugins.registry import get_plugins
+    from server.scheduler.run_context import report_progress
 
+    await report_progress("qlib_update", "Qlib 增量更新开始", force=True)
     get_plugins(force=False)
     expected = expected_qlib_coverage_date()
     # Prefer today's session after close for the update target
@@ -449,6 +468,7 @@ async def job_qlib_data_update(
             role_id="quant_researcher",
         )
 
+    await report_progress("incremental", "增量写入 qlib", None)
     result = await asyncio.to_thread(update_dataset_incremental)
     msg = result.get("message") or ("ok" if result.get("ok") else "failed")
     if result.get("skipped"):
@@ -496,6 +516,7 @@ async def job_qlib_data_update(
 
     _QLIB_UPDATE_FAIL_STREAK = 0
     await append_run_log(job_id, status="ok", message=msg, detail=result)
+    await report_progress("完成", str(msg)[:100], 100.0, force=True)
     pub = await publish_proactive(
         job_id=job_id,
         title="Qlib 数据增量更新",
@@ -1087,8 +1108,10 @@ async def job_t1_prediction(job_id: str, **_kw: Any) -> dict[str, Any]:
         persist_prediction_cards,
         rank_by_composite,
     )
+    from server.scheduler.run_context import report_progress
 
     get_plugins(force=False)
+    await report_progress("加载权重快照", "加载权重快照", force=True)
     fresh, reason, cov = await asyncio.to_thread(assert_qlib_fresh_for_prediction)
     update_detail: dict[str, Any] | None = None
     if not fresh:
@@ -1123,6 +1146,7 @@ async def job_t1_prediction(job_id: str, **_kw: Any) -> dict[str, Any]:
                 role_id="quant_researcher",
             )
 
+    await report_progress("计算截面得分", "计算截面得分", None)
     result = await asyncio.to_thread(rank_by_composite)
     table = format_prediction_table(result)
     if result.get("skipped") or not result.get("ok"):
@@ -1140,7 +1164,10 @@ async def job_t1_prediction(job_id: str, **_kw: Any) -> dict[str, Any]:
             role_id="quant_researcher",
         )
 
+    n_pred = int(result.get("top_n") or len(result.get("rows") or []) or 0)
+    await report_progress("生成预测", f"生成预测 {n_pred} 只", None)
     saved = await persist_prediction_cards(result)
+    await report_progress("持久化完成", "持久化完成", force=True)
     body = (
         f"{table}\n\n"
         f"已写入预测卡片 {saved.get('saved') or 0} 张；"

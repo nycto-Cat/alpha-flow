@@ -44,15 +44,55 @@ _ROUTES: list[tuple[str, tuple[str, ...]]] = [
 _HANDLERS: dict[str, logging.Handler] = {}
 
 
+class _RunIdFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        from server.scheduler.run_context import current_run
+
+        _, rid = current_run()
+        record.run_tag = f"[run:{rid}]" if rid else ""
+        return True
+
+
+class JobRunFileHandler(logging.Handler):
+    """run 期间捕获 root 上所有 ≥INFO 记录 → data/logs/jobs/{job_id}/{run_id}.log。
+
+    依赖 contextvar；无 run 上下文时直接丢弃（不影响既有路由）。
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.INFO)
+        self.setFormatter(
+            logging.Formatter(
+                fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S",
+            )
+        )
+
+    def emit(self, record: logging.LogRecord) -> None:
+        from server.scheduler.run_context import current_run
+
+        job_id, run_id = current_run()
+        if not job_id or not run_id:
+            return
+        try:
+            path = LOG_DIR / "jobs" / job_id
+            path.mkdir(parents=True, exist_ok=True)
+            with (path / f"{run_id}.log").open("a", encoding="utf-8") as fh:
+                fh.write(self.format(record) + "\n")
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def setup_logging(*, level: int = logging.INFO) -> Path:
     """Idempotent: attach hourly UTF-8 handlers for agent + scheduler loggers."""
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     cleanup_legacy_logs()
 
     fmt = logging.Formatter(
-        fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        fmt="%(asctime)s [%(levelname)s] %(name)s%(run_tag)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    run_filter = _RunIdFilter()
 
     for category, prefixes in _ROUTES:
         key = category
@@ -60,8 +100,13 @@ def setup_logging(*, level: int = logging.INFO) -> Path:
         if handler is None:
             handler = HourlyCategoryHandler(category)
             handler.setLevel(level)
+            handler.addFilter(run_filter)
             handler.setFormatter(fmt)
             _HANDLERS[key] = handler
+        else:
+            if run_filter not in handler.filters:
+                handler.addFilter(run_filter)
+            handler.setFormatter(fmt)
 
         for name in prefixes:
             lg = logging.getLogger(name)
@@ -69,6 +114,12 @@ def setup_logging(*, level: int = logging.INFO) -> Path:
             if handler not in lg.handlers:
                 lg.addHandler(handler)
             lg.propagate = True
+
+    if "job_run" not in _HANDLERS:
+        job_run_handler = JobRunFileHandler()
+        job_run_handler.setLevel(level)
+        logging.getLogger().addHandler(job_run_handler)
+        _HANDLERS["job_run"] = job_run_handler
 
     logging.getLogger("alphaflow.scheduler").info(
         "logging ready → %s (%s)",

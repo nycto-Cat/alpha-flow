@@ -64,13 +64,18 @@ async def append_run_log(
     status: str,
     message: str = "",
     detail: dict[str, Any] | None = None,
+    run_id: str | None = None,
 ) -> None:
+    from server.scheduler.run_context import current_run
+
+    rid = run_id or current_run()[1]
     factory = get_session_factory()
     async with factory() as db:
         db.add(
             JobRunLog(
                 id=uuid4().hex,
                 job_id=job_id,
+                run_id=rid,
                 status=status,
                 message=message[:4000],
                 detail=dict(detail or {}),
