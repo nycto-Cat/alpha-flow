@@ -2,11 +2,14 @@
 
 Cadence mirrors live jobs:
   - Factor values @ as-of t (qlib / local panel, PIT)
-  - Factor set: created_at <= t and status valid (optionally exclude families)
+  - Factor set: replay_mode controls created_at + eval-as-of eligibility
   - Weights: every ``reweight_every`` trading days, recompute IC/ICIR on
     rolling window ending at previous trading day (≤ t-1); |ICIR| L1-normalize;
     greedy corr prune; freeze between reweights
   - Score → Top20; evaluate with t+1 returns (Spearman IC, EW ret, HS300)
+
+Iron rule: parameter/weight adoption accepts **pit** evidence only;
+apriori/research are for hypothesis generation and must be re-validated in pit or live.
 """
 
 from __future__ import annotations
@@ -30,16 +33,34 @@ from server.research.composite import (
     spearman_ic,
     winsorize_zscore,
 )
-from server.research.factors import _CF_FAMILIES, _MONEY_FLOW_FAMILIES
+from server.research.factor_provenance import (
+    PROVENANCE_CLASSIC,
+    PROVENANCE_MANUAL,
+    PROVENANCE_MINED_LLM,
+    classify_provenance,
+)
+from server.research.factors import (
+    _CF_FAMILIES,
+    _MONEY_FLOW_FAMILIES,
+    eval_passes_gate_metrics,
+    is_reverse_factor,
+)
 from server.storage.db import get_session_factory
-from server.storage.models import Factor, PredictionReplayDaily, PredictionReplayRun, StockDaily
+from server.storage.models import Factor, FactorEvaluation, PredictionReplayDaily, PredictionReplayRun, StockDaily
 
 logger = logging.getLogger(__name__)
 
 IC_WINDOW_DAYS = 60
 DEFAULT_REWEIGHT_EVERY = 20
 DEFAULT_FACTOR_LIMIT = 80
+REPLAY_MODES = frozenset({"pit", "apriori", "research"})
 CAPITAL_FLOW_EXCLUDE = frozenset(_CF_FAMILIES | _MONEY_FLOW_FAMILIES | {"capital_flow", "flow"})
+
+# apriori: classic/manual factors ignore created_at; mined_llm still PIT on created_at
+APRIORI_SELECTION_BIAS_NOTE = (
+    "mined 因子集受全期选择影响有限：仅 classic/manual 全期可用；"
+    "mined_llm 仍按 created_at≤t，污染面小但非零"
+)
 
 
 def _ensure_tools() -> None:
@@ -140,51 +161,189 @@ def prev_trading_day(days: list[date], t: date) -> date | None:
     return cand if cand < t else None
 
 
+def resolve_replay_mode(
+    *,
+    replay_mode: str | None = None,
+    ignore_created_at: bool = False,
+) -> str:
+    """Normalize replay mode; ``ignore_created_at=True`` ≡ ``research`` (backward compat)."""
+    if ignore_created_at:
+        return "research"
+    mode = (replay_mode or "pit").strip().lower()
+    if mode not in REPLAY_MODES:
+        raise ValueError(f"replay_mode must be one of {sorted(REPLAY_MODES)}, got {replay_mode!r}")
+    return mode
+
+
+def _factor_row_to_meta(f: Factor) -> dict[str, Any]:
+    meta = dict(f.meta or {})
+    origin = getattr(f, "origin", None) or meta.get("origin") or "manual"
+    fam = str(meta.get("family") or f.category or "other")
+    provenance = classify_provenance(
+        origin=str(origin),
+        meta=meta,
+        formula=f.formula,
+        name=f.name,
+    )
+    return {
+        "id": f.id,
+        "name": f.name,
+        "formula": f.formula,
+        "universe": f.universe or "CSI300",
+        "family": fam,
+        "created_at": f.created_at.isoformat() if f.created_at else None,
+        "provenance": provenance,
+        "reverse": is_reverse_factor(meta, category=f.category),
+    }
+
+
+def load_factor_pool(
+    as_of: date,
+    *,
+    exclude_families: list[str] | None = None,
+    limit: int = DEFAULT_FACTOR_LIMIT,
+    replay_mode: str = "pit",
+) -> list[dict[str, Any]]:
+    """Candidate factors for replay (no status=valid filter; per-day gate applied later)."""
+    from server.storage.db_sync import sync_session
+
+    mode = resolve_replay_mode(replay_mode=replay_mode)
+    cutoff = datetime(as_of.year, as_of.month, as_of.day, 23, 59, 59, tzinfo=timezone.utc)
+    out: list[dict[str, Any]] = []
+    with sync_session() as db:
+        q = select(Factor).where(Factor.formula.is_not(None))
+        if mode == "pit":
+            q = q.where(Factor.created_at <= cutoff)
+        rows = (
+            db.execute(q.order_by(Factor.created_at.asc()).limit(max(1, min(limit, 80))))
+        ).scalars().all()
+        for f in rows:
+            item = _factor_row_to_meta(f)
+            if _should_exclude(item["family"], exclude_families):
+                continue
+            if not item["formula"]:
+                continue
+            out.append(item)
+    return out
+
+
+def load_eval_asof_index(factor_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+    """factor_id → evaluations sorted by end_date asc."""
+    if not factor_ids:
+        return {}
+    from server.storage.db_sync import sync_session
+
+    idx: dict[str, list[dict[str, Any]]] = {fid: [] for fid in factor_ids}
+    with sync_session() as db:
+        rows = (
+            db.execute(
+                select(FactorEvaluation)
+                .where(FactorEvaluation.factor_id.in_(factor_ids))
+                .order_by(FactorEvaluation.end_date.asc())
+            )
+        ).scalars().all()
+        for ev in rows:
+            idx.setdefault(ev.factor_id, []).append(
+                {
+                    "end_date": str(ev.end_date)[:10],
+                    "ic": ev.ic,
+                    "icir": ev.icir,
+                    "meta": dict(ev.meta or {}),
+                }
+            )
+    return idx
+
+
+def factor_created_at_eligible(f: dict[str, Any], t: date, replay_mode: str) -> bool:
+    if replay_mode == "research":
+        return True
+    prov = str(f.get("provenance") or PROVENANCE_MANUAL)
+    if replay_mode == "apriori" and prov in (PROVENANCE_CLASSIC, PROVENANCE_MANUAL):
+        return True
+    ca = f.get("created_at")
+    if not ca:
+        return True
+    return date.fromisoformat(str(ca)[:10]) <= t
+
+
+def factor_eval_eligible(
+    f: dict[str, Any],
+    prev_td: date,
+    eval_index: dict[str, list[dict[str, Any]]],
+) -> bool:
+    """Latest evaluation with end_date ≤ prev_td must pass IC/ICIR gate."""
+    fid = str(f["id"])
+    evs = eval_index.get(fid) or []
+    prev_s = prev_td.isoformat()
+    latest: dict[str, Any] | None = None
+    for ev in evs:
+        if str(ev.get("end_date") or "")[:10] > prev_s:
+            continue
+        if (ev.get("meta") or {}).get("status") == "failed":
+            continue
+        latest = ev
+    if latest is None:
+        return False
+    reverse = bool(f.get("reverse"))
+    return eval_passes_gate_metrics(
+        ic=latest.get("ic"),
+        icir=latest.get("icir"),
+        meta=latest.get("meta"),
+        reverse=reverse,
+    )
+
+
+def filter_factors_for_day(
+    pool: list[dict[str, Any]],
+    *,
+    t: date,
+    prev_td: date,
+    replay_mode: str,
+    eval_index: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    mode = resolve_replay_mode(replay_mode=replay_mode)
+    out: list[dict[str, Any]] = []
+    for f in pool:
+        if not factor_created_at_eligible(f, t, mode):
+            continue
+        if mode in ("pit", "apriori") and not factor_eval_eligible(f, prev_td, eval_index):
+            continue
+        out.append(f)
+    return out
+
+
 def load_factors_asof(
     as_of: date,
     *,
     exclude_families: list[str] | None = None,
     limit: int = DEFAULT_FACTOR_LIMIT,
     ignore_created_at: bool = False,
+    replay_mode: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Factors with created_at <= as_of EOD and status=valid.
+    """Factors eligible on ``as_of`` under replay mode (pit default).
 
-    ``ignore_created_at``：因子库晚于回放起点批量入库时，允许按「公式已知」做研究回放
-    （仍用 as-of 截面与 ≤t-1 权重窗口，不放松前视）。
-
-    合法用途仅限因子面板调试；启用后 run 会标记 ``contamination_risk=true``（含前视污染）。
+    Legacy ``ignore_created_at=True`` ≡ ``research`` mode.
     """
-    from server.storage.db_sync import sync_session
-
-    cutoff = datetime(as_of.year, as_of.month, as_of.day, 23, 59, 59, tzinfo=timezone.utc)
-    out: list[dict[str, Any]] = []
-    with sync_session() as db:
-        q = select(Factor).where(
-            Factor.status == "valid",
-            Factor.formula.is_not(None),
-        )
-        if not ignore_created_at:
-            q = q.where(Factor.created_at <= cutoff)
-        rows = (
-            db.execute(q.order_by(Factor.created_at.asc()).limit(max(1, min(limit, 80))))
-        ).scalars().all()
-        for f in rows:
-            fam = _family_of_factor(f)
-            if _should_exclude(fam, exclude_families):
-                continue
-            if not f.formula:
-                continue
-            out.append(
-                {
-                    "id": f.id,
-                    "name": f.name,
-                    "formula": f.formula,
-                    "universe": f.universe or "CSI300",
-                    "family": fam,
-                    "created_at": f.created_at.isoformat() if f.created_at else None,
-                }
-            )
-    return out
+    mode = resolve_replay_mode(replay_mode=replay_mode, ignore_created_at=ignore_created_at)
+    pool = load_factor_pool(
+        as_of,
+        exclude_families=exclude_families,
+        limit=limit,
+        replay_mode=mode,
+    )
+    if mode == "research":
+        return pool
+    prev = as_of - timedelta(days=1)
+    while prev.weekday() >= 5:
+        prev -= timedelta(days=1)
+    eval_index = load_eval_asof_index([str(f["id"]) for f in pool])
+    return filter_factors_for_day(
+        pool,
+        t=as_of,
+        prev_td=prev,
+        replay_mode=mode,
+        eval_index=eval_index,
+    )
 
 
 def _panel_to_factor_cs(panel: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
@@ -845,10 +1004,13 @@ def run_replay(
     persist: bool = True,
     factor_limit: int = DEFAULT_FACTOR_LIMIT,
     ignore_created_at: bool = False,
+    replay_mode: str | None = None,
 ) -> dict[str, Any]:
     """Execute walk-forward replay; optionally persist run + daily rows."""
     if end < start:
         raise ValueError("end < start")
+
+    mode = resolve_replay_mode(replay_mode=replay_mode, ignore_created_at=ignore_created_at)
 
     _ensure_tools()
 
@@ -859,15 +1021,16 @@ def run_replay(
     if not trade_days:
         raise RuntimeError(f"no trading days in [{start}, {end}]")
 
-    # Union of factors that exist by end (filter per-day later)
-    all_factors = load_factors_asof(
+    all_factors = load_factor_pool(
         end,
         exclude_families=exclude_families,
         limit=factor_limit,
-        ignore_created_at=ignore_created_at,
+        replay_mode=mode,
     )
     if not all_factors:
-        raise RuntimeError("no valid factors in range")
+        raise RuntimeError("no factors in pool for replay range")
+
+    eval_index = load_eval_asof_index([str(f["id"]) for f in all_factors])
 
     panels, panel_meta = preload_factor_panels(all_factors, start=start, end=end, universe=universe)
     closes = preload_close_panel(start=start, end=end, universe=universe)
@@ -880,19 +1043,23 @@ def run_replay(
     days_since_reweight = reweight_every  # force first day
 
     daily_rows: list[dict[str, Any]] = []
+    factors_available_series: list[dict[str, Any]] = []
     for t in trade_days:
-        factors_t = [
-            f
-            for f in all_factors
-            if ignore_created_at
-            or not f.get("created_at")
-            or date.fromisoformat(str(f["created_at"])[:10]) <= t
-        ]
-        if not factors_t:
-            continue
-
         prev_td = prev_trading_day(calendar, t)
         if prev_td is None:
+            continue
+
+        factors_t = filter_factors_for_day(
+            all_factors,
+            t=t,
+            prev_td=prev_td,
+            replay_mode=mode,
+            eval_index=eval_index,
+        )
+        factors_available_series.append(
+            {"trade_date": t.isoformat(), "n": len(factors_t)}
+        )
+        if not factors_t:
             continue
 
         need_reweight = days_since_reweight >= reweight_every or not frozen_weights
@@ -1040,6 +1207,7 @@ def run_replay(
                     "target_date": t1.isoformat(),
                     "n_scored": len(scores),
                     "n_top_with_ret": len(top_rets),
+                    "factors_available_n": len(factors_t),
                 },
             }
         )
@@ -1055,7 +1223,8 @@ def run_replay(
         "ic_window": IC_WINDOW_DAYS,
         "corr_threshold": CORR_DROP_THRESHOLD,
         "factor_limit": factor_limit,
-        "ignore_created_at": ignore_created_at,
+        "replay_mode": mode,
+        "ignore_created_at": mode == "research",
         "factor_ids": factor_ids,
         "factor_ids_with_panel": with_panel_ids,
         "family_distribution": _family_distribution(all_factors),
@@ -1063,9 +1232,18 @@ def run_replay(
         "cf_estimate_share": panel_meta.get("cf_estimate_share"),
         "cf_factor_ids": (panel_meta.get("cf") or {}).get("cf_factor_ids") or [],
         "skipped_alt_non_cf": panel_meta.get("skipped_alt_non_cf", 0),
+        "factors_available_n_series": factors_available_series,
+        "factors_available_n_mean": round(
+            sum(x["n"] for x in factors_available_series) / max(1, len(factors_available_series)),
+            2,
+        )
+        if factors_available_series
+        else 0,
     }
-    if ignore_created_at:
+    if mode == "research":
         params["contamination_risk"] = True
+    elif mode == "apriori":
+        params["selection_bias_note"] = APRIORI_SELECTION_BIAS_NOTE
     run_id = uuid4().hex
     result = {
         "id": run_id,
@@ -1078,7 +1256,9 @@ def run_replay(
         "status": "done",
         "daily": daily_rows,
         "n_daily": len(daily_rows),
-        "contamination_risk": bool(ignore_created_at),
+        "contamination_risk": mode == "research",
+        "replay_mode": mode,
+        "selection_bias_note": params.get("selection_bias_note"),
     }
     if persist:
         persist_replay_result(result)
@@ -1349,7 +1529,16 @@ async def compare_ab_group(ab_group_id: str) -> dict[str, Any] | None:
 
 def _contamination_risk(params: dict[str, Any] | None) -> bool:
     p = params or {}
+    if p.get("replay_mode") == "research":
+        return True
     return bool(p.get("contamination_risk") or p.get("ignore_created_at"))
+
+
+def _selection_bias_note(params: dict[str, Any] | None) -> str | None:
+    p = params or {}
+    if p.get("replay_mode") == "apriori":
+        return str(p.get("selection_bias_note") or APRIORI_SELECTION_BIAS_NOTE)
+    return None
 
 
 def _run_dict(r: PredictionReplayRun) -> dict[str, Any]:
@@ -1365,6 +1554,8 @@ def _run_dict(r: PredictionReplayRun) -> dict[str, Any]:
         "status": r.status,
         "created_at": r.created_at.isoformat() if r.created_at else None,
         "contamination_risk": _contamination_risk(params),
+        "replay_mode": params.get("replay_mode") or ("research" if params.get("ignore_created_at") else "pit"),
+        "selection_bias_note": _selection_bias_note(params),
     }
 
 

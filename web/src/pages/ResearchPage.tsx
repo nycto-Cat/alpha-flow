@@ -475,6 +475,12 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
     return "muted";
   };
 
+  const provenanceTone = (p: string): "fresh" | "warn" | "muted" | "info" => {
+    if (p === "classic") return "info";
+    if (p === "mined_llm") return "fresh";
+    return "muted";
+  };
+
   const originTone = (o: string): "fresh" | "warn" | "muted" | "info" => {
     if (o === "auto_mined") return "fresh";
     if (o === "qlib_builtin") return "info";
@@ -911,6 +917,11 @@ function FactorsTab({ onError }: { onError: (e: string | null) => void }) {
                             <Badge tone={originTone(f.origin || "manual")}>
                               {f.origin_label || f.origin}
                             </Badge>
+                            {f.provenance ? (
+                              <Badge tone={provenanceTone(String(f.provenance))} title="因子出身分类">
+                                {f.provenance_label || f.provenance}
+                              </Badge>
+                            ) : null}
                             {f.beats_benchmark ? <Badge tone="fresh">超越基准</Badge> : null}
                           </div>
                           <p className="mt-1 text-[12px] text-muted truncate max-w-[320px]">

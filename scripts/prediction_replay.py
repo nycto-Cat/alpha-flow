@@ -5,7 +5,8 @@ Usage:
   uv run python scripts/prediction_replay.py --start 2025-10-01 --end 2026-07-24 --ab
   uv run python scripts/prediction_replay.py --start 2025-10-01 --end 2026-07-24 --reweight-every 20
 
-``--ignore-created-at`` 合法用途仅限因子面板调试；run 会标记 contamination_risk（含前视污染）。
+``--replay-mode`` 默认 pit；research 等价于 ``--ignore-created-at``（向后兼容）。
+参数/权重采纳仅接受 pit 证据；apriori/research 仅供假设生成。
 """
 
 from __future__ import annotations
@@ -33,9 +34,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-persist", action="store_true")
     p.add_argument("--factor-limit", type=int, default=80)
     p.add_argument(
+        "--replay-mode",
+        choices=("pit", "apriori", "research"),
+        default="pit",
+        help="pit=严格时点 | apriori=经典/人工全期 | research=全因子诊断",
+    )
+    p.add_argument(
         "--ignore-created-at",
         action="store_true",
-        help="因子面板调试：忽略 factors.created_at（run 标记 contamination_risk，含前视污染）",
+        help="向后兼容：等价 --replay-mode research",
     )
     args = p.parse_args(argv)
 
@@ -43,6 +50,10 @@ def main(argv: list[str] | None = None) -> int:
     end = date.fromisoformat(args.end[:10])
 
     from server.research import prediction_replay as pr
+
+    mode = str(args.replay_mode or "pit")
+    if args.ignore_created_at:
+        mode = "research"
 
     common = dict(
         start=start,
@@ -52,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
         universe=str(args.universe or "CSI300"),
         persist=not args.no_persist,
         factor_limit=max(1, int(args.factor_limit)),
+        replay_mode=mode,
         ignore_created_at=bool(args.ignore_created_at),
     )
 

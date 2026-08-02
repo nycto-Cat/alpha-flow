@@ -16,15 +16,19 @@ from sqlalchemy import select
 
 from server.research.composite import TOP_LONG, _to_a_code, next_trading_day, spearman_ic
 from server.research.prediction_replay import (
+    APRIORI_SELECTION_BIAS_NOTE,
     DEFAULT_FACTOR_LIMIT,
     DEFAULT_REWEIGHT_EVERY,
     IC_WINDOW_DAYS,
     LookaheadBiasError,
-    load_factors_asof,
+    filter_factors_for_day,
+    load_eval_asof_index,
+    load_factor_pool,
     persist_replay_result,
     preload_close_panel,
     preload_factor_panels,
     prev_trading_day,
+    resolve_replay_mode,
     reweight_factors,
     run_replay,
     score_universe_with_contribs,
@@ -438,6 +442,7 @@ def run_agent_replay(
     persist: bool = True,
     factor_limit: int = DEFAULT_FACTOR_LIMIT,
     ignore_created_at: bool = False,
+    replay_mode: str | None = None,
     llm_model: str | None = None,
     dry_run_llm: bool = False,
 ) -> dict[str, Any]:
@@ -445,6 +450,7 @@ def run_agent_replay(
     if end < start:
         raise ValueError("end < start")
 
+    mode = resolve_replay_mode(replay_mode=replay_mode, ignore_created_at=ignore_created_at)
     window_meta = assert_agent_replay_window(start=start, end=end)
 
     cal_start = start - timedelta(days=IC_WINDOW_DAYS * 2 + 40)
@@ -453,13 +459,15 @@ def run_agent_replay(
     if not trade_days:
         raise RuntimeError(f"no trading days in [{start}, {end}]")
 
-    all_factors = load_factors_asof(
+    all_factors = load_factor_pool(
         end,
         limit=factor_limit,
-        ignore_created_at=ignore_created_at,
+        replay_mode=mode,
     )
     if not all_factors:
-        raise RuntimeError("no valid factors in range")
+        raise RuntimeError("no factors in pool for replay range")
+
+    eval_index = load_eval_asof_index([str(f["id"]) for f in all_factors])
 
     panels, panel_meta = preload_factor_panels(all_factors, start=start, end=end, universe=universe)
     closes = preload_close_panel(start=start, end=end, universe=universe)
@@ -475,20 +483,25 @@ def run_agent_replay(
     pending_decisions: list[dict[str, Any]] = []
     fallback_days = 0
     coverage_vals: list[float] = []
+    factors_available_series: list[dict[str, Any]] = []
     run_id = uuid4().hex
 
     for t in trade_days:
-        factors_t = [
-            f
-            for f in all_factors
-            if ignore_created_at
-            or not f.get("created_at")
-            or date.fromisoformat(str(f["created_at"])[:10]) <= t
-        ]
-        if not factors_t:
-            continue
         prev_td = prev_trading_day(calendar, t)
         if prev_td is None:
+            continue
+
+        factors_t = filter_factors_for_day(
+            all_factors,
+            t=t,
+            prev_td=prev_td,
+            replay_mode=mode,
+            eval_index=eval_index,
+        )
+        factors_available_series.append(
+            {"trade_date": t.isoformat(), "n": len(factors_t)}
+        )
+        if not factors_t:
             continue
 
         need_reweight = days_since_reweight >= reweight_every or not frozen_weights
@@ -633,6 +646,7 @@ def run_agent_replay(
                     "agent_long": long_pick,
                     "agent_short": short_pick,
                     "agent_rationale": parsed.get("rationale") or {},
+                    "factors_available_n": len(factors_t),
                 },
             }
         )
@@ -660,14 +674,24 @@ def run_agent_replay(
         "universe": universe,
         "mode": "agent",
         "factor_limit": factor_limit,
-        "ignore_created_at": ignore_created_at,
+        "replay_mode": mode,
+        "ignore_created_at": mode == "research",
         "factor_ids": factor_ids,
         "factor_ids_with_panel": with_panel_ids,
         "cf_estimate_share": panel_meta.get("cf_estimate_share"),
+        "factors_available_n_series": factors_available_series,
+        "factors_available_n_mean": round(
+            sum(x["n"] for x in factors_available_series) / max(1, len(factors_available_series)),
+            2,
+        )
+        if factors_available_series
+        else 0,
         **window_meta,
     }
-    if ignore_created_at:
+    if mode == "research":
         params["contamination_risk"] = True
+    elif mode == "apriori":
+        params["selection_bias_note"] = APRIORI_SELECTION_BIAS_NOTE
 
     result = {
         "id": run_id,
@@ -680,7 +704,11 @@ def run_agent_replay(
         "status": "done",
         "daily": daily_rows,
         "n_daily": len(daily_rows),
-        "contamination_risk": bool(ignore_created_at or window_meta.get("knowledge_contamination_risk")),
+        "contamination_risk": bool(
+            mode == "research" or window_meta.get("knowledge_contamination_risk")
+        ),
+        "replay_mode": mode,
+        "selection_bias_note": params.get("selection_bias_note"),
     }
     if persist:
         persist_replay_result(result)

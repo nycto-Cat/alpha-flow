@@ -19,6 +19,7 @@ from server.core.model_provider import ModelProvider, ModelProviderError
 from server.core.roles import get_role
 from server.core.tools import run_tool
 from server.research.alt_factors import ORIGIN_ALT, build_alt_panel, is_alt_expression, parse_alt_expression
+from server.research.factor_provenance import PROVENANCE_MINED_LLM
 from server.research.expr_eval import apply_expression, attach_forward_returns
 from server.research.expression_engine import (
     ALLOWED_FIELDS,
@@ -1046,6 +1047,7 @@ async def ingest_if_passed(
         origin=resolved_origin,
         meta={
             "origin": resolved_origin,
+            "provenance": PROVENANCE_MINED_LLM,
             "rationale": hyp,
             "hypothesis": hyp,
             "source": source

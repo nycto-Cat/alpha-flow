@@ -8,6 +8,8 @@ import { Badge, Button, Card } from "../../components/ui";
 import { accentAlpha, useThemeTokens } from "../../styles/tokens";
 import { cnTodayYmd } from "../../lib/dataAsOf";
 
+type ReplayMode = "pit" | "apriori" | "research";
+
 type ReplayRun = {
   id: string;
   start_date: string;
@@ -16,6 +18,8 @@ type ReplayRun = {
   ab_label?: string | null;
   ab_group_id?: string | null;
   contamination_risk?: boolean;
+  replay_mode?: ReplayMode | string;
+  selection_bias_note?: string | null;
   summary?: {
     n_days?: number;
     mean_ic?: number | null;
@@ -34,7 +38,45 @@ type ReplayDaily = {
   top20_ret?: number | null;
   bench_ret?: number | null;
   hit?: number | null;
+  meta?: { factors_available_n?: number; context_coverage?: number | null };
 };
+
+function replayModeOf(r: ReplayRun): ReplayMode {
+  const m = (r.replay_mode || r.params?.replay_mode || "pit") as ReplayMode;
+  if (m === "research" || r.params?.ignore_created_at) return "research";
+  if (m === "apriori") return "apriori";
+  return "pit";
+}
+
+function replayModeLabel(mode: ReplayMode): string {
+  switch (mode) {
+    case "pit":
+      return "PIT";
+    case "apriori":
+      return "先验";
+    case "research":
+      return "研究";
+    default: {
+      const _x: never = mode;
+      return _x;
+    }
+  }
+}
+
+function replayModeTitle(mode: ReplayMode): string {
+  switch (mode) {
+    case "pit":
+      return "严格时点回放 · 结果可用于参数采纳";
+    case "apriori":
+      return "经典/人工因子全期可用 · 策略方向研究（不可用于采纳）";
+    case "research":
+      return "全因子 · 管道/公式诊断（不可用于采纳，标记污染）";
+    default: {
+      const _x: never = mode;
+      return _x;
+    }
+  }
+}
 
 function rollingMean(xs: (number | null | undefined)[], window: number): (number | null)[] {
   const out: (number | null)[] = [];
@@ -59,7 +101,7 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
   const [ab, setAb] = useState(true);
   const [abMode, setAbMode] = useState<"capital_flow" | "agent">("capital_flow");
   const [factorLimit, setFactorLimit] = useState(80);
-  const [ignoreCreatedAt, setIgnoreCreatedAt] = useState(false);
+  const [replayMode, setReplayMode] = useState<ReplayMode>("pit");
   const [running, setRunning] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [agentDecisions, setAgentDecisions] = useState<any[]>([]);
@@ -146,7 +188,7 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
           ab_mode: abMode,
           factor_limit: factorLimit,
           reweight_every: 20,
-          ignore_created_at: ignoreCreatedAt,
+          replay_mode: replayMode,
         }),
       });
       if (!res.ok) throw new Error(await res.text());
@@ -183,6 +225,45 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
     }
     return null;
   });
+
+  const factorsAvailableSeries = useMemo(() => {
+    const fromParams = selected?.params?.factors_available_n_series;
+    if (Array.isArray(fromParams) && fromParams.length) {
+      return fromParams as { trade_date: string; n: number }[];
+    }
+    return daily.map((d) => ({
+      trade_date: d.trade_date,
+      n: d.meta?.factors_available_n ?? 0,
+    }));
+  }, [daily, selected?.params?.factors_available_n_series]);
+
+  const factorsAvailableOption = useMemo(() => {
+    return {
+      backgroundColor: "transparent",
+      grid: { left: 44, right: 16, top: 28, bottom: 28 },
+      tooltip: { trigger: "axis" },
+      xAxis: {
+        type: "category",
+        data: factorsAvailableSeries.map((d) => d.trade_date),
+        axisLabel: { color: tokens.text.muted, fontSize: 10 },
+      },
+      yAxis: {
+        type: "value",
+        minInterval: 1,
+        axisLabel: { color: tokens.text.muted },
+        splitLine: { lineStyle: { color: tokens.border.line } },
+      },
+      series: [
+        {
+          name: "参与因子数",
+          type: "line",
+          smooth: true,
+          data: factorsAvailableSeries.map((d) => d.n),
+          itemStyle: { color: tokens.info },
+        },
+      ],
+    };
+  }, [factorsAvailableSeries, tokens]);
 
   const icOption = useMemo(() => {
     return {
@@ -405,7 +486,7 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
           <div>
             <p className="text-[13px] font-medium text-ink">历史回放（walk-forward）</p>
             <p className="text-[11px] text-muted">
-              防前视：权重窗口 ≤ t-1 · 每 20 日重估 |ICIR| · A/B 可剔除资金流因子族
+              防前视：权重窗口 ≤ t-1 · 参数/权重采纳仅接受 PIT 证据
             </p>
           </div>
           <div className="flex flex-wrap items-end gap-2">
@@ -455,18 +536,21 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
                 onChange={(e) => setFactorLimit(Number(e.target.value) || 80)}
               />
             </label>
-            <label className="flex max-w-xs flex-col gap-0.5 text-[11px] text-muted">
-              <span className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={ignoreCreatedAt}
-                  onChange={(e) => setIgnoreCreatedAt(e.target.checked)}
-                />
-                忽略因子入库时间
-              </span>
-              {ignoreCreatedAt ? (
-                <span className="text-up">
-                  启用后将使用未来因子评估历史，结果含前视污染，仅供调试
+            <label className="flex flex-col gap-0.5 text-[11px] text-muted">
+              <span>回放模式</span>
+              <select
+                className="min-w-[11rem] rounded border border-line bg-base px-2 py-1 text-[12px] text-ink"
+                value={replayMode}
+                onChange={(e) => setReplayMode(e.target.value as ReplayMode)}
+                title={replayModeTitle(replayMode)}
+              >
+                <option value="pit">PIT · 严格时点（可采纳）</option>
+                <option value="apriori">先验 · 经典/人工全期</option>
+                <option value="research">研究 · 全因子诊断</option>
+              </select>
+              {replayMode !== "pit" ? (
+                <span className={replayMode === "research" ? "text-up" : "text-warn"}>
+                  {replayModeTitle(replayMode)}
                 </span>
               ) : null}
             </label>
@@ -487,7 +571,9 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
           </p>
         ) : (
           <ul className="max-h-56 divide-y divide-line overflow-auto">
-            {runs.map((r) => (
+            {runs.map((r) => {
+              const mode = replayModeOf(r);
+              return (
               <li key={r.id} className="flex items-stretch">
                 <button
                   type="button"
@@ -502,10 +588,18 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
                     <span className="font-num text-[12px] text-ink">
                       {r.start_date} → {r.end_date}
                     </span>
+                    <Badge tone={mode === "pit" ? "fresh" : mode === "apriori" ? "warn" : "muted"} title={replayModeTitle(mode)}>
+                      {replayModeLabel(mode)}
+                    </Badge>
                     {r.ab_label ? <Badge tone="info">{r.ab_label}</Badge> : null}
-                    {r.contamination_risk || r.params?.ignore_created_at ? (
+                    {r.contamination_risk || mode === "research" ? (
                       <Badge tone="up" title="含前视污染，仅供调试">
                         前视污染
+                      </Badge>
+                    ) : null}
+                    {mode === "apriori" ? (
+                      <Badge tone="warn" title={String(r.selection_bias_note || r.params?.selection_bias_note || "")}>
+                        选择偏差
                       </Badge>
                     ) : null}
                     <p className="mt-0.5 text-[11px] text-muted">
@@ -533,7 +627,8 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
                   {deletingId === r.id ? "…" : "删除"}
                 </button>
               </li>
-            ))}
+            );
+            })}
           </ul>
         )}
         <div className="border-t border-line px-3">
@@ -557,12 +652,35 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
             <span>
               选中 {selected.start_date}→{selected.end_date}
             </span>
+            {(() => {
+              const mode = replayModeOf(selected);
+              return (
+                <>
+                  <Badge tone={mode === "pit" ? "fresh" : mode === "apriori" ? "warn" : "muted"} title={replayModeTitle(mode)}>
+                    {replayModeLabel(mode)}
+                  </Badge>
+                  {selected.contamination_risk || mode === "research" ? (
+                    <Badge tone="up" title="含前视污染，仅供调试">
+                      前视污染
+                    </Badge>
+                  ) : null}
+                  {mode === "apriori" ? (
+                    <Badge tone="warn" title={String(selected.selection_bias_note || selected.params?.selection_bias_note || "")}>
+                      选择偏差
+                    </Badge>
+                  ) : null}
+                </>
+              );
+            })()}
             {selected.ab_label ? <Badge tone="info">{selected.ab_label}</Badge> : null}
-            {selected.contamination_risk || selected.params?.ignore_created_at ? (
-              <Badge tone="up" title="含前视污染，仅供调试">
-                前视污染
-              </Badge>
-            ) : null}
+            <span>
+              均参与因子{" "}
+              <span className="font-num text-ink">
+                {selected.params?.factors_available_n_mean == null
+                  ? "—"
+                  : Number(selected.params.factors_available_n_mean).toFixed(1)}
+              </span>
+            </span>
             <span>
               mean IC{" "}
               <span className="font-num text-ink">
@@ -576,7 +694,7 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
               </span>
             </span>
           </div>
-          <div className="grid gap-3 lg:grid-cols-3">
+          <div className="grid gap-3 lg:grid-cols-2 xl:grid-cols-4">
             <Card>
               <div className="border-b border-line px-3 py-2 text-[12px] text-muted">每日 IC + 20日均值</div>
               {daily.length === 0 ? (
@@ -601,6 +719,14 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
                 <p className="px-3 py-8 text-center text-[12px] text-muted">无日频点</p>
               ) : (
                 <ReactECharts option={hitOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
+              )}
+            </Card>
+            <Card>
+              <div className="border-b border-line px-3 py-2 text-[12px] text-muted">每日参与因子数</div>
+              {factorsAvailableSeries.length === 0 ? (
+                <p className="px-3 py-8 text-center text-[12px] text-muted">无日频点</p>
+              ) : (
+                <ReactECharts option={factorsAvailableOption} style={{ height: 220 }} opts={{ renderer: "canvas" }} />
               )}
             </Card>
           </div>

@@ -93,6 +93,7 @@ def main() -> int:
 
                 meta: dict[str, Any] = {
                     "origin": "qlib_builtin",
+                    "provenance": "classic",
                     "family": item["family"],
                     "family_label": item["family_label"],
                     "description": item["description"],

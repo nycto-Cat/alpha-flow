@@ -50,6 +50,34 @@ _BATCH_SIZE_DEFAULT = 50
 _BATCH_SIZE_CAP = 50
 
 
+def is_reverse_factor(meta: dict[str, Any] | None, *, category: str | None = None) -> bool:
+    m = meta or {}
+    if m.get("reverse"):
+        return True
+    fam = str(m.get("family") or category or "")
+    return fam in _CF_FAMILIES
+
+
+def eval_passes_gate(ev: FactorEvaluation | None, *, reverse: bool = False) -> bool:
+    """|IC|≥0.02 and ICIR≥0.3 (reverse families: |ICIR|)."""
+    return _status_from_eval(ev, reverse=reverse) == STATUS_VALID
+
+
+def eval_passes_gate_metrics(
+    *,
+    ic: float | None,
+    icir: float | None,
+    meta: dict[str, Any] | None = None,
+    reverse: bool = False,
+) -> bool:
+    if (meta or {}).get("status") == EVAL_META_FAILED:
+        return False
+    if ic is None or icir is None:
+        return False
+    icir_val = abs(float(icir)) if reverse else float(icir)
+    return abs(float(ic)) >= 0.02 and icir_val >= 0.3
+
+
 def _status_from_eval(ev: FactorEvaluation | None, *, reverse: bool = False) -> str:
     if ev is None:
         return STATUS_UNEVALUATED
@@ -121,8 +149,16 @@ def _factor_display_name(*, name: str, origin: str, formula: str | None) -> str:
 
 
 def factor_to_dict(row: Factor, *, latest: FactorEvaluation | None = None) -> dict[str, Any]:
+    from server.research.factor_provenance import PROVENANCE_LABELS, classify_provenance
+
     origin = getattr(row, "origin", None) or (row.meta or {}).get("origin") or "manual"
     meta = dict(row.meta or {})
+    provenance = classify_provenance(
+        origin=str(origin),
+        meta=meta,
+        formula=row.formula,
+        name=row.name,
+    )
     family = meta.get("family") or row.category
     cov, cov_label, cov_detail = _display_coverage(row, latest)
     status_label = (
@@ -164,6 +200,8 @@ def factor_to_dict(row: Factor, *, latest: FactorEvaluation | None = None) -> di
         "frequency": row.frequency,
         "status": row.status,
         "origin": origin,
+        "provenance": provenance,
+        "provenance_label": PROVENANCE_LABELS.get(provenance, provenance),
         "origin_label": {
             "auto_mined": "模板挖掘",
             "llm_mined": "LLM挖掘",
@@ -225,7 +263,12 @@ async def upsert_factor(
     status: str | None = None,
 ) -> dict[str, Any]:
     factory = get_session_factory()
+    from server.research.factor_provenance import classify_provenance, provenance_for_origin
+
     resolved_origin = origin or (meta or {}).get("origin") or "manual"
+    merged_meta = dict(meta or {})
+    if "provenance" not in merged_meta:
+        merged_meta["provenance"] = provenance_for_origin(str(resolved_origin))
     async with factory() as db:
         q = select(Factor).where(Factor.name == name)
         existing = (await db.execute(q)).scalar_one_or_none()
@@ -237,7 +280,15 @@ async def upsert_factor(
             if hasattr(existing, "origin") and origin:
                 existing.origin = str(resolved_origin)
             if meta:
-                existing.meta = {**(existing.meta or {}), **meta}
+                patch = dict(meta)
+                if "provenance" not in patch:
+                    patch["provenance"] = classify_provenance(
+                        origin=str(getattr(existing, "origin", None) or resolved_origin),
+                        meta={**(existing.meta or {}), **patch},
+                        formula=formula or existing.formula,
+                        name=name,
+                    )
+                existing.meta = {**(existing.meta or {}), **patch}
             # Seed/upsert must not demote unevaluated→待数据; promote is job's job
             if (
                 status == STATUS_UNEVALUATED
@@ -256,7 +307,15 @@ async def upsert_factor(
             frequency=frequency,
             status=status or STATUS_UNEVALUATED,
             origin=str(resolved_origin),
-            meta=dict(meta or {}),
+            meta={
+                **merged_meta,
+                "provenance": classify_provenance(
+                    origin=str(resolved_origin),
+                    meta=merged_meta,
+                    formula=formula,
+                    name=name,
+                ),
+            },
         )
         db.add(row)
         await db.commit()

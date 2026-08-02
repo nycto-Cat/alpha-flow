@@ -411,6 +411,7 @@ class ReplayRunBody(BaseModel):
     reweight_every: int = 20
     top_n: int = 20
     universe: str = "CSI300"
+    replay_mode: str = "pit"
     ignore_created_at: bool = False
     factor_limit: int = 80
     dry_run_llm: bool = False
@@ -440,6 +441,9 @@ async def api_predictions_replay_run(body: ReplayRunBody) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"bad date: {exc}") from exc
 
     def _run() -> dict[str, Any]:
+        mode = (body.replay_mode or "pit").strip().lower()
+        if body.ignore_created_at:
+            mode = "research"
         kw = dict(
             start=start,
             end=end,
@@ -447,6 +451,7 @@ async def api_predictions_replay_run(body: ReplayRunBody) -> dict[str, Any]:
             top_n=max(1, int(body.top_n)),
             universe=body.universe or "CSI300",
             persist=True,
+            replay_mode=mode,
             ignore_created_at=bool(body.ignore_created_at),
             factor_limit=max(1, min(int(body.factor_limit), 80)),
         )
