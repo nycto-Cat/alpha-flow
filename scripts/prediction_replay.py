@@ -31,7 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--top-n", type=int, default=20)
     p.add_argument("--universe", default="CSI300")
     p.add_argument("--no-persist", action="store_true")
-    p.add_argument("--factor-limit", type=int, default=40)
+    p.add_argument("--factor-limit", type=int, default=80)
     p.add_argument(
         "--ignore-created-at",
         action="store_true",

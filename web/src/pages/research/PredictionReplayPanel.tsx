@@ -57,9 +57,13 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
   const [start, setStart] = useState("2025-10-01");
   const [end, setEnd] = useState("2026-07-24");
   const [ab, setAb] = useState(true);
+  const [abMode, setAbMode] = useState<"capital_flow" | "agent">("capital_flow");
+  const [factorLimit, setFactorLimit] = useState(80);
   const [ignoreCreatedAt, setIgnoreCreatedAt] = useState(false);
   const [running, setRunning] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [agentDecisions, setAgentDecisions] = useState<any[]>([]);
+  const [detailDay, setDetailDay] = useState<string | null>(null);
 
   const loadList = useCallback(async () => {
     setLoading(true);
@@ -89,9 +93,18 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
       const data = (await res.json()) as ReplayRun;
       setSelected(data);
       setAbCompare(null);
+      setAgentDecisions([]);
+      setDetailDay(null);
       if (data.ab_group_id) {
         const abRes = await fetch(`/api/predictions/replay/ab/${data.ab_group_id}`);
         if (abRes.ok) setAbCompare(await abRes.json());
+      }
+      if (data.ab_label === "agent" || data.params?.mode === "agent") {
+        const decRes = await fetch(`/api/predictions/replay/${id}/agent-decisions?limit=200`);
+        if (decRes.ok) {
+          const decData = await decRes.json();
+          setAgentDecisions(decData.items || []);
+        }
       }
       onError(null);
     } catch (e) {
@@ -130,6 +143,8 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
           start,
           end,
           ab,
+          ab_mode: abMode,
+          factor_limit: factorLimit,
           reweight_every: 20,
           ignore_created_at: ignoreCreatedAt,
         }),
@@ -146,7 +161,10 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
   };
 
   const daily = selected?.daily || [];
-  const invalidAb = Boolean(abCompare?.compare?.invalid || abCompare?.compare?.factor_diff?.invalid);
+  const isAgentAb = abCompare?.compare?.ab_mode === "agent";
+  const invalidAb = Boolean(
+    !isAgentAb && (abCompare?.compare?.invalid || abCompare?.compare?.factor_diff?.invalid),
+  );
   const invalidMsg =
     abCompare?.compare?.invalid_message ||
     abCompare?.compare?.factor_diff?.message ||
@@ -269,6 +287,53 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
   }, [daily, hitRoll, tokens]);
 
   const abDailyOption = useMemo(() => {
+    if (isAgentAb && abCompare?.factor_only?.daily && abCompare?.agent?.daily) {
+      const factorD: ReplayDaily[] = abCompare.factor_only.daily;
+      const agentD: ReplayDaily[] = abCompare.agent.daily;
+      const dates = factorD.map((d) => d.trade_date);
+      let cumF = 0;
+      let cumA = 0;
+      const excessF = factorD.map((d) => {
+        if (d.top20_ret != null && d.bench_ret != null) {
+          cumF += d.top20_ret - d.bench_ret;
+          return cumF;
+        }
+        return null;
+      });
+      const excessA = agentD.map((d) => {
+        if (d.top20_ret != null && d.bench_ret != null) {
+          cumA += d.top20_ret - d.bench_ret;
+          return cumA;
+        }
+        return null;
+      });
+      return {
+        backgroundColor: "transparent",
+        grid: { left: 48, right: 16, top: 28, bottom: 28 },
+        legend: {
+          data: ["纯因子·累计超额", "Agent·累计超额"],
+          textStyle: { color: tokens.text.muted, fontSize: 11 },
+        },
+        tooltip: { trigger: "axis" },
+        xAxis: {
+          type: "category",
+          data: dates,
+          axisLabel: { color: tokens.text.muted, fontSize: 10 },
+        },
+        yAxis: {
+          type: "value",
+          axisLabel: {
+            color: tokens.text.muted,
+            formatter: (v: number) => `${(v * 100).toFixed(1)}%`,
+          },
+          splitLine: { lineStyle: { color: tokens.border.line } },
+        },
+        series: [
+          { name: "纯因子·累计超额", type: "line", data: excessF, itemStyle: { color: tokens.accent } },
+          { name: "Agent·累计超额", type: "line", data: excessA, itemStyle: { color: tokens.warn } },
+        ],
+      };
+    }
     if (!abCompare?.full?.daily || !abCompare?.no_capital_flow?.daily) return null;
     const fullD: ReplayDaily[] = abCompare.full.daily;
     const ncfD: ReplayDaily[] = abCompare.no_capital_flow.daily;
@@ -301,7 +366,37 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
         { name: "无资金流·IC滚动", type: "line", data: roll(ncfD), itemStyle: { color: tokens.warn } },
       ],
     };
-  }, [abCompare, tokens]);
+  }, [abCompare, isAgentAb, tokens]);
+
+  const coverageOption = useMemo(() => {
+    if (!isAgentAb || !abCompare?.agent?.daily?.length) return null;
+    const rows = abCompare.agent.daily as { trade_date: string; meta?: { context_coverage?: number } }[];
+    return {
+      backgroundColor: "transparent",
+      grid: { left: 44, right: 16, top: 28, bottom: 28 },
+      tooltip: { trigger: "axis" },
+      xAxis: {
+        type: "category",
+        data: rows.map((d) => d.trade_date),
+        axisLabel: { color: tokens.text.muted, fontSize: 10 },
+      },
+      yAxis: {
+        type: "value",
+        min: 0,
+        max: 1,
+        axisLabel: { color: tokens.text.muted, formatter: (v: number) => `${(v * 100).toFixed(0)}%` },
+        splitLine: { lineStyle: { color: tokens.border.line } },
+      },
+      series: [
+        {
+          name: "证据覆盖度",
+          type: "line",
+          data: rows.map((d) => d.meta?.context_coverage ?? null),
+          itemStyle: { color: tokens.info },
+        },
+      ],
+    };
+  }, [abCompare, isAgentAb, tokens]);
 
   return (
     <div className="space-y-4">
@@ -338,6 +433,27 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
             <label className="flex items-center gap-1 text-[11px] text-muted">
               <input type="checkbox" checked={ab} onChange={(e) => setAb(e.target.checked)} />
               A/B
+            </label>
+            {ab ? (
+              <select
+                className="rounded border border-line bg-base px-2 py-1 text-[12px] text-ink"
+                value={abMode}
+                onChange={(e) => setAbMode(e.target.value as "capital_flow" | "agent")}
+              >
+                <option value="capital_flow">资金流消融</option>
+                <option value="agent">Agent 判断对比</option>
+              </select>
+            ) : null}
+            <label className="flex items-center gap-1 text-[11px] text-muted">
+              factor_limit
+              <input
+                type="number"
+                min={10}
+                max={80}
+                className="w-14 rounded border border-line bg-base px-1 py-1 font-num text-[12px] text-ink"
+                value={factorLimit}
+                onChange={(e) => setFactorLimit(Number(e.target.value) || 80)}
+              />
             </label>
             <label className="flex max-w-xs flex-col gap-0.5 text-[11px] text-muted">
               <span className="flex items-center gap-1">
@@ -494,10 +610,31 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
       {abCompare?.compare ? (
         <Card>
           <div className="border-b border-line px-4 py-2">
-            <p className="text-[13px] font-medium text-ink">A/B 对比（全量 vs 剔除资金流）</p>
+            <p className="text-[13px] font-medium text-ink">
+              {isAgentAb ? "A/B 对比（纯因子 vs Agent 判断）" : "A/B 对比（全量 vs 剔除资金流）"}
+            </p>
+            {(selected?.contamination_risk || abCompare.compare.fallback_days > 0) && isAgentAb ? (
+              <p className="mt-2 rounded border border-up/40 bg-up/10 px-3 py-2 text-[12px] text-up">
+                {selected?.contamination_risk ? "含前视污染风险 · " : ""}
+                Agent fallback 天数 {abCompare.compare.fallback_days ?? 0}（parse 失败日指标为 NULL，未用机械顶替）
+              </p>
+            ) : null}
             {invalidAb ? (
               <p className="mt-2 rounded border border-up/40 bg-up/10 px-3 py-2 text-[12px] font-medium text-up">
                 {invalidMsg}
+              </p>
+            ) : isAgentAb ? (
+              <p className="mt-1 font-num text-[12px] text-muted">
+                Δmean IC = {abCompare.compare.mean_ic_delta ?? "—"} · ΔICIR ={" "}
+                {abCompare.compare.icir_delta ?? "—"} · Δ累计超额 ={" "}
+                {abCompare.compare.cum_excess_delta == null
+                  ? "—"
+                  : `${(Number(abCompare.compare.cum_excess_delta) * 100).toFixed(2)}%`}
+                · 平均证据覆盖{" "}
+                {abCompare.compare.context_coverage_mean == null
+                  ? "—"
+                  : `${(Number(abCompare.compare.context_coverage_mean) * 100).toFixed(0)}%`}
+                <span className="ml-2 text-[11px]">（正 delta = Agent 优于纯因子）</span>
               </p>
             ) : (
               <p className="mt-1 font-num text-[12px] text-muted">
@@ -509,7 +646,7 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
                 <span className="ml-2 text-[11px]">（正值 = 纳入资金流后更高）</span>
               </p>
             )}
-            {abCompare.compare.factor_diff?.only_full?.length ? (
+            {!isAgentAb && abCompare.compare.factor_diff?.only_full?.length ? (
               <p className="mt-1 text-[11px] text-muted">
                 全量独有面板因子 {abCompare.compare.factor_diff.only_full.length} 个
                 {abCompare.full?.params?.cf_estimate_share != null
@@ -527,6 +664,55 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
           ) : (
             <p className="px-4 py-6 text-[12px] text-muted">缺少配对日频序列</p>
           )}
+          {isAgentAb && coverageOption ? (
+            <div className="border-t border-line px-2 pb-2">
+              <p className="px-2 py-2 text-[12px] text-muted">Agent 证据覆盖度（有卡片的候选占比）</p>
+              <ReactECharts option={coverageOption} style={{ height: 180 }} opts={{ renderer: "canvas" }} />
+            </div>
+          ) : null}
+        </Card>
+      ) : null}
+
+      {selected?.ab_label === "agent" && agentDecisions.length > 0 ? (
+        <Card>
+          <div className="border-b border-line px-4 py-2 text-[13px] font-medium text-ink">
+            Agent 每日决策明细
+          </div>
+          <ul className="max-h-64 divide-y divide-line overflow-auto">
+            {agentDecisions.map((d) => (
+              <li key={d.id}>
+                <button
+                  type="button"
+                  className="w-full px-4 py-2 text-left hover:bg-elevated/40"
+                  onClick={() => setDetailDay(detailDay === d.trade_date ? null : d.trade_date)}
+                >
+                  <span className="font-num text-[12px] text-ink">{d.trade_date}</span>
+                  {d.fallback ? <Badge tone="up">fallback</Badge> : null}
+                  <span className="ml-2 text-[11px] text-muted">
+                    覆盖 {(d.context_coverage == null ? "—" : `${(Number(d.context_coverage) * 100).toFixed(0)}%`)}
+                  </span>
+                </button>
+                {detailDay === d.trade_date ? (
+                  <div className="border-t border-line bg-elevated/20 px-4 py-2 text-[11px] text-muted">
+                    <p className="text-ink">
+                      多头 {(d.parsed?.long || []).join(", ") || "—"} · 空头{" "}
+                      {(d.parsed?.short || []).join(", ") || "—"}
+                    </p>
+                    {d.parsed?.rationale ? (
+                      <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap text-[10px]">
+                        {JSON.stringify(d.parsed.rationale, null, 2)}
+                      </pre>
+                    ) : null}
+                    {d.raw_response ? (
+                      <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap text-[10px] opacity-70">
+                        {String(d.raw_response).slice(0, 1200)}
+                      </pre>
+                    ) : null}
+                  </div>
+                ) : null}
+              </li>
+            ))}
+          </ul>
         </Card>
       ) : null}
     </div>

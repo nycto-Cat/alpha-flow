@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 IC_WINDOW_DAYS = 60
 DEFAULT_REWEIGHT_EVERY = 20
+DEFAULT_FACTOR_LIMIT = 80
 CAPITAL_FLOW_EXCLUDE = frozenset(_CF_FAMILIES | _MONEY_FLOW_FAMILIES | {"capital_flow", "flow"})
 
 
@@ -143,7 +144,7 @@ def load_factors_asof(
     as_of: date,
     *,
     exclude_families: list[str] | None = None,
-    limit: int = 40,
+    limit: int = DEFAULT_FACTOR_LIMIT,
     ignore_created_at: bool = False,
 ) -> list[dict[str, Any]]:
     """Factors with created_at <= as_of EOD and status=valid.
@@ -742,8 +743,64 @@ def score_universe(
     return scores
 
 
-def summarize_daily(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    ics = [float(r["ic"]) for r in rows if r.get("ic") is not None]
+def score_universe_with_contribs(
+    *,
+    as_of: date,
+    factor_meta: list[dict[str, Any]],
+    panels: dict[str, dict[str, dict[str, float]]],
+    weights: dict[str, float],
+    flips: dict[str, bool],
+    kept: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Per-symbol composite score plus top factor contributions."""
+    meta_by = {f["id"]: f for f in factor_meta}
+    factor_zs: dict[str, dict[str, float]] = {}
+    for fid in kept:
+        raw = (panels.get(fid) or {}).get(as_of.isoformat()) or {}
+        z = winsorize_zscore(raw)
+        if z is not None and len(z) >= 5:
+            factor_zs[fid] = z
+    if not factor_zs:
+        return {}
+    use = [fid for fid in kept if fid in factor_zs] or list(factor_zs.keys())
+    all_syms: set[str] = set()
+    for fid in use:
+        all_syms |= set(factor_zs[fid])
+    out: dict[str, dict[str, Any]] = {}
+    for sym in all_syms:
+        contribs: list[dict[str, Any]] = []
+        total = 0.0
+        for fid in use:
+            zmap = factor_zs.get(fid) or {}
+            if sym not in zmap:
+                continue
+            z = zmap[sym]
+            if not math.isfinite(z):
+                continue
+            signed = -z if flips.get(fid) else z
+            c = float(weights.get(fid, 0.0)) * signed
+            if not math.isfinite(c):
+                continue
+            total += c
+            fm = meta_by.get(fid) or {}
+            contribs.append(
+                {
+                    "name": fm.get("name") or fid,
+                    "contribution": round(c, 6),
+                    "z": round(signed, 6),
+                }
+            )
+        if contribs:
+            contribs.sort(key=lambda x: abs(float(x["contribution"])), reverse=True)
+            out[sym] = {"score": total, "contribs": contribs[:3]}
+    return out
+
+
+def summarize_daily(rows: list[dict[str, Any]], *, exclude_agent_fallback: bool = False) -> dict[str, Any]:
+    usable = rows
+    if exclude_agent_fallback:
+        usable = [r for r in rows if not (r.get("meta") or {}).get("agent_fallback")]
+    ics = [float(r["ic"]) for r in usable if r.get("ic") is not None]
     mean_ic = sum(ics) / len(ics) if ics else None
     if ics and len(ics) >= 2:
         mu = mean_ic or 0.0
@@ -754,23 +811,23 @@ def summarize_daily(rows: list[dict[str, Any]]) -> dict[str, Any]:
         icir = None
     cum_excess = 0.0
     n_ex = 0
-    for r in rows:
+    for r in usable:
         if r.get("top20_ret") is not None and r.get("bench_ret") is not None:
             cum_excess += float(r["top20_ret"]) - float(r["bench_ret"])
             n_ex += 1
-    hits = [float(r["hit"]) for r in rows if r.get("hit") is not None]
+    hits = [float(r["hit"]) for r in usable if r.get("hit") is not None]
     return {
-        "n_days": len(rows),
+        "n_days": len(usable),
         "mean_ic": round(mean_ic, 6) if mean_ic is not None else None,
         "icir": round(icir, 6) if icir is not None else None,
         "cum_excess": round(cum_excess, 6) if n_ex else None,
         "mean_hit": round(sum(hits) / len(hits), 4) if hits else None,
         "mean_top20_ret": round(
-            sum(float(r["top20_ret"]) for r in rows if r.get("top20_ret") is not None)
-            / max(1, sum(1 for r in rows if r.get("top20_ret") is not None)),
+            sum(float(r["top20_ret"]) for r in usable if r.get("top20_ret") is not None)
+            / max(1, sum(1 for r in usable if r.get("top20_ret") is not None)),
             6,
         )
-        if any(r.get("top20_ret") is not None for r in rows)
+        if any(r.get("top20_ret") is not None for r in usable)
         else None,
     }
 
@@ -786,7 +843,7 @@ def run_replay(
     ab_label: str | None = None,
     ab_group_id: str | None = None,
     persist: bool = True,
-    factor_limit: int = 40,
+    factor_limit: int = DEFAULT_FACTOR_LIMIT,
     ignore_created_at: bool = False,
 ) -> dict[str, Any]:
     """Execute walk-forward replay; optionally persist run + daily rows."""
@@ -1204,6 +1261,44 @@ async def compare_ab_group(ab_group_id: str) -> dict[str, Any] | None:
     if len(rows) < 2:
         return None
     by_label = {r.ab_label or r.id: r for r in rows}
+    if "factor_only" in by_label and "agent" in by_label:
+        factor_run = by_label["factor_only"]
+        agent_run = by_label["agent"]
+        factor_d = await get_replay_run(factor_run.id)
+        agent_d = await get_replay_run(agent_run.id)
+        sf = (factor_run.summary or {}) if factor_run else {}
+        sa = (agent_run.summary or {}) if agent_run else {}
+
+        def _delta(a: Any, b: Any) -> float | None:
+            if a is None or b is None:
+                return None
+            return round(float(b) - float(a), 6)
+
+        compare: dict[str, Any] = {
+            "ab_mode": "agent",
+            "mean_ic_delta": _delta(sf.get("mean_ic"), sa.get("mean_ic")),
+            "icir_delta": _delta(sf.get("icir"), sa.get("icir")),
+            "cum_excess_delta": _delta(sf.get("cum_excess"), sa.get("cum_excess")),
+            "mean_ic_factor": sf.get("mean_ic"),
+            "mean_ic_agent": sa.get("mean_ic"),
+            "icir_factor": sf.get("icir"),
+            "icir_agent": sa.get("icir"),
+            "cum_excess_factor": sf.get("cum_excess"),
+            "cum_excess_agent": sa.get("cum_excess"),
+            "fallback_days": sa.get("fallback_days"),
+            "context_coverage_mean": sa.get("context_coverage_mean"),
+            "note": "正 delta 表示 Agent 判断优于纯因子",
+            "invalid": False,
+        }
+        return {
+            "ab_group_id": ab_group_id,
+            "factor_only": factor_d,
+            "agent": agent_d,
+            "full": factor_d,
+            "no_capital_flow": agent_d,
+            "compare": compare,
+        }
+
     full = by_label.get("full")
     ncf = by_label.get("no_capital_flow")
     if not full or not ncf:

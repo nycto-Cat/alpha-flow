@@ -407,10 +407,23 @@ class ReplayRunBody(BaseModel):
     start: str
     end: str
     ab: bool = False
+    ab_mode: str = "capital_flow"
     reweight_every: int = 20
     top_n: int = 20
     universe: str = "CSI300"
     ignore_created_at: bool = False
+    factor_limit: int = 80
+    dry_run_llm: bool = False
+
+
+@router.get("/predictions/replay/{run_id}/agent-decisions")
+async def api_predictions_replay_agent_decisions(
+    run_id: str, limit: int = Query(200, ge=1, le=500)
+) -> dict[str, Any]:
+    from server.research.prediction_replay_agent import list_agent_decisions
+
+    items = await list_agent_decisions(run_id, limit=limit)
+    return {"items": items, "count": len(items)}
 
 
 @router.post("/predictions/replay")
@@ -435,7 +448,13 @@ async def api_predictions_replay_run(body: ReplayRunBody) -> dict[str, Any]:
             universe=body.universe or "CSI300",
             persist=True,
             ignore_created_at=bool(body.ignore_created_at),
+            factor_limit=max(1, min(int(body.factor_limit), 80)),
         )
+        mode = (body.ab_mode or "capital_flow").strip().lower()
+        if body.ab and mode == "agent":
+            from server.research.prediction_replay_agent import run_factor_agent_ab
+
+            return run_factor_agent_ab(**kw, dry_run_llm=bool(body.dry_run_llm))
         if body.ab:
             return pr.run_ab_replay(**kw)
         return pr.run_replay(**kw)

@@ -1073,3 +1073,25 @@ class PaperResetArchive(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
+
+class ReplayAgentDecision(Base):
+    """LLM agent selection audit for prediction replay (one row per trading day)."""
+
+    __tablename__ = "replay_agent_decisions"
+    __table_args__ = (Index("ix_replay_agent_decisions_run_date", "run_id", "trade_date"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("prediction_replay_runs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    trade_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    prompt_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    raw_response: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    parsed: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    fallback: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    context_coverage: Mapped[float | None] = mapped_column(Float, nullable=True)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
