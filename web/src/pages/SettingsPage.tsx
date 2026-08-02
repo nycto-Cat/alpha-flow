@@ -742,7 +742,7 @@ export function SettingsPage() {
           模型密钥、插件环境变量等请通过服务端 <code className="text-accent">.env</code> 与「插件」页管理。
         </p>
         <div className="border-t border-line px-4 py-3">
-          <Button variant="secondary" size="sm" onClick={() => selectTheme("ink")}>
+          <Button variant="secondary" size="sm" onClick={() => selectTheme("xuan")}>
             恢复默认主题
           </Button>
         </div>

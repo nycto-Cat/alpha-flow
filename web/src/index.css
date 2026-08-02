@@ -21,15 +21,15 @@
   --sidebar-collapsed: 64px;
   --topbar-height: 56px;
 
-  /* Defaults = ink */
-  --color-base: #1b1917;
-  --color-panel: #232019;
-  --color-elevated: #2b2823;
-  --color-line: #38332b;
-  --color-ink: #dcd6c9;
-  --color-muted: #8f8676;
-  --color-accent: #c8b08a;
-  --color-accent-dim: #7a6b52;
+  /* Defaults = xuan */
+  --color-base: #151210;
+  --color-panel: #1D1915;
+  --color-elevated: #28221B;
+  --color-line: #3B3327;
+  --color-ink: #E3DCC8;
+  --color-muted: #998C6F;
+  --color-accent: #C9A254;
+  --color-accent-dim: #7E6534;
   /* Fixed financial semantics */
   --color-up: #c2453a;
   --color-down: #3e7a5e;
@@ -55,8 +55,9 @@
   --table-hover: color-mix(in srgb, var(--color-elevated) 70%, transparent);
 }
 
-/* ── 1. ink 暖墨（深色·默认） ── */
+/* ── 1. xuan 玄金（深色·默认） ── */
 :root,
+html[data-theme="xuan"],
 html[data-theme="ink"],
 html[data-theme="gold"],
 html[data-theme="velvet"],
@@ -64,31 +65,32 @@ html[data-theme="ember"],
 html[data-theme="slate"],
 html[data-theme="umber"] {
   color-scheme: dark;
-  --color-base: #1b1917;
-  --color-panel: #232019;
-  --color-elevated: #2b2823;
-  --color-line: #38332b;
-  --color-ink: #dcd6c9;
-  --color-muted: #8f8676;
-  --color-accent: #c8b08a;
-  --color-accent-dim: #7a6b52;
+  --color-base: #151210;
+  --color-panel: #1D1915;
+  --color-elevated: #28221B;
+  --color-line: #3B3327;
+  --color-ink: #E3DCC8;
+  --color-muted: #998C6F;
+  --color-accent: #C9A254;
+  --color-accent-dim: #7E6534;
 }
 
-/* ── 2. pine 松烟（深色） ── */
+/* ── 2. dai 黛月（深色） ── */
+html[data-theme="dai"],
 html[data-theme="pine"],
 html[data-theme="nord"],
 html[data-theme="tokyo"],
 html[data-theme="evergreen"],
 html[data-theme="moss"] {
   color-scheme: dark;
-  --color-base: #171c1a;
-  --color-panel: #1f2623;
-  --color-elevated: #283029;
-  --color-line: #35403a;
-  --color-ink: #d7deda;
-  --color-muted: #86948c;
-  --color-accent: #93ac9b;
-  --color-accent-dim: #5a7263;
+  --color-base: #11161C;
+  --color-panel: #171E27;
+  --color-elevated: #202932;
+  --color-line: #2F3B49;
+  --color-ink: #DBE2EA;
+  --color-muted: #7C8B9D;
+  --color-accent: #A9C3D6;
+  --color-accent-dim: #63798C;
 }
 
 /* ── 3. paper 暖纸（浅色） ── */

@@ -2,7 +2,7 @@
  * Theme presets — 2 dark + 2 light eye-care variants.
  */
 
-export const DARK_THEME_IDS = ["ink", "pine"] as const;
+export const DARK_THEME_IDS = ["xuan", "dai"] as const;
 
 export const LIGHT_THEME_IDS = ["paper", "celadon"] as const;
 
@@ -13,15 +13,17 @@ export const THEME_STORAGE_KEY = "alphaflow.theme";
 
 /** Legacy id → current id (localStorage migration). */
 const LEGACY_MAP: Record<string, ThemeId> = {
-  gold: "ink",
-  velvet: "ink",
-  ember: "ink",
-  nord: "pine",
-  tokyo: "pine",
-  evergreen: "pine",
-  moss: "pine",
-  slate: "ink",
-  umber: "ink",
+  gold: "xuan",
+  velvet: "xuan",
+  ember: "xuan",
+  slate: "xuan",
+  umber: "xuan",
+  ink: "xuan",
+  nord: "dai",
+  tokyo: "dai",
+  evergreen: "dai",
+  moss: "dai",
+  pine: "dai",
   daybreak: "paper",
   peach: "paper",
   mist: "celadon",
@@ -39,19 +41,19 @@ export type ThemePreset = {
 };
 
 export const THEME_PRESETS: Record<ThemeId, ThemePreset> = {
-  ink: {
-    label: "暖墨 Warm Ink",
-    description: "暖灰深色 · 柔沙强调 · 护眼主选",
+  xuan: {
+    label: "玄金 Xuan Gold",
+    description: "玄色夜幕 · 鎏金强调 · 漆器描金",
     scheme: "dark",
-    swatch: "#C8B08A",
-    palette: ["#1B1917", "#232019", "#2B2823", "#C8B08A"],
+    swatch: "#C9A254",
+    palette: ["#151210", "#1D1915", "#28221B", "#C9A254"],
   },
-  pine: {
-    label: "松烟 Pine Smoke",
-    description: "松绿深色 · 灰绿强调",
+  dai: {
+    label: "黛月 Dai Moon",
+    description: "黛蓝夜色 · 月白强调 · 青花意境",
     scheme: "dark",
-    swatch: "#93AC9B",
-    palette: ["#171C1A", "#1F2623", "#283029", "#93AC9B"],
+    swatch: "#A9C3D6",
+    palette: ["#11161C", "#171E27", "#202932", "#A9C3D6"],
   },
   paper: {
     label: "暖纸 Warm Paper",
@@ -92,7 +94,7 @@ export function getStoredTheme(): ThemeId {
   } catch {
     /* ignore */
   }
-  return "ink";
+  return "xuan";
 }
 
 export function applyTheme(theme: ThemeId): void {
