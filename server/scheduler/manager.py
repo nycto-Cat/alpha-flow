@@ -56,7 +56,11 @@ def get_scheduler() -> AsyncIOScheduler | None:
     return _scheduler
 
 
-async def start_scheduler(settings: Settings | None = None) -> AsyncIOScheduler | None:
+async def start_scheduler(
+    settings: Settings | None = None,
+    *,
+    defer_resume: bool = False,
+) -> AsyncIOScheduler | None:
     global _scheduler
     settings = settings or get_settings()
     if not settings.scheduler_enabled:
@@ -78,9 +82,24 @@ async def start_scheduler(settings: Settings | None = None) -> AsyncIOScheduler 
     _scheduler = sched
     await ensure_builtins(settings)
     await reconcile_jobs(settings)
-    sched.resume()
-    logger.info("APScheduler started tz=%s", settings.timezone)
+    if defer_resume:
+        logger.info("APScheduler loaded (paused; resume deferred until API port is bound)")
+    else:
+        sched.resume()
+        logger.info("APScheduler started tz=%s", settings.timezone)
     return sched
+
+
+def resume_scheduler() -> None:
+    """Resume deferred scheduler after FastAPI has bound its listen port."""
+    sched = _scheduler
+    if sched is None:
+        return
+    try:
+        sched.resume()
+        logger.info("APScheduler resumed tz=%s", sched.timezone)
+    except Exception:  # noqa: BLE001
+        logger.exception("scheduler resume failed")
 
 
 async def stop_scheduler() -> None:

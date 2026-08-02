@@ -2,6 +2,26 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
+/** API proxy target — keep in sync with ALPHAFLOW_PORT (.env). */
+const API_TARGET = process.env.VITE_API_PROXY_TARGET ?? "http://127.0.0.1:9100";
+/** Long-running research endpoints (e.g. POST /api/predictions/run). */
+const PROXY_TIMEOUT_MS = 10 * 60 * 1000;
+
+const apiProxy = {
+  target: API_TARGET,
+  changeOrigin: true,
+  timeout: PROXY_TIMEOUT_MS,
+  proxyTimeout: PROXY_TIMEOUT_MS,
+};
+
+const wsProxy = {
+  target: API_TARGET.replace(/^http/, "ws"),
+  ws: true,
+  changeOrigin: true,
+  timeout: PROXY_TIMEOUT_MS,
+  proxyTimeout: PROXY_TIMEOUT_MS,
+};
+
 /** Hostnames allowed when accessing dev/preview via reverse proxy or custom DNS. */
 const allowedHosts = [".alycat.cn", "alycat.cn", "localhost", "127.0.0.1"];
 
@@ -12,15 +32,8 @@ export default defineConfig({
     strictPort: true,
     allowedHosts,
     proxy: {
-      "/api": {
-        target: "http://127.0.0.1:9100",
-        changeOrigin: true,
-      },
-      "/ws": {
-        target: "ws://127.0.0.1:9100",
-        ws: true,
-        changeOrigin: true,
-      },
+      "/api": apiProxy,
+      "/ws": wsProxy,
     },
   },
   preview: {
@@ -28,15 +41,8 @@ export default defineConfig({
     strictPort: true,
     allowedHosts,
     proxy: {
-      "/api": {
-        target: "http://127.0.0.1:9100",
-        changeOrigin: true,
-      },
-      "/ws": {
-        target: "ws://127.0.0.1:9100",
-        ws: true,
-        changeOrigin: true,
-      },
+      "/api": apiProxy,
+      "/ws": wsProxy,
     },
   },
 });

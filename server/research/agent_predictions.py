@@ -8,6 +8,7 @@ from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import select
+from sqlalchemy.exc import ProgrammingError
 
 from server.memory import card_review as rev
 from server.research.composite import PRED_KIND, _to_a_code, next_trading_day, prediction_confidence
@@ -330,15 +331,21 @@ async def list_daily_predictions(
 async def list_prediction_dates(*, limit: int = 90) -> dict[str, Any]:
     factory = get_session_factory()
     lim = max(1, min(int(limit), 365))
-    async with factory() as db:
-        rows = (
-            await db.execute(
-                select(AgentPrediction.predict_date)
-                .distinct()
-                .order_by(AgentPrediction.predict_date.desc())
-                .limit(lim)
-            )
-        ).all()
+    try:
+        async with factory() as db:
+            rows = (
+                await db.execute(
+                    select(AgentPrediction.predict_date)
+                    .distinct()
+                    .order_by(AgentPrediction.predict_date.desc())
+                    .limit(lim)
+                )
+            ).all()
+    except ProgrammingError as exc:
+        if "agent_predictions" in str(exc).lower():
+            logger.warning("agent_predictions table missing — run alembic upgrade head")
+            return {"dates": [], "count": 0}
+        raise
     dates = [r[0].isoformat() for r in rows]
     return {"dates": dates, "count": len(dates)}
 

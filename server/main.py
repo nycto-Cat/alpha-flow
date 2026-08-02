@@ -36,7 +36,7 @@ from server.logging_setup import setup_logging
 from server.market.data_reconcile import run_startup_reconcile
 from server.middleware.request_timing import RequestTimingMiddleware
 from server.plugins.registry import get_plugins
-from server.scheduler.manager import start_scheduler, stop_scheduler
+from server.scheduler.manager import resume_scheduler, start_scheduler, stop_scheduler
 from server.storage.health import check_all_dependencies, init_all_storage, verify_dependencies_or_raise
 
 logger = logging.getLogger("alphaflow.scheduler")
@@ -62,7 +62,13 @@ async def lifespan(_app: FastAPI):
         n = await mark_interrupted_runs()
         if n:
             logger.info("marked %d signal replay run(s) as interrupted on startup", n)
-        await start_scheduler(settings)
+        await start_scheduler(settings, defer_resume=True)
+
+        async def _resume_scheduler_after_bind() -> None:
+            await asyncio.sleep(0.25)
+            resume_scheduler()
+
+        asyncio.create_task(_resume_scheduler_after_bind())
         # Full-range data integrity reconcile (non-blocking)
         if settings.reconcile_on_startup:
 
