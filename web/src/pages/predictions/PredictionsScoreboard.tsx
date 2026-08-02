@@ -8,6 +8,7 @@ import { Badge, Button, Card, Table, TBody, TD, TH, THead, TR } from "../../comp
 import { Pagination, readStoredPageSize } from "../../components/Pagination";
 import { accentAlpha, useThemeTokens } from "../../styles/tokens";
 import { formatFactorTop3, formatRetPct, formatScore } from "./formatters";
+import { PredictionRowActions, PredictionToast } from "./PredictionRowActions";
 
 export function PredictionsScoreboard({ onError }: { onError: (e: string | null) => void }) {
   const { tokens } = useThemeTokens();
@@ -21,6 +22,17 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
   const [predDates, setPredDates] = useState<string[]>([]);
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [dailyBoard, setDailyBoard] = useState<any | null>(null);
+  const [toast, setToast] = useState<{ message: string; tone: "ok" | "err" } | null>(null);
+
+  const showToast = useCallback((message: string, tone: "ok" | "err" = "ok") => {
+    setToast({ message, tone });
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = window.setTimeout(() => setToast(null), 4500);
+    return () => window.clearTimeout(t);
+  }, [toast]);
 
   const loadDaily = useCallback(
     (day: string) => {
@@ -345,6 +357,7 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
                       <TH className="text-right">分数</TH>
                       <TH>贡献因子 Top3</TH>
                       <TH>回检</TH>
+                      <TH>操作</TH>
                     </TR>
                   </THead>
                   <TBody>
@@ -399,6 +412,13 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
                                 )}
                               </div>
                             </div>
+                          </TD>
+                          <TD>
+                            <PredictionRowActions
+                              it={it}
+                              predictDate={it.predict_date || selectedDate || "—"}
+                              onToast={showToast}
+                            />
                           </TD>
                         </TR>
                       );
@@ -583,6 +603,7 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
                   <TH className="text-right">分数</TH>
                   <TH>贡献因子 Top3</TH>
                   <TH>回检</TH>
+                  <TH>操作</TH>
                 </TR>
               </THead>
               <TBody>
@@ -643,6 +664,13 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
                         <span className="text-[11px] text-muted">待回检</span>
                       )}
                     </TD>
+                    <TD>
+                      <PredictionRowActions
+                        it={it}
+                        predictDate={it.predict_date || latest?.prediction_date || "—"}
+                        onToast={showToast}
+                      />
+                    </TD>
                   </TR>
                 ))}
               </TBody>
@@ -663,6 +691,9 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
         </div>
       </Card>
     </div>
+      ) : null}
+      {toast ? (
+        <PredictionToast message={toast.message} tone={toast.tone} onDismiss={() => setToast(null)} />
       ) : null}
     </div>
   );
