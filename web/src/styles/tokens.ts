@@ -22,11 +22,11 @@ export type DesignTokens = {
 };
 
 const FALLBACK: DesignTokens = {
-  bg: { base: "#121110", panel: "#1A1815", elevated: "#232019" },
-  border: { line: "#2E2A23" },
-  text: { primary: "#EDE8DF", muted: "#8A8378" },
-  accent: "#C9A86A",
-  accentDim: "#6B5B3E",
+  bg: { base: "#0B0805", panel: "#1F150C", elevated: "#2B1D11" },
+  border: { line: "#3E2C1A" },
+  text: { primary: "#EFE9DC", muted: "#9C8C76" },
+  accent: "#E1DCC9",
+  accentDim: "#7A6F57",
   up: "#C2453A",
   down: "#3E7A5E",
   warn: "#C98A2D",
