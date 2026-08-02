@@ -4,6 +4,8 @@ Usage:
   uv run python scripts/prediction_replay.py --start 2025-10-01 --end 2026-07-24
   uv run python scripts/prediction_replay.py --start 2025-10-01 --end 2026-07-24 --ab
   uv run python scripts/prediction_replay.py --start 2025-10-01 --end 2026-07-24 --reweight-every 20
+
+``--ignore-created-at`` 合法用途仅限因子面板调试；run 会标记 contamination_risk（含前视污染）。
 """
 
 from __future__ import annotations
@@ -33,7 +35,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--ignore-created-at",
         action="store_true",
-        help="研究模式：忽略 factors.created_at 过滤（因子库晚入库时仍可回放长区间）",
+        help="因子面板调试：忽略 factors.created_at（run 标记 contamination_risk，含前视污染）",
     )
     args = p.parse_args(argv)
 

@@ -150,6 +150,8 @@ def load_factors_asof(
 
     ``ignore_created_at``：因子库晚于回放起点批量入库时，允许按「公式已知」做研究回放
     （仍用 as-of 截面与 ≤t-1 权重窗口，不放松前视）。
+
+    合法用途仅限因子面板调试；启用后 run 会标记 ``contamination_risk=true``（含前视污染）。
     """
     from server.storage.db_sync import sync_session
 
@@ -1005,6 +1007,8 @@ def run_replay(
         "cf_factor_ids": (panel_meta.get("cf") or {}).get("cf_factor_ids") or [],
         "skipped_alt_non_cf": panel_meta.get("skipped_alt_non_cf", 0),
     }
+    if ignore_created_at:
+        params["contamination_risk"] = True
     run_id = uuid4().hex
     result = {
         "id": run_id,
@@ -1017,6 +1021,7 @@ def run_replay(
         "status": "done",
         "daily": daily_rows,
         "n_daily": len(daily_rows),
+        "contamination_risk": bool(ignore_created_at),
     }
     if persist:
         persist_replay_result(result)
@@ -1247,17 +1252,24 @@ async def compare_ab_group(ab_group_id: str) -> dict[str, Any] | None:
     }
 
 
+def _contamination_risk(params: dict[str, Any] | None) -> bool:
+    p = params or {}
+    return bool(p.get("contamination_risk") or p.get("ignore_created_at"))
+
+
 def _run_dict(r: PredictionReplayRun) -> dict[str, Any]:
+    params = r.params or {}
     return {
         "id": r.id,
         "start_date": r.start_date,
         "end_date": r.end_date,
-        "params": r.params or {},
+        "params": params,
         "ab_label": r.ab_label,
         "ab_group_id": r.ab_group_id,
         "summary": r.summary or {},
         "status": r.status,
         "created_at": r.created_at.isoformat() if r.created_at else None,
+        "contamination_risk": _contamination_risk(params),
     }
 
 

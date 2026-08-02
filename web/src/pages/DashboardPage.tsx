@@ -335,7 +335,7 @@ export function DashboardPage() {
           <h2 className="text-[13px] font-semibold uppercase tracking-[0.05em] text-muted">
             明日预测清单
           </h2>
-          <Link className="text-[12px] text-accent" to="/research">
+          <Link className="text-[12px] text-accent" to="/predictions">
             预测战绩
           </Link>
         </div>

@@ -15,6 +15,7 @@ type ReplayRun = {
   params?: Record<string, unknown>;
   ab_label?: string | null;
   ab_group_id?: string | null;
+  contamination_risk?: boolean;
   summary?: {
     n_days?: number;
     mean_ic?: number | null;
@@ -56,6 +57,7 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
   const [start, setStart] = useState("2025-10-01");
   const [end, setEnd] = useState("2026-07-24");
   const [ab, setAb] = useState(true);
+  const [ignoreCreatedAt, setIgnoreCreatedAt] = useState(false);
   const [running, setRunning] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
@@ -124,7 +126,13 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
       const res = await fetch("/api/predictions/replay", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ start, end, ab, reweight_every: 20, ignore_created_at: true }),
+        body: JSON.stringify({
+          start,
+          end,
+          ab,
+          reweight_every: 20,
+          ignore_created_at: ignoreCreatedAt,
+        }),
       });
       if (!res.ok) throw new Error(await res.text());
       setPage(1);
@@ -331,6 +339,21 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
               <input type="checkbox" checked={ab} onChange={(e) => setAb(e.target.checked)} />
               A/B
             </label>
+            <label className="flex max-w-xs flex-col gap-0.5 text-[11px] text-muted">
+              <span className="flex items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={ignoreCreatedAt}
+                  onChange={(e) => setIgnoreCreatedAt(e.target.checked)}
+                />
+                忽略因子入库时间
+              </span>
+              {ignoreCreatedAt ? (
+                <span className="text-up">
+                  启用后将使用未来因子评估历史，结果含前视污染，仅供调试
+                </span>
+              ) : null}
+            </label>
             <Button size="sm" disabled={running} onClick={() => void kickOff()}>
               {running ? "回放中…" : "启动回放"}
             </Button>
@@ -364,6 +387,11 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
                       {r.start_date} → {r.end_date}
                     </span>
                     {r.ab_label ? <Badge tone="info">{r.ab_label}</Badge> : null}
+                    {r.contamination_risk || r.params?.ignore_created_at ? (
+                      <Badge tone="up" title="含前视污染，仅供调试">
+                        前视污染
+                      </Badge>
+                    ) : null}
                     <p className="mt-0.5 text-[11px] text-muted">
                       日数 {r.summary?.n_days ?? "—"} · mean IC{" "}
                       {r.summary?.mean_ic == null ? "—" : Number(r.summary.mean_ic).toFixed(3)} ·
@@ -414,6 +442,11 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
               选中 {selected.start_date}→{selected.end_date}
             </span>
             {selected.ab_label ? <Badge tone="info">{selected.ab_label}</Badge> : null}
+            {selected.contamination_risk || selected.params?.ignore_created_at ? (
+              <Badge tone="up" title="含前视污染，仅供调试">
+                前视污染
+              </Badge>
+            ) : null}
             <span>
               mean IC{" "}
               <span className="font-num text-ink">

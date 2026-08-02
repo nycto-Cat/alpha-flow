@@ -16,6 +16,7 @@ const NAV: { to: string; label: string; end?: boolean }[] = [
   { to: "/roles", label: "角色" },
   { to: "/memory", label: "记忆与知识库" },
   { to: "/research", label: "研究验证" },
+  { to: "/predictions", label: "预测战绩" },
   { to: "/paper", label: "模拟盘持仓" },
   { to: "/plugins", label: "插件" },
   { to: "/jobs", label: "任务" },

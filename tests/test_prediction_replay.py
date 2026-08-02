@@ -8,6 +8,7 @@ from datetime import date
 from server.research.composite import spearman_ic
 from server.research.prediction_replay import (
     LookaheadBiasError,
+    _contamination_risk,
     assert_eval_window_safe,
     normalize_abs_icir_weights,
     normalize_factor_formula,
@@ -57,6 +58,15 @@ class WeightNormalizeTests(unittest.TestCase):
         self.assertAlmostEqual(sum(w.values()), 1.0)
         self.assertAlmostEqual(w["b"], 0.75)
         self.assertNotIn("c", w)
+
+
+class ContaminationRiskTests(unittest.TestCase):
+    def test_contamination_risk_from_flag(self) -> None:
+        self.assertTrue(_contamination_risk({"contamination_risk": True}))
+        self.assertTrue(_contamination_risk({"ignore_created_at": True}))
+        self.assertFalse(_contamination_risk({"ignore_created_at": False}))
+        self.assertFalse(_contamination_risk({}))
+        self.assertFalse(_contamination_risk(None))
 
 
 class ManualIcTests(unittest.TestCase):
