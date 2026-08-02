@@ -53,11 +53,44 @@ class TestMiningJobPerFactorIsolation(unittest.IsolatedAsyncioTestCase):
             patch.object(fm, "mine_factor_candidates", new=AsyncMock(side_effect=fake_mine)),
             patch.object(
                 fm,
-                "evaluate_expression",
-                side_effect=[
-                    boom,
-                    {"ok": True, "passed": False, "expression": cands[1]["expression"], "ic": 0.01, "icir": 0.1},
-                ],
+                "check_mining_data_health",
+                new=AsyncMock(return_value={"degraded_data": False}),
+            ),
+            patch.object(fm, "_recent_attempted_records", new=AsyncMock(return_value=[])),
+            patch.object(fm, "recently_mined_hashes", new=AsyncMock(return_value=set())),
+            patch.object(fm, "write_mining_log", new=AsyncMock(return_value="log-id")),
+            patch(
+                "server.research.factor_vector_cache.load_library_canonical_hashes",
+                new=AsyncMock(return_value=set()),
+            ),
+            patch(
+                "server.research.factor_vector_cache.load_valid_library_factors",
+                new=AsyncMock(return_value=[]),
+            ),
+            patch(
+                "server.research.factor_vector_cache.load_cached_vectors",
+                new=AsyncMock(return_value={}),
+            ),
+            patch(
+                "server.research.factor_vector_cache.refresh_vectors_from_panels",
+                new=AsyncMock(return_value=0),
+            ),
+            patch(
+                "server.research.factor_eval_batch.load_panels_batch",
+                return_value=({}, {}),
+            ),
+            patch(
+                "server.research.factor_eval_batch.evaluate_expressions_batch",
+                return_value={
+                    "Bad/Expr": boom,
+                    cands[1]["expression"]: {
+                        "ok": True,
+                        "passed": False,
+                        "expression": cands[1]["expression"],
+                        "ic": 0.01,
+                        "icir": 0.1,
+                    },
+                },
             ),
             patch.object(
                 fm,

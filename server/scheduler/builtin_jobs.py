@@ -333,14 +333,25 @@ async def job_factor_mining(job_id: str, **_kw: Any) -> dict[str, Any]:
     accepted = int(result.get("accepted") or 0)
     rejected = int(result.get("rejected") or 0) + int(result.get("invalid") or 0)
     duplicates = int(result.get("duplicates") or 0)
+    timing = result.get("timing_ms") or {}
+    funnel = result.get("funnel") or {}
+    degraded = bool(result.get("degraded_data"))
     body = (
         f"【因子挖掘】本轮候选 {result.get('candidates')} 个（来源={result.get('mine_source')}）；"
+        f"漏斗 {funnel.get('mined')}→预去重{funnel.get('after_pre_dedup')}→"
+        f"达标{funnel.get('passed_gate')}→入库{funnel.get('ingested')}。\n"
         f"新增有效因子 {accepted} 个 / 淘汰（未达标）{rejected} 个 / 重复拒绝 {duplicates} 个。\n"
+        f"耗时(ms)：挖掘 {timing.get('mine_ms')} · 评估 {timing.get('eval_ms')} · "
+        f"去重 {timing.get('dedup_ms')} · 入库 {timing.get('ingest_ms')} · "
+        f"合计 {timing.get('total_ms')}。\n"
         f"当前因子库健康度：有效 {health.get('valid')}/{health.get('total')} "
         f"（占比 {health.get('valid_ratio')}），衰减 {health.get('decayed')}，"
         f"未评估 {health.get('unevaluated')}，LLM挖掘 {health.get('llm_mined')}。\n"
-        f"job_run_id={result.get('job_run_id')}"
     )
+    if degraded:
+        dh = result.get("data_health") or {}
+        body += f"⚠ degraded_data=true：{dh.get('degraded_note') or dh.get('qlib_reason') or '数据可能不新鲜'}\n"
+    body += f"job_run_id={result.get('job_run_id')}"
     pub = await publish_proactive(
         job_id=job_id,
         title="因子挖掘",

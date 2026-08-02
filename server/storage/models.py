@@ -491,6 +491,21 @@ class FactorCrossSectionValue(Base):
     )
 
 
+class FactorVectorCache(Base):
+    """Cached factor value vectors for mining dedup (last N dates flattened)."""
+
+    __tablename__ = "factor_vector_cache"
+
+    factor_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("factors.id", ondelete="CASCADE"), primary_key=True
+    )
+    vector_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    vec_json: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
 class Backtest(Base):
     __tablename__ = "backtests"
 

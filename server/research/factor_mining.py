@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import re
+import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
@@ -39,7 +40,7 @@ PASS_ICIR = 0.3
 # Library dedup: |corr| >= 0.7 vs valid factors → duplicate
 DUP_CORR = 0.7
 # LLM rewrite rounds after initial generation (illegal exprs fed back)
-LLM_REWRITE_ROUNDS = 2
+LLM_REWRITE_ROUNDS = 1
 ORIGIN_LLM = "llm_mined"
 ORIGIN_TEMPLATE = "auto_mined"
 MIN_VALID_FACTOR_RATIO = 0.5
@@ -304,25 +305,17 @@ def _load_panel(
     return panel, mode
 
 
-def evaluate_expression(
+def _evaluate_from_panel(
     expression: str,
+    panel: list[dict[str, Any]],
     *,
-    start: str | None = None,
-    end: str | None = None,
+    mode: str = "unknown",
     universe: str = "CSI300",
     horizon: int = 5,
+    start: str | None = None,
+    end: str | None = None,
 ) -> dict[str, Any]:
-    """Three-way split evaluation; **test-segment IC is the score that counts**."""
-    v = validate_expression(expression)
-    if not v.get("ok"):
-        return {
-            "ok": False,
-            "passed": False,
-            "error": v.get("error"),
-            "expression": expression,
-        }
-
-    panel, mode = _load_panel(expression, start=start, end=end, universe=universe, horizon=horizon)
+    """Three-way split metrics from a pre-loaded panel (shared by single + batch eval)."""
     valid_n, total_n = _panel_factor_stats(panel)
     if total_n == 0 or valid_n == 0:
         return {
@@ -396,7 +389,6 @@ def evaluate_expression(
         "horizon": horizon,
         "dataset_mode": mode,
         "splits": splits,
-        # Convenience: test metrics as primary
         "ic": test["ic"],
         "icir": test["icir"],
         "ic_win_rate": test["ic_win_rate"],
@@ -415,7 +407,41 @@ def evaluate_expression(
             f"分层单调={test['monotonic']}"
             + ("（反向因子按绝对值判定）" if reverse else "")
         ),
+        "panel": panel,
     }
+
+
+def evaluate_expression(
+    expression: str,
+    *,
+    start: str | None = None,
+    end: str | None = None,
+    universe: str = "CSI300",
+    horizon: int = 5,
+) -> dict[str, Any]:
+    """Three-way split evaluation; **test-segment IC is the score that counts**."""
+    v = validate_expression(expression)
+    if not v.get("ok"):
+        return {
+            "ok": False,
+            "passed": False,
+            "error": v.get("error"),
+            "expression": expression,
+        }
+
+    panel, mode = _load_panel(expression, start=start, end=end, universe=universe, horizon=horizon)
+    result = _evaluate_from_panel(
+        expression,
+        panel,
+        mode=mode,
+        universe=universe,
+        horizon=horizon,
+        start=start,
+        end=end,
+    )
+    if result.get("ok"):
+        result.pop("panel", None)
+    return result
 
 
 def _factor_vector(panel: list[dict[str, Any]], last_n_dates: int = 20) -> list[float]:
@@ -432,8 +458,27 @@ def _factor_vector(panel: list[dict[str, Any]], last_n_dates: int = 20) -> list[
     return vals
 
 
-async def correlation_vs_library(expression: str, *, universe: str = "CSI300") -> dict[str, Any]:
-    """Compare candidate factor series vs valid library factors; |corr|>0.7 → duplicate."""
+async def correlation_vs_library(
+    expression: str,
+    *,
+    universe: str = "CSI300",
+    cand_vec: list[float] | None = None,
+    library_vectors: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compare candidate vs valid library; |corr|>0.7 → duplicate.
+
+    When ``cand_vec`` + ``library_vectors`` are supplied, uses memory pearson only
+    (no panel reload).
+    """
+    from server.research.factor_vector_cache import (
+        correlation_from_vectors,
+        load_cached_vectors,
+        load_valid_library_factors,
+    )
+
+    if cand_vec is not None and library_vectors is not None:
+        return correlation_from_vectors(cand_vec, library_vectors)
+
     factory = get_session_factory()
     async with factory() as db:
         rows = (
@@ -442,33 +487,47 @@ async def correlation_vs_library(expression: str, *, universe: str = "CSI300") -
     if not rows:
         return {"duplicate": False, "max_corr": 0.0, "against": None}
 
-    cand_panel, _ = _load_panel(expression, start=None, end=None, universe=universe, horizon=5)
-    cand_vec = _factor_vector(cand_panel)
+    if cand_vec is None:
+        cand_panel, _ = _load_panel(expression, start=None, end=None, universe=universe, horizon=5)
+        cand_vec = _factor_vector(cand_panel)
     if len(cand_vec) < 30:
         return {"duplicate": False, "max_corr": 0.0, "against": None, "note": "vector too short"}
 
-    best = 0.0
-    against: dict[str, Any] | None = None
-    for f in rows:
-        if not f.formula:
-            continue
-        try:
-            p, _ = _load_panel(f.formula, start=None, end=None, universe=universe, horizon=5)
-            vec = _factor_vector(p)
-            n = min(len(cand_vec), len(vec))
-            if n < 30:
-                continue
-            corr = abs(_pearson(cand_vec[-n:], vec[-n:]))
-            if corr > best:
-                best = corr
-                against = {"id": f.id, "name": f.name, "corr": round(corr, 4)}
-        except Exception as exc:  # noqa: BLE001
-            logger.info("corr soft-fail vs %s: %s", f.name, exc)
-    return {
-        "duplicate": bool(against and against["corr"] >= DUP_CORR),
-        "max_corr": round(best, 4),
-        "against": against,
-    }
+    if library_vectors is None:
+        lib_rows = rows
+        cached = await load_cached_vectors([f.id for f in lib_rows])
+        library_vectors = {
+            fid: {**meta, "name": meta.get("name") or next((f.name for f in lib_rows if f.id == fid), fid)}
+            for fid, meta in cached.items()
+        }
+        missing = [f for f in lib_rows if f.id not in library_vectors and f.formula]
+        if missing:
+            best = 0.0
+            against: dict[str, Any] | None = None
+            for f in missing:
+                try:
+                    p, _ = _load_panel(f.formula, start=None, end=None, universe=universe, horizon=5)
+                    vec = _factor_vector(p)
+                    n = min(len(cand_vec), len(vec))
+                    if n < 30:
+                        continue
+                    corr = abs(_pearson(cand_vec[-n:], vec[-n:]))
+                    if corr > best:
+                        best = corr
+                        against = {"id": f.id, "name": f.name, "corr": round(corr, 4)}
+                except Exception as exc:  # noqa: BLE001
+                    logger.info("corr soft-fail vs %s: %s", f.name, exc)
+            base = correlation_from_vectors(cand_vec, library_vectors)
+            if against and (against["corr"] >= DUP_CORR or against["corr"] > base.get("max_corr", 0)):
+                if against["corr"] >= (base.get("max_corr") or 0):
+                    return {
+                        "duplicate": against["corr"] >= DUP_CORR,
+                        "max_corr": against["corr"],
+                        "against": against,
+                    }
+            return base
+
+    return correlation_from_vectors(cand_vec, library_vectors)
 
 
 def all_template_expressions(*, windows: list[int] | None = None) -> set[str]:
@@ -762,7 +821,9 @@ async def _llm_generate_candidates(
         seen: set[str] = set()
         for it in items:
             expr = it["expression"]
-            h = hashlib.sha256(expr.encode()).hexdigest()[:32]
+            from server.research.expr_canonical import canonical_hash_short
+
+            h = canonical_hash_short(expr)
             if h in ban_hashes or expr in seen:
                 bad_list.append({**it, "error": "与近30天已尝试或本批重复"})
                 continue
@@ -866,7 +927,9 @@ async def mine_factor_candidates(
         seen = {c["expression"] for c in candidates}
         for c in fill:
             expr = c["expression"]
-            h = hashlib.sha256(expr.encode()).hexdigest()[:32]
+            from server.research.expr_canonical import canonical_hash_short
+
+            h = canonical_hash_short(expr)
             if expr in seen or h in ban_hashes:
                 continue
             cand_origin = ORIGIN_ALT if is_alt_expression(expr) or c.get("origin") == ORIGIN_ALT else ORIGIN_TEMPLATE
@@ -970,6 +1033,7 @@ async def ingest_if_passed(
     job_run_id: str | None = None,
     origin: str | None = None,
     source: str | None = None,
+    corr_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Auto-ingest passing factors with dedup; always write mining_log."""
     from server.research import factors as factor_svc
@@ -1015,7 +1079,9 @@ async def ingest_if_passed(
             "reason": eval_result.get("fail_reason"),
         }
 
-    corr = await correlation_vs_library(expr, universe=str(eval_result.get("universe") or "CSI300"))
+    corr = corr_result
+    if corr is None:
+        corr = await correlation_vs_library(expr, universe=str(eval_result.get("universe") or "CSI300"))
     if corr.get("duplicate"):
         against = corr.get("against") or {}
         reason = f"与因子 {against.get('name')}({against.get('id')}) 重复，|corr|={against.get('corr')}"
@@ -1275,23 +1341,105 @@ async def list_mining_logs(*, limit: int = 100, offset: int = 0, job_run_id: str
     return {"items": items, "count": len(items)}
 
 
+async def check_mining_data_health() -> dict[str, Any]:
+    """Preflight qlib freshness + stock_daily archive; never blocks the job."""
+    from sqlalchemy import func
+
+    from server.research.composite import assert_qlib_fresh_for_prediction, expected_qlib_coverage_date
+    from server.storage.models import StockDaily
+
+    fresh, reason, qlib_last = assert_qlib_fresh_for_prediction()
+    expected = expected_qlib_coverage_date()
+    factory = get_session_factory()
+    async with factory() as db:
+        stock_n = int(
+            (
+                await db.execute(
+                    select(func.count())
+                    .select_from(StockDaily)
+                    .where(StockDaily.trade_date == expected)
+                )
+            ).scalar()
+            or 0
+        )
+    degraded = (not fresh) or stock_n < 100
+    notes: list[str] = []
+    if not fresh:
+        notes.append(reason)
+    if stock_n < 100:
+        notes.append(f"stock_daily 归档不足：{expected.isoformat()} 仅 {stock_n} 条")
+    return {
+        "degraded_data": degraded,
+        "qlib_fresh": fresh,
+        "qlib_reason": reason,
+        "qlib_last": qlib_last.isoformat() if qlib_last else None,
+        "expected_coverage": expected.isoformat(),
+        "stock_daily_count": stock_n,
+        "degraded_note": "；".join(notes) if notes else None,
+    }
+
+
+def pre_deduplicate_candidates(
+    candidates: list[dict[str, Any]],
+    *,
+    ban_hashes: set[str],
+    library_hashes: set[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Canonical-hash dedup before any panel work."""
+    from server.research.expr_canonical import canonical_hash_short
+
+    survivors: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    batch_seen: set[str] = set()
+    for c in candidates:
+        expr = str(c.get("expression") or "")
+        if not expr:
+            continue
+        h = canonical_hash_short(expr)
+        if h in ban_hashes or h in library_hashes or h in batch_seen:
+            skipped.append({**c, "pre_dedup_reason": "canonical_duplicate", "canonical_hash": h})
+            continue
+        batch_seen.add(h)
+        survivors.append(c)
+    return survivors, skipped
+
+
 async def run_mining_job(*, max_candidates: int = 20, family: str = "all") -> dict[str, Any]:
-    """Nightly mine → evaluate → ingest loop (LLM primary, template fallback)."""
+    """Nightly mine → batch evaluate → gate+dedup → ingest (observable funnel)."""
+    from server.research.date_window import resolve_research_window_iso
+    from server.research.expr_canonical import canonical_hash_short
+    from server.research.factor_eval_batch import (
+        evaluate_expressions_batch,
+        load_panels_batch,
+        vectors_from_panels,
+    )
+    from server.research.factor_vector_cache import (
+        correlation_from_vectors,
+        load_cached_vectors,
+        load_library_canonical_hashes,
+        load_valid_library_factors,
+        refresh_vectors_from_panels,
+    )
+
     job_run_id = uuid4().hex
+    t_job = time.perf_counter()
+
+    data_health = await check_mining_data_health()
+
+    t_mine = time.perf_counter()
+    llm_request = max(1, int(max_candidates * 1.5))
     mined = await mine_factor_candidates(
         family=family,
-        count=max_candidates,
+        count=llm_request,
         horizon=5,
         use_llm=True,
     )
     candidates = list(mined.get("candidates") or [])
     template_set = all_template_expressions()
 
-    # Prefer LLM candidates first; keep template only as fill
     llm_first = [c for c in candidates if c.get("source") == "llm"]
     tmpl_rest = [c for c in candidates if c.get("source") != "llm"]
     ordered = llm_first + tmpl_rest
-
     filtered: list[dict[str, Any]] = []
     seen_expr: set[str] = set()
     for c in ordered:
@@ -1302,18 +1450,110 @@ async def run_mining_job(*, max_candidates: int = 20, family: str = "all") -> di
         filtered.append(c)
         if len(filtered) >= max_candidates:
             break
+    mine_ms = round((time.perf_counter() - t_mine) * 1000)
+
+    recent = await _recent_attempted_records(30)
+    ban_hashes = {str(r.get("hash") or "") for r in recent if r.get("hash")}
+    ban_hashes |= await recently_mined_hashes(30)
+    library_hashes = await load_library_canonical_hashes()
+
+    t_pre = time.perf_counter()
+    survivors, pre_skipped = pre_deduplicate_candidates(
+        filtered, ban_hashes=ban_hashes, library_hashes=library_hashes
+    )
+    pre_dedup_ms = round((time.perf_counter() - t_pre) * 1000)
+
+    lib_factors = await load_valid_library_factors()
+    lib_by_id = {f.id: f for f in lib_factors}
+    lib_formulas = {f.id: str(f.formula) for f in lib_factors if f.formula}
+
+    start_iso, end_iso = resolve_research_window_iso(None, None)
+    vector_date = end_iso[:10]
+
+    all_exprs = list(dict.fromkeys(
+        [str(c.get("expression") or "") for c in survivors if c.get("expression")]
+        + [f for f in lib_formulas.values() if f]
+    ))
+
+    t_eval = time.perf_counter()
+    panels, modes = load_panels_batch(all_exprs, universe="CSI300", horizon=5)
+    lib_panels = {fid: panels.get(form, []) for fid, form in lib_formulas.items() if form in panels}
+    await refresh_vectors_from_panels(lib_panels, vector_date=vector_date)
+    library_vectors = await load_cached_vectors(list(lib_by_id.keys()))
+    for fid, form in lib_formulas.items():
+        if fid in library_vectors:
+            library_vectors[fid]["name"] = lib_by_id[fid].name
+        elif form in panels:
+            vec = _factor_vector(panels[form])
+            if len(vec) >= 10:
+                library_vectors[fid] = {"vector": vec, "vector_date": vector_date, "name": lib_by_id[fid].name}
+
+    cand_exprs = [str(c.get("expression") or "") for c in survivors]
+    eval_results = evaluate_expressions_batch(
+        cand_exprs,
+        universe="CSI300",
+        horizon=5,
+        panels=panels,
+        modes=modes,
+        verify_single_tolerance=None,
+    )
+    cand_vectors = vectors_from_panels({e: panels.get(e, []) for e in cand_exprs})
+    eval_ms = round((time.perf_counter() - t_eval) * 1000)
+
+    t_dedup = time.perf_counter()
+    corr_by_expr: dict[str, dict[str, Any]] = {}
+    for c in survivors:
+        expr = str(c.get("expression") or "")
+        ev = eval_results.get(expr) or {}
+        if not ev.get("ok") or not ev.get("passed"):
+            continue
+        vec = cand_vectors.get(expr) or []
+        corr_by_expr[expr] = correlation_from_vectors(vec, library_vectors)
+    dedup_ms = round((time.perf_counter() - t_dedup) * 1000)
 
     accepted = 0
     rejected = 0
-    duplicates = 0
+    duplicates = int(len(pre_skipped))
     invalid = 0
     errors = 0
     details: list[dict[str, Any]] = []
-    for c in filtered:
+
+    for skip in pre_skipped:
+        expr = str(skip.get("expression") or "")
+        hyp = str(skip.get("hypothesis") or skip.get("rationale") or "").strip()
+        lid = await write_mining_log(
+            expression=expr,
+            status="duplicate",
+            reason="canonical 预去重：与库/历史/本批重复",
+            family=str(skip.get("family") or "price"),
+            rationale=hyp or None,
+            metrics={"canonical_hash": skip.get("canonical_hash"), "stage": "pre_dedup"},
+            job_run_id=job_run_id,
+        )
+        details.append(
+            {
+                "expression": expr,
+                "source": skip.get("source"),
+                "hypothesis": hyp,
+                "stage": "pre_dedup",
+                "ingested": False,
+                "status": "duplicate",
+                "mining_log_id": lid,
+            }
+        )
+
+    t_ingest = time.perf_counter()
+    for c in survivors:
         hyp = str(c.get("hypothesis") or c.get("rationale") or "").strip()
         expr = str(c.get("expression") or "")
         try:
-            ev = evaluate_expression(expr, universe="CSI300", horizon=5)
+            ev = eval_results.get(expr) or {
+                "ok": False,
+                "passed": False,
+                "error": "missing batch eval",
+                "expression": expr,
+            }
+            corr_result = corr_by_expr.get(expr)
             res = await ingest_if_passed(
                 ev,
                 rationale=hyp or None,
@@ -1328,6 +1568,7 @@ async def run_mining_job(*, max_candidates: int = 20, family: str = "all") -> di
                     )
                 ),
                 source=str(c.get("source") or "template"),
+                corr_result=corr_result,
             )
         except Exception as exc:  # noqa: BLE001
             errors += 1
@@ -1358,11 +1599,12 @@ async def run_mining_job(*, max_candidates: int = 20, family: str = "all") -> di
                 "source": c.get("source"),
                 "hypothesis": hyp,
                 "in_family_templates": c["expression"] in template_set,
+                "canonical_hash": canonical_hash_short(expr),
                 **res,
             }
         )
+    ingest_ms = round((time.perf_counter() - t_ingest) * 1000)
 
-    # library health
     factory = get_session_factory()
     async with factory() as db:
         all_f = (await db.execute(select(Factor))).scalars().all()
@@ -1379,6 +1621,26 @@ async def run_mining_job(*, max_candidates: int = 20, family: str = "all") -> di
         "llm_mined": llm_n,
         "alt_data": alt_n,
     }
+
+    passed_gate = sum(1 for e in eval_results.values() if e.get("passed"))
+    funnel = {
+        "mined": len(filtered),
+        "after_pre_dedup": len(survivors),
+        "pre_dedup_skipped": len(pre_skipped),
+        "eval_ok": sum(1 for e in eval_results.values() if e.get("ok")),
+        "passed_gate": passed_gate,
+        "corr_dedup_ready": len(corr_by_expr),
+        "ingested": accepted,
+    }
+    timing_ms = {
+        "mine_ms": mine_ms,
+        "pre_dedup_ms": pre_dedup_ms,
+        "eval_ms": eval_ms,
+        "dedup_ms": dedup_ms,
+        "ingest_ms": ingest_ms,
+        "total_ms": round((time.perf_counter() - t_job) * 1000),
+    }
+
     return {
         "job_run_id": job_run_id,
         "mine_source": mined.get("source"),
@@ -1391,4 +1653,8 @@ async def run_mining_job(*, max_candidates: int = 20, family: str = "all") -> di
         "errors": errors,
         "health": health,
         "details": details,
+        "funnel": funnel,
+        "timing_ms": timing_ms,
+        "degraded_data": bool(data_health.get("degraded_data")),
+        "data_health": data_health,
     }
