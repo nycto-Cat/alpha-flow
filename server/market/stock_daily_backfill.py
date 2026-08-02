@@ -16,7 +16,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import sessionmaker
 
 from server.market.qlib_pipeline import _with_backoff, resolve_universe, source_display
-from server.market.errors import NoDataEverywhere
+from server.market.errors import NoDataEverywhere, is_connection_class_failure
 from server.market.fill_state import (
     DEFAULT_NO_DATA_REASON,
     make_window,
@@ -44,6 +44,7 @@ SOURCE_LABELS = {
     "akshare.kline.sina": "新浪",
     "akshare.kline.tx": "腾讯",
 }
+PROBE_SYMBOL = "600519"
 
 _write_lock = threading.Lock()
 _sync_engine = None
@@ -99,6 +100,182 @@ def save_checkpoint(data: dict[str, Any], path: Path | None = None) -> None:
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(p)
+
+
+def _publish_alert_sync(*, job_id: str, title: str, body: str) -> None:
+    import asyncio
+
+    from server.scheduler.publish import publish_proactive
+
+    async def _go() -> None:
+        try:
+            await publish_proactive(
+                job_id=job_id,
+                title=title,
+                body=body,
+                role_id="data_analyst",
+                push_mode="timeline_only",
+            )
+        except Exception as exc:  # noqa: BLE001
+            sched_log.warning("backfill alert publish soft-fail: %s", exc)
+
+    try:
+        asyncio.run(_go())
+    except RuntimeError:
+        sched_log.warning("backfill alert skipped (event loop running): %s", title)
+
+
+def _circuit_threshold() -> int:
+    from server.config import get_settings
+
+    return max(1, int(get_settings().backfill_circuit_consec_fails))
+
+
+def _circuit_probe_wait_min() -> int:
+    from server.config import get_settings
+
+    return max(1, int(get_settings().backfill_circuit_probe_wait_min))
+
+
+def _parse_iso_ts(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def _open_batch_circuit(
+    ckpt: dict[str, Any],
+    *,
+    cp_path: Path,
+    sample_errors: list[str],
+    consec: int,
+) -> None:
+    opened_at = _now_iso()
+    ckpt["circuit_open"] = {
+        "opened_at": opened_at,
+        "consecutive_connection_failures": consec,
+        "sample_errors": sample_errors[:5],
+        "probe_fail_count": int((ckpt.get("circuit_open") or {}).get("probe_fail_count") or 0),
+    }
+    save_checkpoint(ckpt, cp_path)
+    msg = (
+        f"【stock_daily 回填熔断】连续 {consec} 只股票全部数据源连接失败，批次已中止。\n"
+        f"样本：{sample_errors[0][:200] if sample_errors else '—'}\n"
+        f"将在 {_circuit_probe_wait_min()} 分钟后自动单股探测；探测成功后从 checkpoint 续跑。"
+    )
+    sched_log.error(msg)
+    _publish_alert_sync(
+        job_id="stock_daily_backfill_circuit",
+        title="告警：数据源全部不可达，批次已熔断",
+        body=msg,
+    )
+
+
+def _escalate_circuit_probe(ckpt: dict[str, Any], *, cp_path: Path, err: str) -> None:
+    co = dict(ckpt.get("circuit_open") or {})
+    co["probe_fail_count"] = int(co.get("probe_fail_count") or 0) + 1
+    co["last_probe_at"] = _now_iso()
+    co["last_probe_error"] = err[:240]
+    ckpt["circuit_open"] = co
+    save_checkpoint(ckpt, cp_path)
+    msg = (
+        f"【stock_daily 回填】熔断探测连续失败 {co['probe_fail_count']} 次，需人工介入。\n"
+        f"最近错误：{err[:200]}"
+    )
+    sched_log.error(msg)
+    _publish_alert_sync(
+        job_id="stock_daily_backfill_circuit_escalate",
+        title="告警：回填熔断探测失败（需人工）",
+        body=msg,
+    )
+
+
+def _try_circuit_recovery(
+    ckpt: dict[str, Any],
+    *,
+    cp_path: Path,
+    start_s: str,
+    end_s: str,
+    trade_date_set: set[date],
+    snap_meta: dict[str, dict[str, str]],
+    pending: list[str],
+) -> tuple[bool, str | None]:
+    """Return (proceed, skip_reason). False → abort this run (circuit still open)."""
+    co = ckpt.get("circuit_open")
+    if not co:
+        return True, None
+
+    opened = _parse_iso_ts(str(co.get("opened_at") or ""))
+    if opened is None:
+        ckpt.pop("circuit_open", None)
+        save_checkpoint(ckpt, cp_path)
+        return True, None
+
+    elapsed_min = (datetime.now(timezone.utc) - opened).total_seconds() / 60.0
+    wait_min = _circuit_probe_wait_min()
+    if elapsed_min < wait_min:
+        reason = (
+            f"circuit_open: opened {co.get('opened_at')} "
+            f"({elapsed_min:.0f}m ago, wait {wait_min}m before probe)"
+        )
+        sched_log.warning("stock_daily backfill %s", reason)
+        return False, reason
+
+    probe_code = pending[0] if pending else PROBE_SYMBOL
+    sched_log.info(
+        "stock_daily backfill circuit probe symbol=%s after %.0fm",
+        probe_code,
+        elapsed_min,
+    )
+    try:
+        res = _fetch_one(
+            probe_code,
+            start=start_s,
+            end=end_s,
+            trade_date_set=trade_date_set,
+            snap_meta=snap_meta,
+            skip_no_data=None,
+        )
+        if res.get("skipped_no_data"):
+            ckpt.pop("circuit_open", None)
+            save_checkpoint(ckpt, cp_path)
+            sched_log.info("stock_daily backfill circuit cleared (probe no_data ok)")
+            return True, None
+        if res.get("ok"):
+            ckpt.pop("circuit_open", None)
+            save_checkpoint(ckpt, cp_path)
+            sched_log.info("stock_daily backfill circuit cleared — resume from checkpoint")
+            _publish_alert_sync(
+                job_id="stock_daily_backfill_circuit_recovered",
+                title="回填数据源已恢复，续跑 checkpoint",
+                body=f"探测 {probe_code} 成功，stock_daily 回填将从断点续跑。",
+            )
+            return True, None
+        err = str(res.get("reason") or "probe failed")
+        raise RuntimeError(err)
+    except NoDataEverywhere:
+        ckpt.pop("circuit_open", None)
+        save_checkpoint(ckpt, cp_path)
+        sched_log.info("stock_daily backfill circuit cleared (probe NoDataEverywhere)")
+        return True, None
+    except Exception as exc:  # noqa: BLE001
+        err = str(exc)
+        pf = int(co.get("probe_fail_count") or 0) + 1
+        co["probe_fail_count"] = pf
+        co["last_probe_at"] = _now_iso()
+        co["last_probe_error"] = err[:240]
+        ckpt["circuit_open"] = co
+        save_checkpoint(ckpt, cp_path)
+        sched_log.warning("stock_daily backfill circuit probe fail %d: %s", pf, err)
+        if pf >= 3:
+            _escalate_circuit_probe(ckpt, cp_path=cp_path, err=err)
+        return False, f"circuit_probe_failed: {err[:120]}"
 
 
 def trade_dates_sina(start: date, end: date) -> list[date]:
@@ -463,26 +640,66 @@ def run_backfill(
             window,
         )
 
+    proceed, circuit_skip = _try_circuit_recovery(
+        ckpt,
+        cp_path=cp_path,
+        start_s=start_s,
+        end_s=end_s,
+        trade_date_set=trade_date_set,
+        snap_meta=snap_meta,
+        pending=pending,
+    )
+    if not proceed:
+        return {
+            "ok": False,
+            "skipped": True,
+            "circuit_open": True,
+            "reason": circuit_skip,
+            "start": start_s,
+            "end": end_s,
+            "trade_days": len(trade_days),
+            "universe": universe,
+            "universe_size": total,
+            "success": already_done + new_ok,
+            "checkpoint": str(cp_path),
+        }
+
+    circuit_threshold = _circuit_threshold()
+    consec_conn_fail = 0
+    conn_fail_samples: list[str] = []
+    circuit_tripped = False
+
     def _on_done(res: dict[str, Any] | None, code: str, err: str | None) -> None:
         nonlocal new_ok, new_fail, new_no_data, processed, current_source
+        nonlocal consec_conn_fail, circuit_tripped
         with lock:
             processed += 1
             if err:
                 new_fail += 1
                 failed[code] = err[:240]
                 done_set.discard(code)
+                if is_connection_class_failure(msg=err):
+                    consec_conn_fail += 1
+                    if len(conn_fail_samples) < 5:
+                        conn_fail_samples.append(f"{code}: {err[:120]}")
+                else:
+                    consec_conn_fail = 0
             elif res and res.get("skipped_no_data"):
                 new_no_data += 1
                 done_set.add(code)
                 failed.pop(code, None)
+                consec_conn_fail = 0
             elif res:
                 new_ok += 1
                 done_set.add(code)
                 failed.pop(code, None)
+                consec_conn_fail = 0
                 tag = str(res.get("source") or "")
                 if tag:
                     source_counts[tag] = int(source_counts.get(tag) or 0) + 1
                     current_source = str(res.get("source_label") or tag)
+            if consec_conn_fail >= circuit_threshold:
+                circuit_tripped = True
             finished = already_done + processed
             if processed % max(1, progress_every) == 0 or processed == len(pending):
                 run_attempted = max(1, new_ok + new_fail + new_no_data)
@@ -523,6 +740,9 @@ def run_backfill(
                 for code in pending
             }
             for fut in as_completed(futs):
+                if circuit_tripped:
+                    fut.cancel()
+                    continue
                 code = futs[fut]
                 try:
                     res = fut.result(timeout=120)
@@ -549,22 +769,50 @@ def run_backfill(
                 except Exception as exc:  # noqa: BLE001
                     sched_log.warning("stock_daily backfill fail %s: %s", code, exc)
                     _on_done(None, code, str(exc))
+                if circuit_tripped:
+                    sched_log.error(
+                        "stock_daily backfill CIRCUIT OPEN after %d consecutive connection failures — aborting batch",
+                        consec_conn_fail,
+                    )
+                    for pending_fut in futs:
+                        if pending_fut is not fut and not pending_fut.done():
+                            pending_fut.cancel()
+                    break
                 time.sleep(0.02)
 
-    save_checkpoint(
-        {
-            "done": sorted(done_set),
-            "failed": failed,
-            "source_counts": source_counts,
-            "no_data": new_no_data,
-            "range": [start_s, end_s],
-            "universe": universe,
-        },
-        cp_path,
-    )
+            if circuit_tripped:
+                ckpt.update(
+                    {
+                        "done": sorted(done_set),
+                        "failed": failed,
+                        "source_counts": source_counts,
+                        "no_data": new_no_data,
+                        "range": [start_s, end_s],
+                        "universe": universe,
+                    }
+                )
+                _open_batch_circuit(
+                    ckpt,
+                    cp_path=cp_path,
+                    sample_errors=conn_fail_samples,
+                    consec=consec_conn_fail,
+                )
+
+    final_ckpt: dict[str, Any] = {
+        "done": sorted(done_set),
+        "failed": failed,
+        "source_counts": source_counts,
+        "no_data": new_no_data,
+        "range": [start_s, end_s],
+        "universe": universe,
+    }
+    if ckpt.get("circuit_open"):
+        final_ckpt["circuit_open"] = ckpt["circuit_open"]
+    save_checkpoint(final_ckpt, cp_path)
 
     summary = {
-        "ok": new_fail == 0 and len(failed) == 0,
+        "ok": new_fail == 0 and len(failed) == 0 and not circuit_tripped,
+        "circuit_open": bool(circuit_tripped or ckpt.get("circuit_open")),
         "start": start_s,
         "end": end_s,
         "window": window,

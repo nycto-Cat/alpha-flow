@@ -17,6 +17,7 @@ T = TypeVar("T")
 
 DEFAULT_FAIL_THRESHOLD = 3
 DEFAULT_COOLDOWN_S = 30 * 60
+PRIMARY_PROBE_COOLDOWN_STEPS = (60.0, 300.0, 900.0)  # 1m → 5m → 15m
 
 
 def _is_infra_proxy_fail(msg: str) -> bool:
@@ -124,6 +125,46 @@ def _run_timed(fn: Callable[[], T], timeout_s: float, *, label: str) -> T:
             raise TimeoutError(f"{label} timed out after {timeout_s:.0f}s") from exc
 
 
+def _probe_cooldown_s(fail_count: int) -> float:
+    idx = min(max(int(fail_count) - 1, 0), len(PRIMARY_PROBE_COOLDOWN_STEPS) - 1)
+    return PRIMARY_PROBE_COOLDOWN_STEPS[idx]
+
+
+def _cooldown_minutes_remaining(skip_until_mono: float, *, now: float) -> int:
+    rem = max(0.0, skip_until_mono - now)
+    return max(1, int((rem + 59) // 60))
+
+
+def _format_chain_failure_detail(
+    sources: list[SourceSpec[Any]],
+    *,
+    errors: dict[str, str],
+    st: _KeyState,
+    now: float,
+    per_source_cooldown: bool,
+    primary: SourceSpec[Any],
+) -> str:
+    parts: list[str] = []
+
+    def _cooling(spec: SourceSpec[Any]) -> bool:
+        if per_source_cooldown:
+            return now < _src(st, spec.id).skip_until_mono
+        return spec.id == primary.id and now < st.skip_until_mono
+
+    for spec in sources:
+        tag = spec.source_tag
+        if tag in errors:
+            parts.append(f"{tag}: {errors[tag]}")
+        elif _cooling(spec):
+            if per_source_cooldown:
+                rem_mono = _src(st, spec.id).skip_until_mono
+            else:
+                rem_mono = st.skip_until_mono
+            mins = _cooldown_minutes_remaining(rem_mono, now=now)
+            parts.append(f"{tag}(熔断中, 剩余~{mins}m)")
+    return "；".join(parts)
+
+
 def run_chain(
     key: str,
     sources: list[SourceSpec[T]],
@@ -131,6 +172,7 @@ def run_chain(
     fail_threshold: int = DEFAULT_FAIL_THRESHOLD,
     cooldown_s: float = DEFAULT_COOLDOWN_S,
     per_source_cooldown: bool = False,
+    primary_probe_shared_key: str | None = None,
     symbol: str = "",
     window: str = "",
 ) -> tuple[T, str]:
@@ -282,14 +324,52 @@ def run_chain(
 
     # Cooldown path: backups failed → probe primary once (if not already tried)
     if skip_primary and primary not in attempt_list:
-        val = _try(primary)
-        if val is not None:
-            return val, primary.source_tag
+        probe_blocked = False
+        if primary_probe_shared_key:
+            pst = _state(primary_probe_shared_key)
+            pss = _src(pst, primary.id)
+            if now < pss.skip_until_mono:
+                probe_blocked = True
+        if not probe_blocked:
+            val = _try(primary)
+            if val is not None:
+                if primary_probe_shared_key:
+                    pst = _state(primary_probe_shared_key)
+                    pss = _src(pst, primary.id)
+                    pss.fail_count = 0
+                    pss.skip_until_mono = 0.0
+                    pss.last_error = ""
+                return val, primary.source_tag
+            if primary_probe_shared_key and primary.source_tag in errors:
+                pst = _state(primary_probe_shared_key)
+                pss = _src(pst, primary.id)
+                pss.fail_count += 1
+                cd = _probe_cooldown_s(pss.fail_count)
+                pss.skip_until_mono = time.monotonic() + cd
+                pss.last_error = errors.get(primary.source_tag, pss.last_error)
+                logger.warning(
+                    "failover %s: shared primary probe failed %d× — throttle %.0fs",
+                    primary_probe_shared_key,
+                    pss.fail_count,
+                    cd,
+                )
 
     # All exhausted
-    if errors:
-        detail = "；".join(f"{k}: {v}" for k, v in errors.items())
-        raise RuntimeError(f"{key} 全部数据源失败：{detail}")
+    if errors or any(
+        (per_source_cooldown and now < _src(st, s.id).skip_until_mono)
+        or (not per_source_cooldown and s.id == primary.id and now < st.skip_until_mono)
+        for s in sources
+    ):
+        detail = _format_chain_failure_detail(
+            sources,
+            errors=errors,
+            st=st,
+            now=now,
+            per_source_cooldown=per_source_cooldown,
+            primary=primary,
+        )
+        if detail:
+            raise RuntimeError(f"{key} 全部数据源失败：{detail}")
 
     if no_data_tags:
         raise NoDataEverywhere(

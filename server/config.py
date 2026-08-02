@@ -115,6 +115,10 @@ class Settings(BaseSettings):
     factor_weight_abs_cap: float = Field(default=10.0, alias="ALPHAFLOW_FACTOR_WEIGHT_ABS_CAP")
     factor_weight_max_share: float = Field(default=0.15, alias="ALPHAFLOW_FACTOR_WEIGHT_MAX_SHARE")
 
+    # stock_daily backfill batch circuit breaker
+    backfill_circuit_consec_fails: int = Field(default=30, alias="BACKFILL_CIRCUIT_CONSEC_FAILS")
+    backfill_circuit_probe_wait_min: int = Field(default=30, alias="BACKFILL_CIRCUIT_PROBE_WAIT_MIN")
+
     # Plugin placeholders
     qlib_data_dir: str = Field(default="", alias="QLIB_DATA_DIR")
 

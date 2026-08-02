@@ -721,6 +721,7 @@ def fetch_daily_hist_failover(
             ),
         ],
         per_source_cooldown=True,
+        primary_probe_shared_key=f"stock_daily_backfill:{adj or 'raw'}:primary_probe",
         symbol=code,
         window=window,
     )

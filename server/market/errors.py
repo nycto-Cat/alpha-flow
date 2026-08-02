@@ -4,6 +4,40 @@ from __future__ import annotations
 
 from typing import Any
 
+_CONN_EXCEPTION_TYPES = (ConnectionError, TimeoutError, OSError)
+_CONN_MSG_MARKERS = (
+    "ConnectionError",
+    "TimeoutError",
+    "RemoteDisconnected",
+    "Connection aborted",
+    "Connection reset",
+    "Max retries exceeded",
+    "HTTPSConnectionPool",
+    "ConnectTimeout",
+    "Read timed out",
+    "ProxyError",
+    "Connection refused",
+    "Name or service not known",
+    "timed out after",
+)
+
+
+def is_connection_class_failure(exc: BaseException | None = None, *, msg: str | None = None) -> bool:
+    """True for network/timeout outages (not per-symbol no-data)."""
+    if isinstance(exc, NoDataEverywhere):
+        return False
+    if exc is not None:
+        if isinstance(exc, _CONN_EXCEPTION_TYPES):
+            return True
+        text = str(exc)
+    else:
+        text = msg or ""
+    if "窗口内无交易数据" in text:
+        return False
+    if "全部数据源失败" in text:
+        return any(m in text for m in _CONN_MSG_MARKERS)
+    return any(m in text for m in _CONN_MSG_MARKERS)
+
 
 class NoDataError(Exception):
     """A single source returned empty bars for this symbol/window (not a source outage)."""
