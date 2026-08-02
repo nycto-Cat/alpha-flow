@@ -6,7 +6,7 @@ import ReactECharts from "echarts-for-react";
 import { Pagination, readStoredPageSize } from "../../components/Pagination";
 import { Badge, Button, Card } from "../../components/ui";
 import { accentAlpha, useThemeTokens } from "../../styles/tokens";
-import { cnTodayYmd } from "../../lib/dataAsOf";
+import { cnDaysAgoYmd, cnTodayYmd } from "../../lib/dataAsOf";
 
 type ReplayMode = "pit" | "apriori" | "research";
 
@@ -78,6 +78,23 @@ function replayModeTitle(mode: ReplayMode): string {
   }
 }
 
+type RangePreset = "30d" | "90d" | "6m" | "custom";
+
+const RANGE_PRESETS: { id: RangePreset; label: string; days: number }[] = [
+  { id: "30d", label: "近30天", days: 30 },
+  { id: "90d", label: "近90天", days: 90 },
+  { id: "6m", label: "近半年", days: 180 },
+];
+
+function rangePresetFor(startYmd: string, endYmd: string): RangePreset {
+  const today = cnTodayYmd();
+  if (endYmd !== today) return "custom";
+  for (const p of RANGE_PRESETS) {
+    if (startYmd === cnDaysAgoYmd(p.days)) return p.id;
+  }
+  return "custom";
+}
+
 function rollingMean(xs: (number | null | undefined)[], window: number): (number | null)[] {
   const out: (number | null)[] = [];
   for (let i = 0; i < xs.length; i++) {
@@ -97,7 +114,10 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
   const [abCompare, setAbCompare] = useState<any | null>(null);
   const [loading, setLoading] = useState(false);
   const [start, setStart] = useState("2025-10-01");
-  const [end, setEnd] = useState("2026-07-24");
+  const [end, setEnd] = useState(() => cnTodayYmd());
+  const [rangePreset, setRangePreset] = useState<RangePreset>(() =>
+    rangePresetFor("2025-10-01", cnTodayYmd()),
+  );
   const [ab, setAb] = useState(true);
   const [abMode, setAbMode] = useState<"capital_flow" | "agent">("capital_flow");
   const [factorLimit, setFactorLimit] = useState(80);
@@ -106,6 +126,18 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [agentDecisions, setAgentDecisions] = useState<any[]>([]);
   const [detailDay, setDetailDay] = useState<string | null>(null);
+
+  const applyRangePreset = useCallback((id: RangePreset) => {
+    if (id === "custom") {
+      setRangePreset("custom");
+      return;
+    }
+    const preset = RANGE_PRESETS.find((p) => p.id === id);
+    if (!preset) return;
+    setRangePreset(id);
+    setStart(cnDaysAgoYmd(preset.days));
+    setEnd(cnTodayYmd());
+  }, []);
 
   const loadList = useCallback(async () => {
     setLoading(true);
@@ -490,6 +522,23 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
             </p>
           </div>
           <div className="flex flex-wrap items-end gap-2">
+            <div className="flex flex-wrap items-center gap-1">
+              {RANGE_PRESETS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyRangePreset(p.id)}
+                  className={[
+                    "rounded-[6px] border px-2 py-1 text-[11px] transition-colors",
+                    rangePreset === p.id
+                      ? "border-accent bg-elevated text-accent"
+                      : "border-line text-muted hover:text-ink",
+                  ].join(" ")}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
             <label className="flex items-center gap-1 text-[11px] text-muted">
               起
               <input
@@ -497,7 +546,10 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
                 className="rounded border border-line bg-base px-2 py-1 font-num text-[12px] text-ink"
                 value={start}
                 max={end || undefined}
-                onChange={(e) => setStart(e.target.value)}
+                onChange={(e) => {
+                  setRangePreset("custom");
+                  setStart(e.target.value);
+                }}
               />
             </label>
             <label className="flex items-center gap-1 text-[11px] text-muted">
@@ -508,7 +560,10 @@ export function PredictionReplayPanel({ onError }: { onError: (e: string | null)
                 value={end}
                 min={start || undefined}
                 max={cnTodayYmd()}
-                onChange={(e) => setEnd(e.target.value)}
+                onChange={(e) => {
+                  setRangePreset("custom");
+                  setEnd(e.target.value);
+                }}
               />
             </label>
             <label className="flex items-center gap-1 text-[11px] text-muted">

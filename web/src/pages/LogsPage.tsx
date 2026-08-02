@@ -120,10 +120,7 @@ export function LogsPage() {
     }
   }, [lines]);
 
-  const tailableFiles = useMemo(
-    () => files.filter((f) => f.kind !== "zip" && !f.name.startsWith("archive/")),
-    [files],
-  );
+  const activeFiles = useMemo(() => files.filter((f) => f.kind === "active"), [files]);
 
   const filtered = useMemo(() => {
     if (level === "ALL") return lines;
@@ -142,7 +139,7 @@ export function LogsPage() {
         <div>
           <h1 className="text-page font-semibold text-ink">日志</h1>
           <p className="mt-1 text-[13px] text-muted">
-            data/logs 白名单文件 · 类 tail -f 跟随
+            agent / api / scheduler / web 当前日志 · 类 tail -f 跟随
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -172,7 +169,7 @@ export function LogsPage() {
       </div>
 
       <div className="flex flex-wrap gap-1.5">
-        {tailableFiles.map((f) => (
+        {activeFiles.map((f) => (
           <button
             key={f.name}
             type="button"
@@ -185,21 +182,9 @@ export function LogsPage() {
             ].join(" ")}
           >
             {f.name}
-            {f.archived ? " · 归档" : ""}
             {!f.exists ? " · 空" : ""}
           </button>
         ))}
-        {files
-          .filter((f) => f.kind === "zip")
-          .map((f) => (
-            <a
-              key={f.name}
-              className="rounded-[6px] border border-line px-2.5 py-1 text-[12px] text-accent hover:border-accent-dim"
-              href={`/api/logs/download?file=${encodeURIComponent(f.name)}`}
-            >
-              {f.name}
-            </a>
-          ))}
       </div>
 
       <div className="flex flex-wrap gap-1.5">

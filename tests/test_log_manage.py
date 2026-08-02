@@ -83,7 +83,7 @@ def test_cleanup_legacy_logs(tmp_path: Path) -> None:
     assert (tmp_path / "agent-2026-08-03-10.log").is_file()
 
 
-def test_list_log_files_includes_active_hourly_and_zip(tmp_path: Path) -> None:
+def test_list_log_files_active_only(tmp_path: Path) -> None:
     (tmp_path / "api.log").write_text("live\n", encoding="utf-8")
     (tmp_path / "api-2026-08-03-08.log").write_text("old\n", encoding="utf-8")
     archive_dir = tmp_path / "archive"
@@ -92,9 +92,10 @@ def test_list_log_files_includes_active_hourly_and_zip(tmp_path: Path) -> None:
 
     items = list_log_files(log_dir=tmp_path)
     names = {item["name"] for item in items}
-    assert "api.log" in names
-    assert "api-2026-08-03-08.log" in names
-    assert "archive/archive-2026-08-02.zip" in names
+    assert names == {"agent.log", "api.log", "scheduler.log", "web.log"}
+    api = next(i for i in items if i["name"] == "api.log")
+    assert api["exists"] is True
+    assert api["kind"] == "active"
 
 
 def test_hourly_roll_uses_mtime_when_no_previous_hour(tmp_path: Path) -> None:

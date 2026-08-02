@@ -237,11 +237,9 @@ def cleanup_legacy_logs(*, log_dir: Path | None = None) -> list[str]:
 
 
 def list_log_files(*, log_dir: Path | None = None) -> list[dict]:
-    """Return active, hourly, and archive entries for the logs API."""
+    """Return the four active log files for the logs UI (no hourly rolls or archives)."""
     base = log_dir or LOG_DIR
-    archive_root = base / "archive"
     items: list[dict] = []
-    seen: set[str] = set()
 
     for name in sorted(WHITELIST_LOG_FILES):
         path = base / name
@@ -256,41 +254,4 @@ def list_log_files(*, log_dir: Path | None = None) -> list[dict]:
                 "kind": "active",
             }
         )
-        seen.add(name)
-
-    if base.is_dir():
-        for path in sorted(base.iterdir()):
-            if not path.is_file():
-                continue
-            name = path.name
-            if name in seen or not is_hourly_log_name(name):
-                continue
-            st = path.stat()
-            items.append(
-                {
-                    "name": name,
-                    "exists": True,
-                    "size": st.st_size,
-                    "mtime": st.st_mtime,
-                    "archived": True,
-                    "kind": "hourly",
-                }
-            )
-            seen.add(name)
-
-    if archive_root.is_dir():
-        for path in sorted(archive_root.iterdir()):
-            if not path.is_file() or not is_archive_name(path.name):
-                continue
-            st = path.stat()
-            items.append(
-                {
-                    "name": f"archive/{path.name}",
-                    "exists": True,
-                    "size": st.st_size,
-                    "mtime": st.st_mtime,
-                    "archived": True,
-                    "kind": "zip",
-                }
-            )
     return items
