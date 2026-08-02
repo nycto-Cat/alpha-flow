@@ -10,7 +10,7 @@ import { formatCnDate, formatDataAsOf } from "../lib/dataAsOf";
 const NAV: { to: string; label: string; end?: boolean }[] = [
   { to: "/", label: "工作台", end: true },
   { to: "/stocks", label: "行情中心" },
-  { to: "/market/heatmap", label: "行情图块" },
+  { to: "/market/heatmap", label: "行情表格" },
   { to: "/tags", label: "标签管理" },
   { to: "/chat", label: "会话" },
   { to: "/roles", label: "角色" },

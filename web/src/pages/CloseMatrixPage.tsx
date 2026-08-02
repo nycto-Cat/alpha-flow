@@ -1,7 +1,7 @@
 /**
- * 行情图块 — multi-symbol × trading-day close price heat matrix.
+ * 行情表格 — multi-symbol × trading-day close price heat matrix.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Badge, Button, Card } from "../components/ui";
 import { fetchJson } from "../lib/fetchJson";
 import { useThemeTokens } from "../styles/tokens";
@@ -54,18 +54,46 @@ function currentMonth(): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
 
-function cellBg(direction: MatrixCell["change_direction"], tokens: ReturnType<typeof useThemeTokens>["tokens"]) {
+type ThemeTokens = ReturnType<typeof useThemeTokens>["tokens"];
+
+/** Theme-aware tint: semantic color blended into panel background. */
+function mixSemantic(color: string, panel: string, pct: number): string {
+  return `color-mix(in srgb, ${color} ${pct}%, ${panel})`;
+}
+
+function cellStyle(direction: MatrixCell["change_direction"], tokens: ThemeTokens): CSSProperties {
+  const panel = tokens.bg.panel;
   switch (direction) {
     case "up":
-      return `${tokens.up}22`;
+      return {
+        backgroundColor: mixSemantic(tokens.up, panel, 34),
+        color: tokens.up,
+      };
     case "down":
-      return `${tokens.down}22`;
+      return {
+        backgroundColor: mixSemantic(tokens.down, panel, 34),
+        color: tokens.down,
+      };
     case "flat":
-      return tokens.bg.elevated;
+      return {
+        backgroundColor: mixSemantic(tokens.info, panel, 22),
+        color: mixSemantic(tokens.text.muted, tokens.text.primary, 72),
+        boxShadow: `inset 0 0 0 1px ${mixSemantic(tokens.info, tokens.border.line, 45)}`,
+      };
     default:
-      return tokens.bg.panel;
+      return {
+        backgroundColor: mixSemantic(tokens.text.muted, panel, 10),
+        color: tokens.text.muted,
+      };
   }
 }
+
+const LEGEND: { direction: MatrixCell["change_direction"]; label: string }[] = [
+  { direction: "up", label: "涨" },
+  { direction: "down", label: "跌" },
+  { direction: "flat", label: "平" },
+  { direction: "nodata", label: "无数据" },
+];
 
 function formatCellTooltip(cell: MatrixCell): string {
   if (cell.close == null) {
@@ -189,10 +217,22 @@ export function CloseMatrixPage() {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4 p-5">
       <div>
-        <h1 className="text-[20px] font-semibold text-ink">行情图块</h1>
+        <h1 className="text-[20px] font-semibold text-ink">行情表格</h1>
         <p className="mt-1 text-[13px] text-muted">
           默认分页展示全部股票（每页 {ALL_PAGE_SIZE} 只）× 交易日收盘价；红涨绿跌。可搜索添加股票缩小范围（最多 20 只）。
         </p>
+        <div className="mt-2 flex flex-wrap items-center gap-3 text-[12px] text-muted">
+          {LEGEND.map(({ direction, label }) => (
+            <span key={direction} className="inline-flex items-center gap-1.5">
+              <span
+                className="inline-block h-3.5 w-7 rounded-sm border border-line/40 font-num text-[10px] leading-[14px]"
+                style={cellStyle(direction, tokens)}
+                aria-hidden
+              />
+              {label}
+            </span>
+          ))}
+        </div>
       </div>
 
       <Card className="space-y-3 p-4">
@@ -380,8 +420,8 @@ export function CloseMatrixPage() {
                       <td
                         key={d}
                         title={formatCellTooltip(cell)}
-                        className="px-2 py-2 text-center font-num text-ink"
-                        style={{ backgroundColor: cellBg(cell.change_direction, tokens) }}
+                        className="px-2 py-2 text-center font-num"
+                        style={cellStyle(cell.change_direction, tokens)}
                       >
                         {cell.close != null ? cell.close.toFixed(2) : "—"}
                       </td>
