@@ -11,6 +11,8 @@ type LogFile = {
   exists: boolean;
   size: number;
   mtime: number | null;
+  archived?: boolean;
+  kind?: string;
 };
 
 type LevelFilter = "ALL" | "INFO" | "WARN" | "ERROR";
@@ -118,6 +120,11 @@ export function LogsPage() {
     }
   }, [lines]);
 
+  const tailableFiles = useMemo(
+    () => files.filter((f) => f.kind !== "zip" && !f.name.startsWith("archive/")),
+    [files],
+  );
+
   const filtered = useMemo(() => {
     if (level === "ALL") return lines;
     return lines.filter((ln) => {
@@ -165,7 +172,7 @@ export function LogsPage() {
       </div>
 
       <div className="flex flex-wrap gap-1.5">
-        {files.map((f) => (
+        {tailableFiles.map((f) => (
           <button
             key={f.name}
             type="button"
@@ -178,9 +185,21 @@ export function LogsPage() {
             ].join(" ")}
           >
             {f.name}
+            {f.archived ? " · 归档" : ""}
             {!f.exists ? " · 空" : ""}
           </button>
         ))}
+        {files
+          .filter((f) => f.kind === "zip")
+          .map((f) => (
+            <a
+              key={f.name}
+              className="rounded-[6px] border border-line px-2.5 py-1 text-[12px] text-accent hover:border-accent-dim"
+              href={`/api/logs/download?file=${encodeURIComponent(f.name)}`}
+            >
+              {f.name}
+            </a>
+          ))}
       </div>
 
       <div className="flex flex-wrap gap-1.5">

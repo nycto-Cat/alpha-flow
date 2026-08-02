@@ -1134,6 +1134,21 @@ async def job_t1_prediction(job_id: str, **_kw: Any) -> dict[str, Any]:
     return {**pub, **result, "cards": saved}
 
 
+async def job_log_archive(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """00:00 daily — zip yesterday's hourly logs into archive/archive-YYYY-MM-DD.zip."""
+    from server.log_manage import archive_day
+
+    path = archive_day()
+    detail = {"archive": str(path) if path else None}
+    if path:
+        logger.info("log archive written → %s", path)
+        msg = f"日志归档完成：{path.name}"
+    else:
+        msg = "日志归档：昨日无按小时切分的日志文件"
+    await append_run_log(job_id=job_id, status="ok", detail=detail, message=msg)
+    return {"ok": True, **detail}
+
+
 HANDLERS: dict[str, Any] = {
     "premarket_brief": job_premarket_brief,
     "close_review": job_close_review,
@@ -1161,6 +1176,7 @@ HANDLERS: dict[str, Any] = {
     "update_business_segments": job_update_business_segments,
     "trade_settle": job_trade_settle,
     "auto_trade": job_auto_trade,
+    "log_archive": job_log_archive,
     "custom": job_custom,
 }
 
@@ -1388,6 +1404,15 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "data_analyst",
         "handler": "update_business_segments",
         "prompt": "财报季(3/4/8/10月)每周增量；其余月份仅月初周更新最近报告期主营构成",
+        "push_mode": "timeline_only",
+    },
+    {
+        "id": "builtin_log_archive",
+        "name": "日志日归档",
+        "cron": "0 0 * * *",
+        "role_id": "data_analyst",
+        "handler": "log_archive",
+        "prompt": "将前一日 agent/scheduler/api/web 按小时日志压缩为 archive-YYYY-MM-DD.zip",
         "push_mode": "timeline_only",
     },
     {

@@ -10,8 +10,10 @@ import socket
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+
+from server.log_manage import archive_day
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
@@ -226,33 +228,41 @@ def _service_state(name: str, pid_path: Path, meta_path: Path) -> dict:
     }
 
 
-def _spawn_detached(cmd: list[str], *, log_file: Path, cwd: Path | None = None) -> int:
+def _spawn_detached(
+    cmd: list[str],
+    *,
+    category: str,
+    cwd: Path | None = None,
+) -> int:
     _ensure_dirs()
-    log_file.parent.mkdir(parents=True, exist_ok=True)
-    log_fh = open(log_file, "a", encoding="utf-8")  # noqa: SIM115 — kept open by child
-    log_fh.write(f"\n===== start {datetime.now(timezone.utc).isoformat()} =====\n")
-    log_fh.flush()
+    workdir = cwd or ROOT
+    wrapper = [
+        sys.executable,
+        "-m",
+        "server.process_log",
+        "--category",
+        category,
+        "--cwd",
+        str(workdir),
+        "--",
+        *cmd,
+    ]
+    env = os.environ.copy()
+    env.setdefault("PYTHONIOENCODING", "utf-8")
 
     popen_kwargs: dict = {
-        "cwd": str(cwd or ROOT),
-        "stdout": log_fh,
-        "stderr": subprocess.STDOUT,
+        "cwd": str(ROOT),
         "stdin": subprocess.DEVNULL,
         "close_fds": not IS_WIN,
+        "env": env,
     }
     if IS_WIN:
-        # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         popen_kwargs["creationflags"] = 0x00000008 | 0x00000200
         popen_kwargs["start_new_session"] = True
     else:
         popen_kwargs["start_new_session"] = True
 
-    proc = subprocess.Popen(cmd, **popen_kwargs)
-    # Parent no longer needs the handle; child keeps the fd on Unix via inheritance
-    try:
-        log_fh.close()
-    except OSError:
-        pass
+    proc = subprocess.Popen(wrapper, **popen_kwargs)
     return proc.pid
 
 
@@ -367,7 +377,6 @@ def cmd_start(args: argparse.Namespace) -> int:
             return 1
 
     # Start API
-    api_log = LOG_DIR / "api.log"
     api_cmd = [
         sys.executable,
         "-m",
@@ -381,13 +390,12 @@ def cmd_start(args: argparse.Namespace) -> int:
         "info",
     ]
     # Skip lifespan re-init race: uvicorn will also init; that's fine (idempotent)
-    api_pid = _spawn_detached(api_cmd, log_file=api_log, cwd=ROOT)
+    api_pid = _spawn_detached(api_cmd, category="api", cwd=ROOT)
     _write_pid(PID_API, api_pid)
     _write_meta(META_API, port=settings.port, started_at=time.time())
     print(f"  api started pid={api_pid} http://{settings.host}:{settings.port}")
 
     # Start web: vite preview on WEB_PORT (independent process for status/PID)
-    web_log = LOG_DIR / "web.log"
     npm = "npm.cmd" if IS_WIN else "npm"
     web_cmd = [
         npm,
@@ -400,7 +408,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         str(settings.web_port),
         "--strictPort",
     ]
-    web_pid = _spawn_detached(web_cmd, log_file=web_log, cwd=web_dir)
+    web_pid = _spawn_detached(web_cmd, category="web", cwd=web_dir)
     _write_pid(PID_WEB, web_pid)
     _write_meta(META_WEB, port=settings.web_port, started_at=time.time())
     print(f"  web started pid={web_pid} http://{settings.host}:{settings.web_port}")
@@ -532,6 +540,19 @@ def cmd_status(_args: argparse.Namespace) -> int:
     return 0 if all(s.ok for s in statuses) else 1
 
 
+def cmd_archive_logs(args: argparse.Namespace) -> int:
+    """Zip hourly logs for a given day (default yesterday) into archive/archive-YYYY-MM-DD.zip."""
+    _ensure_dirs()
+    day = date.fromisoformat(args.date) if args.date else None
+    path = archive_day(day)
+    if path is None:
+        label = (day or (date.today() - timedelta(days=1))).isoformat()
+        print(f"no hourly logs to archive for {label}")
+        return 0
+    print(f"archived → {path}")
+    return 0
+
+
 def cmd_logs(args: argparse.Namespace) -> int:
     _ensure_dirs()
     mapping = {
@@ -539,7 +560,6 @@ def cmd_logs(args: argparse.Namespace) -> int:
         "web": LOG_DIR / "web.log",
         "agent": LOG_DIR / "agent.log",
         "scheduler": LOG_DIR / "scheduler.log",
-        "risk_gate": LOG_DIR / "risk_gate.log",
     }
     targets = [args.service] if args.service else ["api", "web"]
     paths = [mapping[t] for t in targets if t in mapping]
@@ -657,8 +677,19 @@ def build_parser() -> argparse.ArgumentParser:
     logs_p.add_argument(
         "service",
         nargs="?",
-        choices=["api", "web", "agent", "scheduler", "risk_gate"],
+        choices=["api", "web", "agent", "scheduler"],
         default=None,
+    )
+
+    archive_p = sub.add_parser(
+        "archive-logs",
+        help="Zip hourly logs for a day into archive/archive-YYYY-MM-DD.zip",
+    )
+    archive_p.add_argument(
+        "--date",
+        metavar="YYYY-MM-DD",
+        default=None,
+        help="Day to archive (default: yesterday)",
     )
 
     sub.add_parser("dev", help="Foreground API + Vite (dev only)")
@@ -674,6 +705,7 @@ def main(argv: list[str] | None = None) -> None:
         "restart": cmd_restart,
         "status": cmd_status,
         "logs": cmd_logs,
+        "archive-logs": cmd_archive_logs,
         "dev": cmd_dev,
     }
     code = handlers[args.command](args)
