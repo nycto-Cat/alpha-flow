@@ -97,10 +97,14 @@ async def job_intraday_alert(job_id: str, **_kw: Any) -> dict[str, Any]:
 
 
 async def job_card_review(job_id: str, **_kw: Any) -> dict[str, Any]:
+    from server.research.agent_predictions import settle_predictions
+
+    settle = await settle_predictions()
     review_again = bool(_kw.get("review_again"))
     result = await cards_mem.review_due_cards(review_again=review_again, limit=500)
     body = (
         f"【卡片回检】处理 {result.get('reviewed', 0)} 张；"
+        f"预测结算 {settle.get('settled', 0)} 条；"
         f"隔离演示卡 {result.get('skipped_demo', 0)}；"
         f"缺价跳过 {result.get('skipped_price', 0)}；"
         f"未到期 {result.get('skipped_not_due', 0)}。"
@@ -113,6 +117,14 @@ async def job_card_review(job_id: str, **_kw: Any) -> dict[str, Any]:
         role_id="risk_officer",
     )
     return {**pub, **result}
+
+
+async def job_settle_predictions(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """Settle agent_predictions ret_t1 / ret_t5 from stock_daily."""
+    from server.research.agent_predictions import settle_predictions
+
+    result = await settle_predictions()
+    return {"job_id": job_id, **result}
 
 
 async def job_factor_reweight(job_id: str, **_kw: Any) -> dict[str, Any]:
@@ -1127,6 +1139,7 @@ HANDLERS: dict[str, Any] = {
     "close_review": job_close_review,
     "intraday_alert": job_intraday_alert,
     "card_review": job_card_review,
+    "settle_predictions": job_settle_predictions,
     "factor_reweight": job_factor_reweight,
     "news_ingest": job_news_ingest,
     "freshness_scan": job_freshness_scan,
@@ -1178,6 +1191,15 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "handler": "intraday_alert",
         "prompt": "交易时段异动告警",
         "push_mode": "job_session",
+    },
+    {
+        "id": "builtin_settle_predictions",
+        "name": "预测战绩结算",
+        "cron": "15 18 * * *",
+        "role_id": "risk_officer",
+        "handler": "settle_predictions",
+        "prompt": "agent_predictions T+1/T+5 回检收益结算",
+        "push_mode": "timeline_only",
     },
     {
         "id": "builtin_card_review",

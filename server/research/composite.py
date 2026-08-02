@@ -781,7 +781,10 @@ async def persist_prediction_cards(result: dict[str, Any]) -> dict[str, Any]:
             }
         )
         ids.append(card["id"])
-    return {"saved": len(ids), "ids": ids, "replaced": replaced}
+    from server.research.agent_predictions import persist_agent_predictions
+
+    agent_saved = await persist_agent_predictions(result)
+    return {"saved": len(ids), "ids": ids, "replaced": replaced, "agent_predictions": agent_saved}
 
 
 def spearman_ic(scores: list[float], rets: list[float]) -> float | None:

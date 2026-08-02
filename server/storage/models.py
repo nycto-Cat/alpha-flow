@@ -993,6 +993,46 @@ class SignalReplayDecision(Base):
     )
 
 
+class AgentPrediction(Base):
+    """Daily agent/composite predictions with PIT snapshot fields."""
+
+    __tablename__ = "agent_predictions"
+    __table_args__ = (
+        UniqueConstraint(
+            "predict_date",
+            "symbol",
+            "horizon",
+            "source",
+            name="uq_agent_predictions_pred_sym_hz_src",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    predict_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    target_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    symbol: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    direction: Mapped[str] = mapped_column(String(16), nullable=False, default="long")
+    horizon: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    source: Mapped[str] = mapped_column(String(64), nullable=False, default="composite")
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    rationale: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    price_at_predict: Mapped[float | None] = mapped_column(Float, nullable=True)
+    support_5d: Mapped[float | None] = mapped_column(Float, nullable=True)
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    top_factors: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    ret_t1: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ret_t5: Mapped[float | None] = mapped_column(Float, nullable=True)
+    hit_t1: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    hit_t5: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class AutoTradeLog(Base):
     """Daily auto-trade decision + execution audit trail."""
 

@@ -1,0 +1,368 @@
+"""Agent prediction persistence, daily query, and settlement."""
+
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+from uuid import uuid4
+
+from sqlalchemy import select
+
+from server.memory import card_review as rev
+from server.research.composite import PRED_KIND, _to_a_code, next_trading_day, prediction_confidence
+from server.research.pit_snapshot import price_at_predict_pit, support_5d_pit
+from server.storage.db import get_session_factory
+from server.storage.models import AgentPrediction, StockDaily
+
+logger = logging.getLogger(__name__)
+
+PRED_SOURCE = "composite"
+
+
+def top_factors_from_contribs(contribs: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for c in (contribs or [])[:3]:
+        out.append(
+            {
+                "name": str(c.get("name") or ""),
+                "value": c.get("z"),
+                "contribution": c.get("contrib"),
+            }
+        )
+    return out
+
+
+def _build_rationale(it: dict[str, Any], *, pred_date: str, target: str, mean_icir: Any) -> str:
+    contribs = it.get("contributions") or []
+    tops = "；".join(
+        f"{c.get('name')} w={c.get('weight')} z={c.get('z')} c={c.get('contrib')}" for c in contribs[:3]
+    )
+    return (
+        f"T+1 composite @{pred_date} → {target} "
+        f"score={it.get('score')} rank={it.get('rank')} side={it.get('side')}; "
+        f"Top3: {tops or '—'}; |ICIR|={mean_icir}"
+    )
+
+
+async def persist_agent_predictions(result: dict[str, Any]) -> dict[str, Any]:
+    """Upsert PIT snapshot rows from rank_by_composite output."""
+    if not result.get("ok") or result.get("skipped"):
+        return {"saved": 0, "upserted": 0}
+
+    pred_date = date.fromisoformat(str(result["date"])[:10])
+    target_s = str(result.get("target_date") or "")
+    target_d = date.fromisoformat(target_s[:10]) if target_s else next_trading_day(pred_date)
+    mean_icir = result.get("mean_abs_icir")
+    long_items = list(result.get("long") or [])
+    short_items = list(result.get("short") or [])
+
+    rows: list[dict[str, Any]] = []
+    for it in long_items + short_items:
+        code = _to_a_code(str(it.get("symbol") or ""))
+        if not code:
+            continue
+        side = str(it.get("side") or "long")
+        book_size = len(long_items) if side == "long" else len(short_items)
+        conf, conf_note = prediction_confidence(
+            score=float(it["score"]),
+            rank=int(it.get("rank") or 1),
+            book_size=book_size or 1,
+            mean_abs_icir=float(mean_icir) if mean_icir is not None else None,
+        )
+        px, px_meta = price_at_predict_pit(code, pred_date)
+        sup, sup_meta = support_5d_pit(code, pred_date)
+        snap_meta = {"kind": PRED_KIND, **px_meta, **sup_meta, "confidence_note": conf_note}
+        rows.append(
+            {
+                "id": uuid4().hex,
+                "predict_date": pred_date,
+                "target_date": target_d,
+                "symbol": code,
+                "name": it.get("name"),
+                "direction": side,
+                "horizon": 1,
+                "source": PRED_SOURCE,
+                "confidence": conf,
+                "rationale": _build_rationale(it, pred_date=pred_date.isoformat(), target=target_s, mean_icir=mean_icir),
+                "rank": int(it.get("rank") or 0) or None,
+                "price_at_predict": px,
+                "support_5d": sup,
+                "score": float(it["score"]),
+                "top_factors": top_factors_from_contribs(it.get("contributions")),
+                "meta": snap_meta,
+            }
+        )
+
+    if not rows:
+        return {"saved": 0, "upserted": 0}
+
+    factory = get_session_factory()
+    upserted = 0
+    async with factory() as db:
+        for row in rows:
+            existing = (
+                await db.execute(
+                    select(AgentPrediction).where(
+                        AgentPrediction.predict_date == row["predict_date"],
+                        AgentPrediction.symbol == row["symbol"],
+                        AgentPrediction.horizon == row["horizon"],
+                        AgentPrediction.source == row["source"],
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                db.add(AgentPrediction(**row))
+                upserted += 1
+            else:
+                changed = False
+                if existing.name is None and row.get("name"):
+                    existing.name = row["name"]
+                    changed = True
+                if existing.price_at_predict is None and row.get("price_at_predict") is not None:
+                    existing.price_at_predict = row["price_at_predict"]
+                    changed = True
+                if existing.support_5d is None and row.get("support_5d") is not None:
+                    existing.support_5d = row["support_5d"]
+                    changed = True
+                if existing.score is None and row.get("score") is not None:
+                    existing.score = row["score"]
+                    changed = True
+                if not existing.top_factors and row.get("top_factors"):
+                    existing.top_factors = row["top_factors"]
+                    changed = True
+                if existing.confidence is None and row.get("confidence") is not None:
+                    existing.confidence = row["confidence"]
+                    changed = True
+                if not existing.rationale and row.get("rationale"):
+                    existing.rationale = row["rationale"]
+                    changed = True
+                meta = dict(existing.meta or {})
+                for k, v in (row.get("meta") or {}).items():
+                    if k not in meta or meta.get(k) is None:
+                        meta[k] = v
+                        changed = True
+                if changed:
+                    existing.meta = meta
+                    upserted += 1
+        await db.commit()
+
+    return {"saved": len(rows), "upserted": upserted}
+
+
+async def _eod_close(db: Any, symbol: str, on_or_before: date) -> tuple[date | None, float | None]:
+    row = (
+        await db.execute(
+            select(StockDaily)
+            .where(
+                StockDaily.symbol == symbol,
+                StockDaily.trade_date <= on_or_before,
+                StockDaily.close.is_not(None),
+            )
+            .order_by(StockDaily.trade_date.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if row is None or row.close is None:
+        return None, None
+    return row.trade_date, float(row.close)
+
+
+async def _settle_row(db: Any, row: AgentPrediction, *, as_of: date) -> bool:
+    changed = False
+    baseline = row.price_at_predict
+    if baseline is None or baseline <= 0:
+        return False
+    view = _view_for_direction(str(row.direction or "long"))
+    pred_d = row.predict_date
+
+    t1_date = row.target_date or next_trading_day(pred_d)
+    if row.ret_t1 is None and t1_date <= as_of:
+        _, rp = await _eod_close(db, row.symbol, t1_date)
+        if rp is not None and rp > 0:
+            ret = (rp - baseline) / baseline
+            _, hit, _ = rev.judge_t1_direction(view, ret)
+            row.ret_t1 = round(ret, 6)
+            row.hit_t1 = hit
+            changed = True
+
+    t5_date = _nth_trading_day_after(pred_d, 5)
+    if t5_date and row.ret_t5 is None and t5_date <= as_of:
+        _, rp5 = await _eod_close(db, row.symbol, t5_date)
+        if rp5 is not None and rp5 > 0:
+            ret5 = (rp5 - baseline) / baseline
+            _, hit5, _ = rev.judge_verdict(view, ret5)
+            row.ret_t5 = round(ret5, 6)
+            row.hit_t5 = hit5
+            changed = True
+
+    if changed:
+        row.settled_at = datetime.now(timezone.utc)
+    return changed
+
+
+def _nth_trading_day_after(start: date, n: int) -> date | None:
+    if n <= 0:
+        return start
+    try:
+        from qlib.data import D
+
+        end = start + timedelta(days=n * 3 + 10)
+        cal = list(D.calendar(start_time=start.isoformat(), end_time=end.isoformat()))
+        days = []
+        for ts in cal:
+            d = ts.date() if hasattr(ts, "date") else date.fromisoformat(str(ts)[:10])
+            if d > start:
+                days.append(d)
+        if len(days) >= n:
+            return days[n - 1]
+    except Exception:  # noqa: BLE001
+        pass
+    d = start
+    count = 0
+    while count < n:
+        d += timedelta(days=1)
+        if d.weekday() < 5:
+            count += 1
+    return d
+
+
+def _view_for_direction(direction: str) -> str:
+    return "看多" if direction == "long" else "看空"
+
+
+async def settle_predictions(*, as_of: date | None = None, limit: int = 2000) -> dict[str, Any]:
+    """Write ret_t1 / ret_t5 using frozen price_at_predict baseline."""
+    today = as_of or date.today()
+    factory = get_session_factory()
+    settled = 0
+    skipped = 0
+    warnings: list[str] = []
+
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(AgentPrediction)
+                .where((AgentPrediction.ret_t1.is_(None)) | (AgentPrediction.ret_t5.is_(None)))
+                .order_by(AgentPrediction.predict_date.asc())
+                .limit(limit)
+            )
+        ).scalars().all()
+        for row in rows:
+            if row.price_at_predict is None:
+                skipped += 1
+                warnings.append(f"{row.symbol}@{row.predict_date}: no baseline price")
+                continue
+            if await _settle_row(db, row, as_of=today):
+                settled += 1
+        await db.commit()
+
+    return {
+        "ok": True,
+        "settled": settled,
+        "skipped_no_baseline": skipped,
+        "warnings": warnings[:20],
+        "as_of": today.isoformat(),
+    }
+
+
+def prediction_row_brief(row: AgentPrediction) -> dict[str, Any]:
+    direction = str(row.direction or "long")
+    meta = dict(row.meta or {})
+    return {
+        "id": row.id,
+        "predict_date": row.predict_date.isoformat(),
+        "target_date": row.target_date.isoformat() if row.target_date else None,
+        "symbol": row.symbol,
+        "name": row.name,
+        "direction": direction,
+        "side": direction,
+        "view": _view_for_direction(direction),
+        "horizon": row.horizon,
+        "source": row.source,
+        "confidence": row.confidence,
+        "rationale": row.rationale,
+        "rank": row.rank,
+        "price_at_predict": row.price_at_predict,
+        "support_5d": row.support_5d,
+        "score": row.score,
+        "top_factors": list(row.top_factors or []),
+        "contributions": list(row.top_factors or []),
+        "ret_t1": row.ret_t1,
+        "ret_t5": row.ret_t5,
+        "hit_t1": row.hit_t1,
+        "hit_t5": row.hit_t5,
+        "hit": row.hit_t1,
+        "meta": meta,
+        "snapshot_note": meta.get("snapshot_note"),
+    }
+
+
+async def list_daily_predictions(
+    *,
+    day: date,
+    side: str | None = None,
+) -> dict[str, Any]:
+    factory = get_session_factory()
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(AgentPrediction)
+                .where(AgentPrediction.predict_date == day)
+                .order_by(AgentPrediction.score.desc().nullslast(), AgentPrediction.rank.asc().nullslast())
+            )
+        ).scalars().all()
+    items = [prediction_row_brief(r) for r in rows]
+    side_f = (side or "").strip().lower()
+    if side_f in ("long", "short"):
+        items = [x for x in items if x.get("direction") == side_f]
+    target = items[0].get("target_date") if items else None
+    return {
+        "predict_date": day.isoformat(),
+        "target_date": target,
+        "items": items,
+        "count": len(items),
+        "disclaimer": "模型预测仅供参考，不构成投资建议。",
+        "snapshot_hint": "快照字段（现价/5日支撑/因子贡献）自上线日起积累；历史 NULL 显示为 —，不做回填。",
+    }
+
+
+async def list_prediction_dates(*, limit: int = 90) -> dict[str, Any]:
+    factory = get_session_factory()
+    lim = max(1, min(int(limit), 365))
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(AgentPrediction.predict_date)
+                .distinct()
+                .order_by(AgentPrediction.predict_date.desc())
+                .limit(lim)
+            )
+        ).all()
+    dates = [r[0].isoformat() for r in rows]
+    return {"dates": dates, "count": len(dates)}
+
+
+async def latest_predictions_from_agent(
+    *,
+    limit: int = 20,
+    offset: int = 0,
+    side: str | None = None,
+) -> dict[str, Any] | None:
+    """Return latest-day board from agent_predictions; None if empty."""
+    dates_resp = await list_prediction_dates(limit=1)
+    if not dates_resp.get("dates"):
+        return None
+    day = date.fromisoformat(str(dates_resp["dates"][0])[:10])
+    board = await list_daily_predictions(day=day, side=side)
+    items = board["items"]
+    total = len(items)
+    lim = max(1, min(int(limit or 20), 200))
+    off = max(0, int(offset or 0))
+    board["items"] = items[off : off + lim]
+    board["total"] = total
+    board["limit"] = lim
+    board["offset"] = off
+    board["prediction_date"] = board["predict_date"]
+    board["side"] = side
+    return board

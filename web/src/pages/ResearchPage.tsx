@@ -1596,15 +1596,54 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
   );
 }
 
+function formatRetPct(v: number | null | undefined): string | null {
+  if (v == null || Number.isNaN(Number(v))) return null;
+  const n = Number(v) * 100;
+  return `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+}
+
 function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
   const { tokens } = useThemeTokens();
-  const [subTab, setSubTab] = useState<"live" | "replay">("live");
+  const [subTab, setSubTab] = useState<"daily" | "stats" | "replay">("daily");
   const [stats, setStats] = useState<any | null>(null);
   const [latest, setLatest] = useState<any | null>(null);
   const [running, setRunning] = useState(false);
   const [sideFilter, setSideFilter] = useState<"all" | "long" | "short">("all");
   const [listPage, setListPage] = useState(1);
   const [listPageSize, setListPageSize] = useState(() => readStoredPageSize(20));
+  const [predDates, setPredDates] = useState<string[]>([]);
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const [dailyBoard, setDailyBoard] = useState<any | null>(null);
+
+  const loadDaily = useCallback(
+    (day: string) => {
+      const qs = new URLSearchParams({ date: day });
+      if (sideFilter !== "all") qs.set("side", sideFilter);
+      return fetch(`/api/predictions/daily?${qs}`)
+        .then(async (r) => {
+          if (!r.ok) throw new Error(await r.text());
+          return r.json();
+        })
+        .then((data) => setDailyBoard(data));
+    },
+    [sideFilter],
+  );
+
+  const loadDates = useCallback(() => {
+    return fetch("/api/predictions/dates?limit=90")
+      .then(async (r) => {
+        if (!r.ok) throw new Error(await r.text());
+        return r.json();
+      })
+      .then((data) => {
+        const dates: string[] = data.dates || [];
+        setPredDates(dates);
+        setSelectedDate((prev) => {
+          if (prev && dates.includes(prev)) return prev;
+          return dates[0] || null;
+        });
+      });
+  }, []);
 
   const load = useCallback(() => {
     const qs = new URLSearchParams({
@@ -1628,8 +1667,32 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
   }, [listPage, listPageSize, sideFilter]);
 
   useEffect(() => {
+    void loadDates().catch((e: Error) => onError(e.message));
+  }, [loadDates, onError]);
+
+  useEffect(() => {
+    if (subTab !== "daily" || !selectedDate) return;
+    void loadDaily(selectedDate).catch((e: Error) => onError(e.message));
+  }, [subTab, selectedDate, loadDaily, onError]);
+
+  useEffect(() => {
+    if (subTab !== "stats") return;
     void load().catch((e: Error) => onError(e.message));
-  }, [load, onError]);
+  }, [subTab, load, onError]);
+
+  const dateIdx = selectedDate ? predDates.indexOf(selectedDate) : -1;
+  const goPrevDate = () => {
+    if (dateIdx >= 0 && dateIdx < predDates.length - 1) {
+      setSelectedDate(predDates[dateIdx + 1]);
+    }
+  };
+  const goNextDate = () => {
+    if (dateIdx > 0) {
+      setSelectedDate(predDates[dateIdx - 1]);
+    }
+  };
+
+  const dailyItems = dailyBoard?.items || [];
 
   const hitOption = useMemo(() => {
     const curve = stats?.hit_curve || [];
@@ -1753,7 +1816,12 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
       } else {
         onError(null);
       }
-      await load();
+      await loadDates();
+      if (subTab === "stats") {
+        await load();
+      } else if (selectedDate) {
+        await loadDaily(selectedDate);
+      }
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1776,7 +1844,8 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
       <div className="flex flex-wrap gap-1 rounded-[8px] border border-line bg-panel p-1 w-fit">
         {(
           [
-            { id: "live" as const, label: "战绩看板" },
+            { id: "daily" as const, label: "每日回看" },
+            { id: "stats" as const, label: "统计看板" },
             { id: "replay" as const, label: "预测回放" },
           ] as const
         ).map((t) => (
@@ -1796,7 +1865,162 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
 
       {subTab === "replay" ? <PredictionReplayPanel onError={onError} /> : null}
 
-      {subTab === "live" ? (
+      {subTab === "daily" ? (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <h2 className="text-[15px] font-semibold text-ink">每日回看</h2>
+              <p className="mt-1 text-[12px] text-muted">
+                按预测日查看历史清单 · 现价/支撑/因子贡献为预测当时快照 ·{" "}
+                {dailyBoard?.snapshot_hint || "快照字段自上线日起积累"}
+              </p>
+            </div>
+            <Button variant="secondary" size="sm" disabled={running} onClick={() => void runNow()}>
+              {running ? "生成中…" : "立即生成 T+1"}
+            </Button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="secondary" size="sm" disabled={dateIdx < 0 || dateIdx >= predDates.length - 1} onClick={goPrevDate}>
+              ← 更早
+            </Button>
+            <select
+              className="rounded border border-line bg-panel px-2 py-1 text-[13px] text-ink"
+              value={selectedDate || ""}
+              onChange={(e) => setSelectedDate(e.target.value || null)}
+            >
+              {predDates.length === 0 ? <option value="">无预测日期</option> : null}
+              {predDates.map((d) => (
+                <option key={d} value={d}>
+                  {d}
+                </option>
+              ))}
+            </select>
+            <Button variant="secondary" size="sm" disabled={dateIdx <= 0} onClick={goNextDate}>
+              更晚 →
+            </Button>
+            <div className="flex overflow-hidden rounded-[6px] border border-line text-[11px]">
+              {(
+                [
+                  { id: "all" as const, label: "全部" },
+                  { id: "long" as const, label: "看多" },
+                  { id: "short" as const, label: "看空" },
+                ] as const
+              ).map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  className={[
+                    "px-2 py-0.5",
+                    sideFilter === s.id ? "bg-elevated text-accent" : "text-muted",
+                  ].join(" ")}
+                  onClick={() => setSideFilter(s.id)}
+                >
+                  {s.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <Card>
+            <div className="border-b border-line px-4 py-2 text-[12px] text-muted">
+              预测日 {selectedDate || "—"} · 目标日 {dailyBoard?.target_date || "—"} · {dailyItems.length} 只
+            </div>
+            {dailyItems.length === 0 ? (
+              <p className="px-4 py-8 text-center text-[13px] text-muted">当日无预测</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <Table>
+                  <THead>
+                    <TR>
+                      <TH>方向</TH>
+                      <TH>代码</TH>
+                      <TH>名称</TH>
+                      <TH className="text-right">现价</TH>
+                      <TH className="text-right">5日支撑</TH>
+                      <TH className="text-right">分数</TH>
+                      <TH>贡献因子 Top3</TH>
+                      <TH>回检</TH>
+                    </TR>
+                  </THead>
+                  <TBody>
+                    {dailyItems.map((it: any) => {
+                      const factors = (it.top_factors || it.contributions || []).slice(0, 3);
+                      const ret1 = formatRetPct(it.ret_t1);
+                      const ret5 = formatRetPct(it.ret_t5);
+                      return (
+                        <TR key={it.id}>
+                          <TD>
+                            <Badge tone={it.direction === "long" || it.side === "long" ? "up" : "down"}>
+                              {it.view || (it.direction === "short" ? "看空" : "看多")}
+                            </Badge>
+                          </TD>
+                          <TD className="font-num">
+                            <Link className="text-accent hover:underline" to={`/stock/${encodeURIComponent(it.symbol)}`}>
+                              {it.symbol}
+                            </Link>
+                          </TD>
+                          <TD className="text-[13px]">{it.name || "—"}</TD>
+                          <TD className="text-right font-num">
+                            {it.price_at_predict == null ? "—" : Number(it.price_at_predict).toFixed(2)}
+                          </TD>
+                          <TD className="text-right font-num">
+                            {it.support_5d == null ? "—" : Number(it.support_5d).toFixed(2)}
+                          </TD>
+                          <TD className="text-right font-num">
+                            {it.score == null ? "—" : Number(it.score).toFixed(3)}
+                          </TD>
+                          <TD className="text-[11px] text-muted">
+                            {factors.length === 0
+                              ? "—"
+                              : factors.map((c: any, i: number) => (
+                                  <span
+                                    key={`${c.name}-${i}`}
+                                    title={c.value != null ? `因子值 ${Number(c.value).toFixed(4)}` : undefined}
+                                    className="mr-2 inline-block"
+                                  >
+                                    {c.name}({Number(c.contribution ?? c.contrib ?? 0).toFixed(2)})
+                                  </span>
+                                ))}
+                          </TD>
+                          <TD className="text-[11px]">
+                            <div className="space-y-0.5">
+                              <div>
+                                T+1{" "}
+                                {ret1 == null ? (
+                                  <span className="text-muted">待回检</span>
+                                ) : (
+                                  <span className={Number(it.ret_t1) >= 0 ? "text-up" : "text-down"}>
+                                    {ret1}
+                                    {it.hit_t1 === true ? " ✓" : it.hit_t1 === false ? " ✗" : ""}
+                                  </span>
+                                )}
+                              </div>
+                              <div>
+                                T+5{" "}
+                                {ret5 == null ? (
+                                  <span className="text-muted">待回检</span>
+                                ) : (
+                                  <span className={Number(it.ret_t5) >= 0 ? "text-up" : "text-down"}>
+                                    {ret5}
+                                    {it.hit_t5 === true ? " ✓" : it.hit_t5 === false ? " ✗" : ""}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </TD>
+                        </TR>
+                      );
+                    })}
+                  </TBody>
+                </Table>
+              </div>
+            )}
+          </Card>
+        </div>
+      ) : null}
+
+      {subTab === "stats" ? (
     <div className="space-y-4">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
@@ -1954,10 +2178,18 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
                       </Link>
                     </TD>
                     <TD className="text-right font-num">
-                      {it.last == null ? "—" : Number(it.last).toFixed(2)}
+                      {it.price_at_predict != null
+                        ? Number(it.price_at_predict).toFixed(2)
+                        : it.last == null
+                          ? "—"
+                          : Number(it.last).toFixed(2)}
                     </TD>
                     <TD className="text-right font-num">
-                      {it.support_ma5 == null ? "—" : Number(it.support_ma5).toFixed(2)}
+                      {it.support_5d != null
+                        ? Number(it.support_5d).toFixed(2)
+                        : it.support_ma5 == null
+                          ? "—"
+                          : Number(it.support_ma5).toFixed(2)}
                     </TD>
                     <TD className="text-right font-num">
                       {it.score == null ? "—" : Number(it.score).toFixed(3)}

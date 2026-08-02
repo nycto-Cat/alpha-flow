@@ -277,6 +277,29 @@ async def api_research_freshness() -> dict[str, Any]:
 # ---- T+1 predictions ----
 
 
+@router.get("/predictions/daily")
+async def api_predictions_daily(
+    date: str = Query(..., description="YYYY-MM-DD predict_date"),
+    side: str | None = None,
+) -> dict[str, Any]:
+    from datetime import date as date_cls
+
+    from server.research.agent_predictions import list_daily_predictions
+
+    try:
+        day = date_cls.fromisoformat(str(date)[:10])
+    except ValueError as exc:
+        raise HTTPException(400, "invalid date") from exc
+    return await list_daily_predictions(day=day, side=side)
+
+
+@router.get("/predictions/dates")
+async def api_predictions_dates(limit: int = Query(90, ge=1, le=365)) -> dict[str, Any]:
+    from server.research.agent_predictions import list_prediction_dates
+
+    return await list_prediction_dates(limit=limit)
+
+
 @router.get("/predictions/latest")
 async def api_predictions_latest(
     limit: int = 20,
@@ -285,10 +308,15 @@ async def api_predictions_latest(
     page_size: int | None = None,
     side: str | None = None,
 ) -> dict[str, Any]:
+    from server.research.agent_predictions import latest_predictions_from_agent
+
     lim = int(page_size if page_size is not None else limit)
     off = int(offset)
     if page is not None and page >= 1:
         off = (page - 1) * lim
+    agent_board = await latest_predictions_from_agent(limit=lim, offset=off, side=side)
+    if agent_board is not None:
+        return agent_board
     return await latest_predictions(limit=lim, offset=off, side=side)
 
 
