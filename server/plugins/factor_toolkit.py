@@ -799,6 +799,7 @@ class FactorToolkitPlugin(AlphaFlowPlugin):
             Tool(
                 name="mine_factors",
                 description="自主挖掘：按家族生成候选 qlib/另类因子表达式（禁止未来函数）。",
+                scope="write_db",
                 parameters={
                     "type": "object",
                     "properties": {

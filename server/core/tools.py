@@ -319,9 +319,53 @@ except Exception:  # noqa: BLE001
     pass
 
 
-def run_tool(name: str, arguments: dict[str, Any]) -> ToolResult:
+def run_tool(name: str, arguments: dict[str, Any], *, role_id: str | None = None) -> ToolResult:
     sync_demo_tools()
     from server.core.freshness_policy import apply_tool_granularity_default
+
+    if role_id:
+        from server.core.roles import get_role
+        from server.core.tool_scopes import (
+            check_tool_scope,
+            record_scope_violation,
+            role_effective_scopes,
+        )
+
+        try:
+            role = get_role(role_id)
+            scopes = role_effective_scopes(role_id, role.allowed_scopes or None)
+            denied_scope = check_tool_scope(
+                name, role_id, allowed_scopes=list(scopes)
+            )
+            if denied_scope:
+                import asyncio
+
+                from server.core.loopref import get_main_loop
+
+                async def _log_violation() -> None:
+                    await record_scope_violation(
+                        agent=role_id,
+                        tool=name,
+                        required_scope=denied_scope,
+                        role_scopes=sorted(scopes),
+                    )
+
+                main = get_main_loop()
+                if main is not None and main.is_running():
+                    asyncio.run_coroutine_threadsafe(_log_violation(), main)
+                else:
+                    try:
+                        asyncio.run(_log_violation())
+                    except Exception:  # noqa: BLE001
+                        pass
+                return ToolResult(
+                    data={"error": "scope_violation", "required_scope": denied_scope},
+                    summary=f"工具 {name} 需要权限域 {denied_scope}，角色 {role_id} 未授权",
+                    source="alphaflow.tools.scope",
+                    data_asof=_asof(),
+                )
+        except KeyError:
+            pass
 
     handler = TOOL_HANDLERS.get(name)
     if handler is None:

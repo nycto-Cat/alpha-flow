@@ -314,7 +314,18 @@ async def job_factor_eval(job_id: str, **_kw: Any) -> dict[str, Any]:
 
 async def job_factor_mining(job_id: str, **_kw: Any) -> dict[str, Any]:
     """22:00 自主因子挖掘闭环：mine → evaluate → 去重入库。"""
+    from server.core.llm_budget import llm_task_budget_skip
     from server.research.factor_mining import run_mining_job
+
+    skip = await llm_task_budget_skip("job.factor_mining")
+    if skip:
+        await append_run_log(
+            job_id,
+            status="ok",
+            message="factor_mining skipped — paused_by_budget",
+            detail=skip,
+        )
+        return skip
 
     result = await run_mining_job(max_candidates=20, family="all")
     health = result.get("health") or {}
@@ -775,7 +786,18 @@ async def job_trade_settle(job_id: str, **_kw: Any) -> dict[str, Any]:
 
 async def job_auto_trade(job_id: str, **_kw: Any) -> dict[str, Any]:
     """Intraday paper auto-trade (skip when trading.auto.enabled=false / off_hours / throttled)."""
+    from server.core.llm_budget import llm_task_budget_skip
     from server.trading import auto_trade as at
+
+    skip = await llm_task_budget_skip("job.auto_trade")
+    if skip:
+        await append_run_log(
+            job_id,
+            status="ok",
+            message="auto_trade skipped — paused_by_budget",
+            detail=skip,
+        )
+        return skip
 
     try:
         result = await at.run_auto_trade()

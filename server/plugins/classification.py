@@ -302,6 +302,7 @@ class ClassificationPlugin(AlphaFlowPlugin):
                     "批量为股票打自定义标签；标签不存在则自动创建。"
                     "reason 须引用分析卡片 ID。单标签超过 200 只拒绝。"
                 ),
+                scope="write_db",
                 parameters={
                     "type": "object",
                     "properties": {
@@ -316,6 +317,7 @@ class ClassificationPlugin(AlphaFlowPlugin):
             Tool(
                 name="remove_tag",
                 description="批量移除股票上的标签。",
+                scope="write_db",
                 parameters={
                     "type": "object",
                     "properties": {

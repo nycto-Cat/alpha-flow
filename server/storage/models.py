@@ -993,6 +993,49 @@ class SignalReplayDecision(Base):
     )
 
 
+class LlmCostEvent(Base):
+    """Per-call LLM usage/cost audit (written from llm_json)."""
+
+    __tablename__ = "llm_cost_events"
+    __table_args__ = (
+        Index("ix_llm_cost_events_created_at", "created_at"),
+        Index("ix_llm_cost_events_agent_task_type", "agent", "task_type"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    agent: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    task_type: Mapped[str] = mapped_column(String(32), nullable=False, default="other")
+    run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    model: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    provider: Mapped[str] = mapped_column(String(32), nullable=False, default="local_vllm")
+    input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cached_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    estimated: Mapped[bool] = mapped_column(nullable=False, default=False)
+    cost_yuan: Mapped[float | None] = mapped_column(Float, nullable=True)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="ok")
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class ScopeViolation(Base):
+    """Tool scope enforcement audit."""
+
+    __tablename__ = "scope_violations"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    agent: Mapped[str] = mapped_column(String(64), nullable=False)
+    tool: Mapped[str] = mapped_column(String(128), nullable=False)
+    required_scope: Mapped[str] = mapped_column(String(32), nullable=False)
+    role_scopes: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 class AutoTradeLog(Base):
     """Daily auto-trade decision + execution audit trail."""
 

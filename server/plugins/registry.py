@@ -94,6 +94,10 @@ def sync_tools_from_plugins(plugins: list[AlphaFlowPlugin] | None = None) -> Non
             else:
                 tools_mod.OPENAI_TOOL_SCHEMAS.append(schema)
                 existing[fname] = len(tools_mod.OPENAI_TOOL_SCHEMAS) - 1
+        from server.core.tool_scopes import register_tool_scope
+
+        for tool in p.tools():
+            register_tool_scope(tool.name, tool.scope)
     logger.info("plugin tools synced (%d plugins)", len(plugins))
 
 

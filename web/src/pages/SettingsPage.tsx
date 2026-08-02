@@ -68,6 +68,179 @@ function ThemeCard({
   );
 }
 
+function LlmCostSettingsCard() {
+  type BudgetSnap = {
+    month?: string;
+    total_yuan?: number;
+    soft_limit_yuan?: number;
+    hard_limit_yuan?: number;
+    alert_pct?: number;
+    paused?: boolean;
+    pause_reason?: string | null;
+    manual_override?: boolean;
+    pricing_note?: string;
+    by_agent?: { agent: string; cost_yuan: number; calls: number }[];
+    by_task_type?: { task_type: string; cost_yuan: number; calls: number }[];
+    daily_30d?: { date: string; cost_yuan: number }[];
+  };
+
+  const [snap, setSnap] = useState<BudgetSnap | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [resuming, setResuming] = useState(false);
+
+  const load = () => {
+    void fetch("/api/system/llm-budget")
+      .then(async (r) => {
+        if (!r.ok) throw new Error(await r.text());
+        return r.json() as Promise<BudgetSnap>;
+      })
+      .then(setSnap)
+      .catch((e: Error) => setErr(e.message));
+  };
+
+  useEffect(() => {
+    load();
+    const t = window.setInterval(load, 60_000);
+    return () => window.clearInterval(t);
+  }, []);
+
+  const total = Number(snap?.total_yuan ?? 0);
+  const soft = Number(snap?.soft_limit_yuan ?? 50);
+  const hard = Number(snap?.hard_limit_yuan ?? 100);
+  const softPct = hard > 0 ? Math.min(100, (total / hard) * 100) : 0;
+  const dailyMax = Math.max(
+    0.0001,
+    ...(snap?.daily_30d ?? []).map((d) => Number(d.cost_yuan) || 0),
+  );
+
+  const resume = async () => {
+    setResuming(true);
+    setErr(null);
+    try {
+      const res = await fetch("/api/system/llm-budget/resume", { method: "POST" });
+      if (!res.ok) throw new Error(await res.text());
+      setSnap(await res.json());
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setResuming(false);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader
+        title="LLM 费用"
+        subtitle="当月累计 vs 软/硬阈 · 按 agent / task_type 分布 · 近 30 日曲线"
+      />
+      <div className="space-y-4 px-4 py-4 text-[13px]">
+        {err ? <p className="text-down-source">{err}</p> : null}
+        {snap?.paused ? (
+          <div className="rounded-[6px] border border-warn/40 bg-warn/10 px-3 py-2 text-[12px] text-warn">
+            硬阈暂停中（{snap.pause_reason || "hard_limit"}）
+            {snap.manual_override ? " · 已手动解除" : null}
+            {!snap.manual_override ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                className="ml-2"
+                disabled={resuming}
+                onClick={() => void resume()}
+              >
+                解除暂停
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+        <div>
+          <div className="mb-1 flex justify-between text-[12px] text-muted">
+            <span>
+              {snap?.month || "—"} 累计 ¥{total.toFixed(4)}
+            </span>
+            <span>
+              软阈 ¥{soft.toFixed(0)} · 硬阈 ¥{hard.toFixed(0)}
+            </span>
+          </div>
+          <div className="relative h-3 overflow-hidden rounded-full bg-elevated">
+            <div
+              className="absolute inset-y-0 left-0 bg-accent/70"
+              style={{ width: `${softPct}%` }}
+            />
+            <div
+              className="absolute inset-y-0 border-r-2 border-warn"
+              style={{ left: `${Math.min(100, (soft / hard) * 100)}%` }}
+              title={`软阈 ${soft}`}
+            />
+          </div>
+          <p className="mt-1 text-[11px] text-muted">{snap?.pricing_note}</p>
+        </div>
+
+        <div className="grid gap-4 lg:grid-cols-2">
+          <div>
+            <h3 className="mb-2 text-[12px] font-semibold text-ink">按 agent</h3>
+            <Table>
+              <THead>
+                <TR>
+                  <TH>Agent</TH>
+                  <TH className="text-right">费用(元)</TH>
+                  <TH className="text-right">调用</TH>
+                </TR>
+              </THead>
+              <TBody>
+                {(snap?.by_agent ?? []).map((row) => (
+                  <TR key={row.agent}>
+                    <TD>{row.agent}</TD>
+                    <TD className="text-right font-num">{row.cost_yuan.toFixed(4)}</TD>
+                    <TD className="text-right font-num">{row.calls}</TD>
+                  </TR>
+                ))}
+              </TBody>
+            </Table>
+          </div>
+          <div>
+            <h3 className="mb-2 text-[12px] font-semibold text-ink">按 task_type</h3>
+            <Table>
+              <THead>
+                <TR>
+                  <TH>类型</TH>
+                  <TH className="text-right">费用(元)</TH>
+                  <TH className="text-right">调用</TH>
+                </TR>
+              </THead>
+              <TBody>
+                {(snap?.by_task_type ?? []).map((row) => (
+                  <TR key={row.task_type}>
+                    <TD>{row.task_type}</TD>
+                    <TD className="text-right font-num">{row.cost_yuan.toFixed(4)}</TD>
+                    <TD className="text-right font-num">{row.calls}</TD>
+                  </TR>
+                ))}
+              </TBody>
+            </Table>
+          </div>
+        </div>
+
+        <div>
+          <h3 className="mb-2 text-[12px] font-semibold text-ink">近 30 日每日费用</h3>
+          <div className="flex h-24 items-end gap-0.5 rounded-[6px] border border-line bg-panel px-2 py-2">
+            {(snap?.daily_30d ?? []).map((d) => {
+              const h = Math.max(4, (Number(d.cost_yuan) / dailyMax) * 100);
+              return (
+                <div
+                  key={d.date}
+                  className="min-w-[3px] flex-1 rounded-t-sm bg-accent/80"
+                  style={{ height: `${h}%` }}
+                  title={`${d.date}: ¥${Number(d.cost_yuan).toFixed(4)}`}
+                />
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
 function ResearchSettingsCard() {
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
@@ -600,6 +773,8 @@ export function SettingsPage() {
       </section>
 
       <ResearchSettingsCard />
+
+      <LlmCostSettingsCard />
 
       <NewsRssSettingsCard />
 

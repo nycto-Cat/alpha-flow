@@ -45,6 +45,16 @@ class AssembledToolCall:
     arguments: dict[str, Any]
 
 
+@dataclass
+class CompletionMetrics:
+    text: str
+    input_tokens: int
+    output_tokens: int
+    cached_tokens: int | None
+    estimated: bool
+    latency_ms: int
+
+
 class ModelProvider:
     """Thin AsyncOpenAI wrapper. All generations go through streaming APIs."""
 
@@ -169,13 +179,19 @@ class ModelProvider:
         json_schema: dict[str, Any] | None = None,
         temperature: float = 0.0,
         max_tokens: int | None = 4096,
-    ) -> str:
+    ) -> CompletionMetrics:
         """Completion with structured-output hints (guided JSON or json_object mode)."""
+        import time
+
+        from server.core.llm_cost import estimate_tokens
+
+        t0 = time.perf_counter()
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": list(messages),
             "stream": True,
             "temperature": temperature,
+            "stream_options": {"include_usage": True},
         }
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
@@ -186,14 +202,24 @@ class ModelProvider:
         try:
             stream = await self._client.chat.completions.create(**kwargs)
         except TypeError:
-            # Older OpenAI client without extra_body — strict prompt only
+            kwargs.pop("stream_options", None)
             kwargs.pop("extra_body", None)
-            if "response_format" not in kwargs and json_schema:
+            if json_schema:
                 kwargs["response_format"] = {"type": "json_object"}
             stream = await self._client.chat.completions.create(**kwargs)
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
+        input_tokens: int | None = None
+        output_tokens: int | None = None
+        cached_tokens: int | None = None
         async for raw in stream:
+            usage = getattr(raw, "usage", None)
+            if usage is not None:
+                input_tokens = getattr(usage, "prompt_tokens", None) or input_tokens
+                output_tokens = getattr(usage, "completion_tokens", None) or output_tokens
+                details = getattr(usage, "prompt_tokens_details", None)
+                if details is not None:
+                    cached_tokens = getattr(details, "cached_tokens", None)
             if not raw.choices:
                 continue
             delta = raw.choices[0].delta
@@ -205,9 +231,22 @@ class ModelProvider:
                 reasoning_parts.append(reasoning)
         content = "".join(content_parts).strip()
         reasoning = "".join(reasoning_parts).strip()
-        if content:
-            return content
-        return reasoning
+        text_out = content or reasoning
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        estimated = False
+        if input_tokens is None or output_tokens is None:
+            inp, out = estimate_tokens(list(messages), text_out)
+            input_tokens = inp
+            output_tokens = out
+            estimated = True
+        return CompletionMetrics(
+            text=text_out,
+            input_tokens=int(input_tokens or 0),
+            output_tokens=int(output_tokens or 0),
+            cached_tokens=cached_tokens,
+            estimated=estimated,
+            latency_ms=latency_ms,
+        )
 
     async def complete_json(
         self,

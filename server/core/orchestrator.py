@@ -1571,7 +1571,7 @@ async def run_orchestrator(
                         name=step.tool,
                         arguments=step.arguments,
                     )
-                    result = await asyncio.to_thread(run_tool, step.tool, step.arguments)
+                    result = await asyncio.to_thread(run_tool, step.tool, step.arguments, role_id=role.id)
                     tool_results.append(result)
                     if not is_successful_tool_result(result):
                         step_failures.append(
@@ -1659,7 +1659,9 @@ async def run_orchestrator(
                     name="intersect_rankings",
                     arguments=inter_args,
                 )
-                coverage_tr = await asyncio.to_thread(run_tool, "intersect_rankings", inter_args)
+                coverage_tr = await asyncio.to_thread(
+                    run_tool, "intersect_rankings", inter_args, role_id=sm.id
+                )
                 tool_results.append(coverage_tr)
                 yield se.tool_result_event(
                     sid,

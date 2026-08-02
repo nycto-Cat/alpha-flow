@@ -501,6 +501,13 @@ async def api_signal_replay_start(body: SignalReplayBody) -> dict[str, Any]:
     end = _parse_replay_date(body.end, "end")
     await _validate_signal_replay_dates(start, end)
 
+    if (body.decision_mode or "mechanical").strip().lower() == "llm":
+        from server.core.llm_budget import llm_task_budget_skip
+
+        skip = await llm_task_budget_skip("api.signal_replay.llm")
+        if skip:
+            raise HTTPException(status_code=429, detail=skip)
+
     if not await can_start_replay():
         raise HTTPException(
             status_code=409,

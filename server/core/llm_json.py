@@ -9,8 +9,15 @@ from typing import Any, TypeVar
 from pydantic import BaseModel, RootModel, ValidationError
 
 from server.config import Settings, get_settings
+from server.core.llm_cost import (
+    CostEventInput,
+    compute_cost_yuan,
+    parse_context_labels,
+    provider_label,
+    record_cost_event,
+)
 from server.core.llm_json_parse import decode_json_payload, supports_guided_json
-from server.core.model_provider import ModelProvider, ModelProviderError
+from server.core.model_provider import CompletionMetrics, ModelProvider, ModelProviderError
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +76,48 @@ def _messages_from_prompt(
     return msgs
 
 
+async def _emit_cost_event(
+    *,
+    metrics: CompletionMetrics,
+    status: str,
+    context: str,
+    settings: Settings,
+    agent: str | None,
+    task_type: str | None,
+    run_id: str | None,
+    attempt: int,
+) -> None:
+    agent_label, task_label = parse_context_labels(context, agent=agent, task_type=task_type)
+    prov = provider_label(settings)
+    cost = compute_cost_yuan(
+        model=settings.llm_model,
+        provider=prov,
+        input_tokens=metrics.input_tokens,
+        output_tokens=metrics.output_tokens,
+        settings=settings,
+    )
+    meta: dict[str, Any] = {"context": context, "attempt": attempt + 1}
+    if metrics.estimated:
+        meta["token_estimate"] = "chars/4"
+    await record_cost_event(
+        CostEventInput(
+            agent=agent_label,
+            task_type=task_label,
+            run_id=run_id,
+            model=settings.llm_model,
+            provider=prov,
+            input_tokens=metrics.input_tokens,
+            output_tokens=metrics.output_tokens,
+            cached_tokens=metrics.cached_tokens,
+            estimated=metrics.estimated,
+            cost_yuan=cost,
+            latency_ms=metrics.latency_ms,
+            status=status,
+            meta=meta,
+        )
+    )
+
+
 async def llm_json(
     prompt: str | list[dict[str, str]],
     schema: type[T],
@@ -79,6 +128,9 @@ async def llm_json(
     max_tokens: int = 4096,
     provider: ModelProvider | None = None,
     settings: Settings | None = None,
+    run_id: str | None = None,
+    agent: str | None = None,
+    task_type: str | None = None,
 ) -> T | None:
     """
     Structured LLM call with Pydantic validation.
@@ -86,8 +138,14 @@ async def llm_json(
     - Prefers guided JSON (local vLLM) or response_format=json_object (API models)
     - Falls back to strict prompt + decode_json_payload + Pydantic
     - On failure retries up to ``retries`` times, then returns None + WARNING log
+    - Every attempt (incl. retries) writes one llm_cost_events row (fail-open)
     """
+    from server.core.llm_budget import llm_budget_gate
+
     settings = settings or get_settings()
+    if not await llm_budget_gate(context):
+        return None
+
     mp = provider or ModelProvider(settings)
     schema = _schema_type(schema)
     messages = _messages_from_prompt(prompt, schema)
@@ -96,19 +154,42 @@ async def llm_json(
     last_reason = ""
 
     for attempt in range(attempts):
+        metrics: CompletionMetrics | None = None
         try:
-            text = await mp.complete_structured_text(
+            metrics = await mp.complete_structured_text(
                 messages,
                 json_schema=_schema_json_schema(schema),
                 temperature=temperature,
                 max_tokens=max_tokens,
             )
-            last_raw = text
-            payload = decode_json_payload(text)
+            last_raw = metrics.text
+            payload = decode_json_payload(metrics.text)
             validated = _validate_payload(payload, schema)
+            if metrics is not None:
+                await _emit_cost_event(
+                    metrics=metrics,
+                    status="ok",
+                    context=context,
+                    settings=settings,
+                    agent=agent,
+                    task_type=task_type,
+                    run_id=run_id,
+                    attempt=attempt,
+                )
             return validated  # type: ignore[return-value]
         except ModelProviderError as exc:
             last_reason = REASON_LLM_UNAVAILABLE
+            if metrics is not None:
+                await _emit_cost_event(
+                    metrics=metrics,
+                    status=REASON_LLM_UNAVAILABLE,
+                    context=context,
+                    settings=settings,
+                    agent=agent,
+                    task_type=task_type,
+                    run_id=run_id,
+                    attempt=attempt,
+                )
             logger.warning(
                 "llm_json %s llm_unavailable attempt=%s/%s: %s",
                 context or schema.__name__,
@@ -124,6 +205,17 @@ async def llm_json(
             ]
         except (ValidationError, ValueError, TypeError) as exc:
             last_reason = REASON_PARSE_ERROR
+            if metrics is not None:
+                await _emit_cost_event(
+                    metrics=metrics,
+                    status=REASON_PARSE_ERROR,
+                    context=context,
+                    settings=settings,
+                    agent=agent,
+                    task_type=task_type,
+                    run_id=run_id,
+                    attempt=attempt,
+                )
             logger.warning(
                 "llm_json %s parse_error attempt=%s/%s: %s raw=%s",
                 context or schema.__name__,

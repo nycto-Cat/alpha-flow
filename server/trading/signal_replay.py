@@ -1073,6 +1073,12 @@ async def run_signal_replay(
 
     mode = (decision_mode or "mechanical").strip().lower()
     use_llm = mode == "llm"
+    if use_llm:
+        from server.core.llm_budget import llm_task_budget_skip
+
+        skip = await llm_task_budget_skip("signal_replay.llm")
+        if skip:
+            raise ValueError("paused_by_budget")
     llm_stats: dict[str, Any] = {
         "calls": 0,
         "failures": 0,

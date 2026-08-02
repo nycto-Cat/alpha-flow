@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
+import { Button } from "../components/ui";
 import {
   NotifyConnectionProvider,
   useNotifyConnection,
@@ -45,6 +46,8 @@ function AppShellInner() {
   const isChat = location.pathname.startsWith("/chat");
   const { connected, status } = useNotifyConnection();
   const [fresh, setFresh] = useState<FreshCat[]>([]);
+  const [budgetPaused, setBudgetPaused] = useState(false);
+  const [budgetResuming, setBudgetResuming] = useState(false);
 
   useEffect(() => {
     const load = () =>
@@ -58,6 +61,32 @@ function AppShellInner() {
     const t = window.setInterval(load, 60_000);
     return () => window.clearInterval(t);
   }, []);
+
+  useEffect(() => {
+    const loadBudget = () =>
+      void fetch("/api/system/llm-budget")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d) setBudgetPaused(Boolean(d.paused && !d.manual_override));
+        })
+        .catch(() => undefined);
+    loadBudget();
+    const t = window.setInterval(loadBudget, 60_000);
+    return () => window.clearInterval(t);
+  }, []);
+
+  const resumeBudget = async () => {
+    setBudgetResuming(true);
+    try {
+      const res = await fetch("/api/system/llm-budget/resume", { method: "POST" });
+      if (res.ok) {
+        const d = await res.json();
+        setBudgetPaused(Boolean(d.paused && !d.manual_override));
+      }
+    } finally {
+      setBudgetResuming(false);
+    }
+  };
 
   const connTitle =
     status === "connected"
@@ -107,6 +136,21 @@ function AppShellInner() {
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
+        {budgetPaused ? (
+          <div className="flex flex-wrap items-center justify-center gap-3 border-b border-warn/40 bg-warn/10 px-4 py-2 text-[13px] text-warn">
+            <span>
+              LLM 预算已达硬阈，挖掘 / 会诊 / LLM 回放已暂停
+            </span>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={budgetResuming}
+              onClick={() => void resumeBudget()}
+            >
+              解除暂停
+            </Button>
+          </div>
+        ) : null}
         {!isChat ? (
           <header className="flex h-[var(--topbar-height)] items-center justify-between border-b border-line bg-panel px-5">
             <div className="flex flex-wrap items-center gap-3 text-[12px] text-muted">

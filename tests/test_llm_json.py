@@ -9,11 +9,23 @@ from pydantic import BaseModel, Field
 
 from server.core.llm_json import llm_json
 from server.core.llm_json_parse import decode_json_payload
+from server.core.model_provider import CompletionMetrics
 
 
 class SampleSchema(BaseModel):
     name: str = Field(min_length=1)
     value: int
+
+
+def _metrics(text: str) -> CompletionMetrics:
+    return CompletionMetrics(
+        text=text,
+        input_tokens=10,
+        output_tokens=5,
+        cached_tokens=None,
+        estimated=False,
+        latency_ms=50,
+    )
 
 
 class TestDecodeJsonPayload(unittest.TestCase):
@@ -37,12 +49,22 @@ class TestDecodeJsonPayload(unittest.TestCase):
 
 
 class TestLlmJson(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._budget = patch(
+            "server.core.llm_budget.llm_budget_gate", new=AsyncMock(return_value=True)
+        )
+        self._budget.start()
+
+    def tearDown(self) -> None:
+        self._budget.stop()
+
     async def test_valid_json_passes_schema(self) -> None:
         provider = MagicMock()
         provider.complete_structured_text = AsyncMock(
-            return_value='{"name":"factor_a","value":42}'
+            return_value=_metrics('{"name":"factor_a","value":42}')
         )
-        out = await llm_json("prompt", SampleSchema, provider=provider, retries=0)
+        with patch("server.core.llm_json.record_cost_event", new=AsyncMock()):
+            out = await llm_json("prompt", SampleSchema, provider=provider, retries=0)
         self.assertIsNotNone(out)
         assert out is not None
         self.assertEqual(out.name, "factor_a")
@@ -50,15 +72,16 @@ class TestLlmJson(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_json_retries_then_none(self) -> None:
         provider = MagicMock()
-        provider.complete_structured_text = AsyncMock(return_value="散文没有 JSON")
-        with patch("server.core.llm_json.logger") as log:
-            out = await llm_json(
-                "prompt",
-                SampleSchema,
-                provider=provider,
-                retries=1,
-                context="test.invalid",
-            )
+        provider.complete_structured_text = AsyncMock(return_value=_metrics("散文没有 JSON"))
+        with patch("server.core.llm_json.record_cost_event", new=AsyncMock()):
+            with patch("server.core.llm_json.logger") as log:
+                out = await llm_json(
+                    "prompt",
+                    SampleSchema,
+                    provider=provider,
+                    retries=1,
+                    context="test.invalid",
+                )
         self.assertIsNone(out)
         self.assertTrue(provider.complete_structured_text.await_count >= 2)
         log.warning.assert_called()
@@ -66,9 +89,13 @@ class TestLlmJson(unittest.IsolatedAsyncioTestCase):
     async def test_schema_validation_failure_retries(self) -> None:
         provider = MagicMock()
         provider.complete_structured_text = AsyncMock(
-            side_effect=['{"name":"","value":1}', '{"name":"ok","value":2}']
+            side_effect=[
+                _metrics('{"name":"","value":1}'),
+                _metrics('{"name":"ok","value":2}'),
+            ]
         )
-        out = await llm_json("prompt", SampleSchema, provider=provider, retries=1)
+        with patch("server.core.llm_json.record_cost_event", new=AsyncMock()):
+            out = await llm_json("prompt", SampleSchema, provider=provider, retries=1)
         self.assertIsNotNone(out)
         assert out is not None
         self.assertEqual(out.name, "ok")
@@ -80,8 +107,19 @@ class TestLlmJson(unittest.IsolatedAsyncioTestCase):
         provider.complete_structured_text = AsyncMock(
             side_effect=ModelProviderError("connection failed")
         )
-        out = await llm_json("prompt", SampleSchema, provider=provider, retries=0)
+        with patch("server.core.llm_json.record_cost_event", new=AsyncMock()):
+            out = await llm_json("prompt", SampleSchema, provider=provider, retries=0)
         self.assertIsNone(out)
+
+    async def test_budget_paused_skips_without_call(self) -> None:
+        provider = MagicMock()
+        provider.complete_structured_text = AsyncMock(
+            return_value=_metrics('{"name":"x","value":1}')
+        )
+        with patch("server.core.llm_budget.llm_budget_gate", new=AsyncMock(return_value=False)):
+            out = await llm_json("prompt", SampleSchema, provider=provider, retries=0)
+        self.assertIsNone(out)
+        provider.complete_structured_text.assert_not_called()
 
 
 class TestFactorMiningParseSkip(unittest.IsolatedAsyncioTestCase):

@@ -12,6 +12,7 @@ from server.core.tools import ToolResult
 
 Category = Literal["data", "compute", "news", "execution", "notify"]
 PluginStatus = Literal["planned", "stub", "active"]
+ToolScope = Literal["read_data", "write_db", "run_command", "network"]
 
 
 class PluginSpec(BaseModel):
@@ -30,6 +31,7 @@ class Tool(BaseModel):
     name: str
     description: str
     parameters: dict[str, Any] = Field(default_factory=dict)
+    scope: ToolScope = "read_data"
 
 
 class FreshnessReport(BaseModel):
