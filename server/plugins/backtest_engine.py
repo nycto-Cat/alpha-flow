@@ -501,6 +501,17 @@ def run_factor_backtest(
             raise RuntimeError("equity curve too short")
 
         title = name or f"Topk{topk}/Drop{n_drop} {expr}"
+        meta_block: dict[str, Any] = {
+            "plugin": "backtest_engine",
+            "engine": result.get("engine"),
+            "signal_points": result.get("signal_points"),
+            "universe_size": result.get("universe_size"),
+            "cost_assumptions": result.get("cost_assumptions"),
+            "benchmark_equity": result.get("benchmark_equity") or [],
+            "end_clamped_from": end_clamped_from.isoformat() if end_clamped_from else None,
+        }
+        if title.startswith("acc-"):
+            meta_block["category"] = "engine_acceptance"
         payload = {
             "id": bt_id,
             "name": title[:256],
@@ -522,15 +533,7 @@ def run_factor_backtest(
             "end_date": end_d.isoformat(),
             "universe": uni.upper() if uni.lower() == "csi300" else uni,
             "factor_ids": [],
-            "meta": {
-                "plugin": "backtest_engine",
-                "engine": result.get("engine"),
-                "signal_points": result.get("signal_points"),
-                "universe_size": result.get("universe_size"),
-                "cost_assumptions": result.get("cost_assumptions"),
-                "benchmark_equity": result.get("benchmark_equity") or [],
-                "end_clamped_from": end_clamped_from.isoformat() if end_clamped_from else None,
-            },
+            "meta": meta_block,
             "result": {
                 "annual_return": metrics["annual_return"],
                 "sharpe": metrics["sharpe"],

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
@@ -10,6 +11,28 @@ from sqlalchemy import select
 from server.research.cases import cases_for_backtest
 from server.storage.db import get_session_factory
 from server.storage.models import Backtest, BacktestEquity, BacktestResult, BacktestTrade, Factor
+
+CATEGORY_ENGINE_ACCEPTANCE = "engine_acceptance"
+CATEGORY_SAMPLE = "sample"
+CATEGORY_RESEARCH = "research"
+
+
+def infer_backtest_category(row: Backtest) -> str:
+    meta = dict(row.meta or {})
+    cat = meta.get("category")
+    if cat:
+        return str(cat)
+    name = str(row.name or "")
+    desc = str(row.description or "")
+    if name.startswith("acc-"):
+        return CATEGORY_ENGINE_ACCEPTANCE
+    if meta.get("sample") or "样例" in name or "样例" in desc or name.lower().startswith("demo"):
+        return CATEGORY_SAMPLE
+    return CATEGORY_RESEARCH
+
+
+def is_soft_deleted(row: Backtest) -> bool:
+    return bool((row.meta or {}).get("deleted_at"))
 
 
 def backtest_brief(row: Backtest, result: BacktestResult | None = None) -> dict[str, Any]:
@@ -23,6 +46,7 @@ def backtest_brief(row: Backtest, result: BacktestResult | None = None) -> dict[
         "universe": row.universe,
         "factor_ids": list(row.factor_ids or []),
         "meta": dict(row.meta or {}),
+        "category": infer_backtest_category(row),
         "created_at": row.created_at.isoformat() if row.created_at else None,
     }
     if result:
@@ -118,6 +142,8 @@ def _build_backtest_rows(payload: dict[str, Any]) -> tuple[str, Backtest, Backte
         factor_ids=list(payload.get("factor_ids") or []),
         meta=dict(payload.get("meta") or {}),
     )
+    if name.startswith("acc-") and not row.meta.get("category"):
+        row.meta = {**dict(row.meta or {}), "category": CATEGORY_ENGINE_ACCEPTANCE}
     metrics = dict(payload.get("result") or payload.get("metrics") or {})
     result = BacktestResult(
         id=uuid4().hex,
@@ -171,7 +197,7 @@ def _build_trade_rows(bt_id: str, payload: dict[str, Any], row: Backtest) -> lis
     return out
 
 
-async def list_backtests(*, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+async def list_backtests(*, limit: int = 50, offset: int = 0, include_deleted: bool = False) -> dict[str, Any]:
     factory = get_session_factory()
     async with factory() as db:
         rows = (
@@ -181,6 +207,8 @@ async def list_backtests(*, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         ).scalars().all()
         items: list[dict[str, Any]] = []
         for bt in rows:
+            if not include_deleted and is_soft_deleted(bt):
+                continue
             res = (
                 await db.execute(
                     select(BacktestResult).where(BacktestResult.backtest_id == bt.id)
@@ -188,6 +216,42 @@ async def list_backtests(*, limit: int = 50, offset: int = 0) -> dict[str, Any]:
             ).scalar_one_or_none()
             items.append(backtest_brief(bt, res))
         return {"items": items, "count": len(items)}
+
+
+async def soft_delete_backtest(backtest_id: str) -> dict[str, Any] | None:
+    factory = get_session_factory()
+    async with factory() as db:
+        row = await db.get(Backtest, backtest_id)
+        if row is None:
+            return None
+        meta = dict(row.meta or {})
+        meta["deleted_at"] = datetime.now(timezone.utc).isoformat()
+        row.meta = meta
+        await db.commit()
+        await db.refresh(row)
+        res = (
+            await db.execute(select(BacktestResult).where(BacktestResult.backtest_id == backtest_id))
+        ).scalar_one_or_none()
+        return backtest_brief(row, res)
+
+
+async def soft_delete_sample_backtests() -> dict[str, Any]:
+    factory = get_session_factory()
+    deleted: list[str] = []
+    async with factory() as db:
+        rows = (await db.execute(select(Backtest).order_by(Backtest.created_at.desc()))).scalars().all()
+        for bt in rows:
+            if is_soft_deleted(bt):
+                continue
+            if infer_backtest_category(bt) != CATEGORY_SAMPLE:
+                continue
+            meta = dict(bt.meta or {})
+            meta["deleted_at"] = datetime.now(timezone.utc).isoformat()
+            bt.meta = meta
+            deleted.append(bt.id)
+        if deleted:
+            await db.commit()
+    return {"deleted_ids": deleted, "count": len(deleted)}
 
 
 async def get_backtest(backtest_id: str) -> dict[str, Any] | None:

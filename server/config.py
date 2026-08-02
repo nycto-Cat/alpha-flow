@@ -102,6 +102,10 @@ class Settings(BaseSettings):
         alias="ALPHAFLOW_WATCH_INDICES",
     )
 
+    # Expert consult (env defaults; UI overrides via trading.auto unless env disabled)
+    consult_enabled: bool = Field(default=True, alias="CONSULT_ENABLED")
+    consult_top_n: int = Field(default=10, alias="CONSULT_TOP_N")
+
     # Plugin placeholders
     qlib_data_dir: str = Field(default="", alias="QLIB_DATA_DIR")
 
@@ -180,6 +184,8 @@ class Settings(BaseSettings):
             "replay_max_workers": self.replay_max_workers,
             "replay_commit_every": self.replay_commit_every,
             "sched_yield_on_replay": self.sched_yield_on_replay,
+            "consult_enabled": self.consult_enabled,
+            "consult_top_n": self.consult_top_n,
         }
 
     def llm_model_choices(self) -> list[str]:

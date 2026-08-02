@@ -215,6 +215,20 @@ async def api_list_backtests(limit: int = 50, offset: int = 0) -> dict[str, Any]
     return await bt_svc.list_backtests(limit=limit, offset=offset)
 
 
+@router.post("/backtests/cleanup-samples")
+async def api_cleanup_sample_backtests() -> dict[str, Any]:
+    """Soft-delete backtests tagged as non-research samples."""
+    return await bt_svc.soft_delete_sample_backtests()
+
+
+@router.post("/backtests/{backtest_id}/soft-delete")
+async def api_soft_delete_backtest(backtest_id: str) -> dict[str, Any]:
+    d = await bt_svc.soft_delete_backtest(backtest_id)
+    if d is None:
+        raise HTTPException(404, "backtest not found")
+    return d
+
+
 @router.get("/backtests/{backtest_id}")
 async def api_get_backtest(backtest_id: str) -> dict[str, Any]:
     d = await bt_svc.get_backtest(backtest_id)

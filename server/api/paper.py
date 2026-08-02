@@ -124,6 +124,8 @@ class AutoConfigBody(BaseModel):
     universe: str | None = None
     mechanical_top_k: int | None = Field(default=None, ge=1, le=20)
     qty_pct_min: float | None = Field(default=None, ge=1, le=100)
+    consult_enabled: bool | None = None
+    consult_top_n: int | None = Field(default=None, ge=3, le=10)
     confirm_enable: bool = False
 
 

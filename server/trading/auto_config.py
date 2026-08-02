@@ -23,7 +23,7 @@ DEFAULT_AUTO: dict[str, Any] = {
     "max_daily_orders": 0,  # 0 = unlimited
     "min_interval_minutes": 30,  # 0 = run on every trigger
     "consult_enabled": True,
-    "consult_top_n": 5,
+    "consult_top_n": 10,
     "universe": "全A非ST",
     "mechanical_top_k": 4,
     "qty_pct_min": 5.0,

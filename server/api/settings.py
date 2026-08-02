@@ -44,6 +44,11 @@ class SettingUpsertBody(BaseModel):
     label: str = ""
 
 
+class TradingConsultBody(BaseModel):
+    consult_enabled: bool | None = None
+    consult_top_n: int | None = Field(default=None, ge=3, le=10)
+
+
 @router.get("/settings")
 async def api_list_settings(group: str | None = None) -> dict[str, Any]:
     return await settings_svc.list_settings(group=group)
@@ -128,6 +133,46 @@ async def api_test_rss_feed(body: RssTestBody) -> dict[str, Any]:
             "item_count": 0,
             "error": str(exc)[:500],
         }
+
+
+@router.get("/settings/trading/consult")
+async def api_get_trading_consult() -> dict[str, Any]:
+    from server.trading import auto_config as acfg
+    from server.trading.consult_settings import resolve_consult_config
+
+    cfg = await acfg.get_auto_config()
+    resolved = await resolve_consult_config(cfg)
+    return {
+        "key": acfg.KEY_TRADING_AUTO,
+        "group": acfg.GROUP_TRADING,
+        "label": acfg.LABEL_TRADING_AUTO,
+        "value": {
+            "consult_enabled": bool(cfg.get("consult_enabled", True)),
+            "consult_top_n": int(cfg.get("consult_top_n") or 10),
+        },
+        "resolved": resolved,
+    }
+
+
+@router.put("/settings/trading/consult")
+async def api_put_trading_consult(body: TradingConsultBody) -> dict[str, Any]:
+    from server.trading import auto_config as acfg
+    from server.trading.consult_settings import resolve_consult_config
+
+    payload: dict[str, Any] = {}
+    if body.consult_enabled is not None:
+        payload["consult_enabled"] = body.consult_enabled
+    if body.consult_top_n is not None:
+        payload["consult_top_n"] = body.consult_top_n
+    if not payload:
+        raise HTTPException(400, "no consult fields to update")
+    saved = await acfg.save_auto_config(payload)
+    cfg = dict(saved.get("value") or {})
+    resolved = await resolve_consult_config(cfg)
+    return {
+        **saved,
+        "resolved": resolved,
+    }
 
 
 @router.put("/settings/{key}")

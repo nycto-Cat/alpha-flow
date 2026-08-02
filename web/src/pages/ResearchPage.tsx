@@ -1142,6 +1142,53 @@ function TradesPaged({ trades }: { trades: any[] }) {
   );
 }
 
+function formatMaxDrawdownPct(v: number | null | undefined, digits = 2): string {
+  const n = Math.abs(Number(v ?? 0));
+  return `-${(n * 100).toFixed(digits)}%`;
+}
+
+function normalizeDrawdown(v: number | null | undefined): number {
+  const n = Number(v ?? 0);
+  if (!Number.isFinite(n) || n === 0) return 0;
+  return -Math.abs(n);
+}
+
+function BacktestListItem({
+  b,
+  selectedId,
+  inCompare,
+  onSelect,
+}: {
+  b: any;
+  selectedId?: string;
+  inCompare?: boolean;
+  onSelect: () => void;
+}) {
+  const expr = b.params?.factor_expression || "—";
+  const topk = b.params?.topk ?? "—";
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      className={[
+        "flex w-full flex-col gap-1 rounded-[8px] border px-4 py-3 text-left",
+        selectedId === b.id ? "border-accent-dim bg-elevated" : "border-line bg-panel hover:border-accent-dim",
+        inCompare ? "ring-1 ring-accent/40" : "",
+      ].join(" ")}
+    >
+      <span className="text-[14px] text-ink">{b.name}</span>
+      <span className="font-mono text-[11px] text-muted">
+        {expr} · topk={topk} · {b.start_date} → {b.end_date}
+      </span>
+      <div className="mt-1 flex flex-wrap gap-2">
+        <Badge tone="accent">年化 {((b.metrics?.annual_return ?? 0) * 100).toFixed(1)}%</Badge>
+        <Badge tone="info">夏普 {(b.metrics?.sharpe ?? 0).toFixed?.(2) ?? b.metrics?.sharpe ?? "—"}</Badge>
+        <Badge tone="down">回撤 {formatMaxDrawdownPct(b.metrics?.max_drawdown, 1)}</Badge>
+      </div>
+    </button>
+  );
+}
+
 function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
   const { tokens, themeId } = useThemeTokens();
   const [items, setItems] = useState<any[]>([]);
@@ -1149,6 +1196,8 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [compareDetails, setCompareDetails] = useState<any[]>([]);
+  const [accExpanded, setAccExpanded] = useState(false);
+  const [cleaningSamples, setCleaningSamples] = useState(false);
 
   const load = useCallback(async () => {
     const res = await fetch("/api/backtests");
@@ -1160,6 +1209,30 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
   useEffect(() => {
     void load().catch((e: Error) => onError(e.message));
   }, [load, onError]);
+
+  const researchItems = useMemo(
+    () => items.filter((b) => b.category !== "engine_acceptance" && b.category !== "sample"),
+    [items],
+  );
+  const accItems = useMemo(() => items.filter((b) => b.category === "engine_acceptance"), [items]);
+  const sampleItems = useMemo(() => items.filter((b) => b.category === "sample"), [items]);
+
+  const cleanupSamples = async () => {
+    if (!window.confirm("软删除所有「样例 / 非投研」回测条目？数据仍保留于库，列表不再展示。")) return;
+    setCleaningSamples(true);
+    try {
+      const res = await fetch("/api/backtests/cleanup-samples", { method: "POST" });
+      if (!res.ok) throw new Error(await res.text());
+      await load();
+      if (selected && sampleItems.some((s) => s.id === selected.id)) {
+        setSelected(null);
+      }
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCleaningSamples(false);
+    }
+  };
 
   const openBt = async (id: string) => {
     const res = await fetch(`/api/backtests/${id}`);
@@ -1245,7 +1318,7 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
           name: "回撤",
           type: "line",
           yAxisIndex: 1,
-          data: eq.map((p: any) => p.drawdown),
+          data: eq.map((p: any) => normalizeDrawdown(p.drawdown)),
           smooth: true,
           showSymbol: false,
           lineStyle: { color: tokens.up, width: 1 },
@@ -1352,35 +1425,74 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
 
       <div className="grid gap-4 lg:grid-cols-[1fr_1.4fr]">
         <div className="space-y-2">
-          {items.map((b) => {
-            const expr = b.params?.factor_expression || "—";
-            const topk = b.params?.topk ?? "—";
-            const inCompare = compareIds.includes(b.id);
-            return (
-              <button
-                key={b.id}
-                type="button"
-                onClick={() => void openBt(b.id).catch((e: Error) => onError(e.message))}
-                className={[
-                  "flex w-full flex-col gap-1 rounded-[8px] border px-4 py-3 text-left",
-                  selected?.id === b.id ? "border-accent-dim bg-elevated" : "border-line bg-panel hover:border-accent-dim",
-                  inCompare ? "ring-1 ring-accent/40" : "",
-                ].join(" ")}
-              >
-                <span className="text-[14px] text-ink">{b.name}</span>
-                <span className="font-mono text-[11px] text-muted">
-                  {expr} · topk={topk} · {b.start_date} → {b.end_date}
-                </span>
-                <div className="mt-1 flex flex-wrap gap-2">
-                  <Badge tone="accent">年化 {((b.metrics?.annual_return ?? 0) * 100).toFixed(1)}%</Badge>
-                  <Badge tone="info">夏普 {(b.metrics?.sharpe ?? 0).toFixed?.(2) ?? b.metrics?.sharpe ?? "—"}</Badge>
-                  <Badge tone="up">回撤 {((b.metrics?.max_drawdown ?? 0) * 100).toFixed(1)}%</Badge>
-                </div>
-              </button>
-            );
-          })}
-          {items.length === 0 ? (
+          {researchItems.map((b) => (
+            <BacktestListItem
+              key={b.id}
+              b={b}
+              selectedId={selected?.id}
+              inCompare={compareIds.includes(b.id)}
+              onSelect={() => void openBt(b.id).catch((e: Error) => onError(e.message))}
+            />
+          ))}
+          {researchItems.length === 0 && accItems.length === 0 && sampleItems.length === 0 ? (
             <p className="py-10 text-center text-[13px] text-muted">暂无回测，点击右上角发起。</p>
+          ) : null}
+          {researchItems.length === 0 && (accItems.length > 0 || sampleItems.length > 0) ? (
+            <p className="py-4 text-center text-[13px] text-muted">暂无投研回测；下方为验收 / 样例分区。</p>
+          ) : null}
+
+          {sampleItems.length > 0 ? (
+            <Card className="border-warn/30 p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-[13px] font-semibold text-ink">样例 / 非投研产出</h4>
+                  <p className="text-[11px] text-muted">{sampleItems.length} 条 · 可一键软删除</p>
+                </div>
+                <Button size="sm" variant="secondary" disabled={cleaningSamples} onClick={() => void cleanupSamples()}>
+                  {cleaningSamples ? "清理中…" : "清理样例"}
+                </Button>
+              </div>
+              <div className="space-y-2">
+                {sampleItems.map((b) => (
+                  <BacktestListItem
+                    key={b.id}
+                    b={b}
+                    selectedId={selected?.id}
+                    onSelect={() => void openBt(b.id).catch((e: Error) => onError(e.message))}
+                  />
+                ))}
+              </div>
+            </Card>
+          ) : null}
+
+          {accItems.length > 0 ? (
+            <Card className="p-3">
+              <button
+                type="button"
+                className="flex w-full items-center justify-between gap-2 text-left"
+                onClick={() => setAccExpanded((v) => !v)}
+              >
+                <div>
+                  <h4 className="text-[13px] font-semibold text-ink">引擎验收（acc-*）</h4>
+                  <p className="text-[11px] text-muted">
+                    {accItems.length} 条 · qlib_backtest_acceptance 夹具 · 默认折叠
+                  </p>
+                </div>
+                <Badge tone="muted">{accExpanded ? "收起" : "展开"}</Badge>
+              </button>
+              {accExpanded ? (
+                <div className="mt-2 space-y-2">
+                  {accItems.map((b) => (
+                    <BacktestListItem
+                      key={b.id}
+                      b={b}
+                      selectedId={selected?.id}
+                      onSelect={() => void openBt(b.id).catch((e: Error) => onError(e.message))}
+                    />
+                  ))}
+                </div>
+              ) : null}
+            </Card>
           ) : null}
         </div>
 
@@ -1410,7 +1522,7 @@ function BacktestsTab({ onError }: { onError: (e: string | null) => void }) {
                         : "—",
                     ],
                     ["夏普", selected.metrics?.sharpe != null ? Number(selected.metrics.sharpe).toFixed(2) : "—"],
-                    ["最大回撤", `${((selected.metrics?.max_drawdown ?? 0) * 100).toFixed(2)}%`],
+                    ["最大回撤", formatMaxDrawdownPct(selected.metrics?.max_drawdown)],
                     [
                       "波动率",
                       selected.metrics?.volatility != null

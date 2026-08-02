@@ -315,6 +315,9 @@ def format_expert_consult_block(consult: dict[str, Any] | None) -> str:
     if not consult:
         return ""
     if consult.get("disabled"):
+        reason = consult.get("skipped_reason")
+        if consult.get("skipped"):
+            return f"【专家会诊】会诊已跳过（{reason or 'disabled'}）\n"
         return "【专家会诊】会诊已关闭\n"
     summaries = consult.get("summaries") if isinstance(consult.get("summaries"), dict) else {}
     by_sym = consult.get("by_symbol") if isinstance(consult.get("by_symbol"), dict) else {}
@@ -346,7 +349,12 @@ def consult_meta_light(consult: dict[str, Any] | None) -> dict[str, Any]:
     if not consult:
         return {}
     if consult.get("disabled"):
-        return {"disabled": True}
+        out: dict[str, Any] = {"disabled": True}
+        if consult.get("skipped"):
+            out["skipped"] = True
+            if consult.get("skipped_reason"):
+                out["skipped_reason"] = consult["skipped_reason"]
+        return out
     return {
         "summaries": dict(consult.get("summaries") or {}),
         "expert_count": len(consult.get("experts") or []),

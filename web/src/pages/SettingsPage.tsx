@@ -68,6 +68,107 @@ function ThemeCard({
   );
 }
 
+function TradingConsultCard() {
+  const [consultEnabled, setConsultEnabled] = useState(true);
+  const [consultTopN, setConsultTopN] = useState(10);
+  const [envEnabled, setEnvEnabled] = useState<boolean | null>(null);
+  const [envTopN, setEnvTopN] = useState<number | null>(null);
+  const [resolved, setResolved] = useState<{ skipped?: boolean; skipped_reason?: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    void fetch("/api/settings/trading/consult")
+      .then(async (r) => {
+        if (!r.ok) throw new Error(await r.text());
+        const data = await r.json();
+        const v = data.value || {};
+        setConsultEnabled(Boolean(v.consult_enabled ?? true));
+        setConsultTopN(Number(v.consult_top_n) || 10);
+        const res = data.resolved || {};
+        setEnvEnabled(res.env_consult_enabled ?? null);
+        setEnvTopN(res.env_consult_top_n ?? null);
+        setResolved(res);
+      })
+      .catch((e: Error) => setErr(e.message));
+  }, []);
+
+  const save = async () => {
+    setSaving(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      const res = await fetch("/api/settings/trading/consult", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          consult_enabled: consultEnabled,
+          consult_top_n: consultTopN,
+        }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      const data = await res.json();
+      setResolved(data.resolved || null);
+      setMsg("已保存；下次 auto_trade 会诊将按新配置执行（env 关闭时仍硬跳过）");
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader
+        title="专家会诊"
+        subtitle="CONSULT_ENABLED / CONSULT_TOP_N（.env）与 trading.auto 合并；env 关闭时任务 skipped"
+      />
+      <div className="space-y-3 px-4 py-4 text-[13px]">
+        {envEnabled === false ? (
+          <p className="rounded border border-warn/40 bg-warn/10 px-3 py-2 text-[12px] text-warn">
+            .env 中 CONSULT_ENABLED=false，会诊整体跳过（skipped）；改 .env 为 true 并重启 API 后恢复。
+          </p>
+        ) : null}
+        <div className="flex flex-wrap items-center gap-4">
+          <label className="flex items-center gap-2 text-ink">
+            <input
+              type="checkbox"
+              checked={consultEnabled}
+              disabled={envEnabled === false}
+              onChange={(e) => setConsultEnabled(e.target.checked)}
+            />
+            启用会诊（UI）
+          </label>
+          <label className="flex items-center gap-2 text-muted">
+            Top-N
+            <input
+              type="number"
+              min={3}
+              max={10}
+              className="w-16 rounded border border-line bg-panel px-2 py-1 font-mono text-ink"
+              value={consultTopN}
+              onChange={(e) => setConsultTopN(Number(e.target.value))}
+            />
+            <span className="text-[11px]">（3–10，默认 10）</span>
+          </label>
+        </div>
+        {envTopN != null ? (
+          <p className="text-[12px] text-muted">
+            env 默认 Top-N：{envTopN}
+            {resolved?.skipped ? ` · 当前 skipped（${resolved.skipped_reason || "—"}）` : " · 当前生效"}
+          </p>
+        ) : null}
+        {msg ? <p className="text-[12px] text-accent">{msg}</p> : null}
+        {err ? <p className="text-[12px] text-warn">{err}</p> : null}
+        <Button size="sm" disabled={saving} onClick={() => void save()}>
+          {saving ? "保存中…" : "保存会诊配置"}
+        </Button>
+      </div>
+    </Card>
+  );
+}
+
 function ResearchSettingsCard() {
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
@@ -600,6 +701,8 @@ export function SettingsPage() {
       </section>
 
       <ResearchSettingsCard />
+
+      <TradingConsultCard />
 
       <NewsRssSettingsCard />
 

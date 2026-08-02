@@ -456,6 +456,10 @@ async def run_auto_trade(*, as_of: date | None = None, force: bool = False) -> d
         review_decision,
         run_expert_consult,
     )
+    from server.trading.consult_settings import (
+        disabled_consult_payload,
+        resolve_consult_config,
+    )
     from server.trading.candidate_pool import build_candidate_pool, clamp_quantity_pct
     from server.trading import mechanical as mech
 
@@ -534,19 +538,18 @@ async def run_auto_trade(*, as_of: date | None = None, force: bool = False) -> d
             last_decision = await _load_last_decision(quotes)
     bundle["last_decision"] = last_decision
 
-    consult_enabled = _cfg_bool(cfg, "consult_enabled", True)
-    consult_top_n = _clamp_consult_top_n(_cfg_int(cfg, "consult_top_n", 5))
+    consult = await resolve_consult_config(cfg)
+    consult_enabled = bool(consult["consult_enabled"])
+    consult_top_n = int(consult["consult_top_n"])
     if consult_enabled:
         expert_consult = await run_expert_consult(
             candidate_pool, bundle, quotes=quotes, top_n=consult_top_n
         )
     else:
-        expert_consult = {
-            "disabled": True,
-            "experts": [],
-            "by_symbol": {},
-            "summaries": {},
-        }
+        expert_consult = disabled_consult_payload(
+            top_n=consult_top_n,
+            skipped_reason=str(consult.get("skipped_reason") or "disabled"),
+        )
     bundle["expert_consult"] = expert_consult
 
     today_orders = await te.list_orders(days=1)
