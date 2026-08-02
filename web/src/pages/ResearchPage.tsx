@@ -12,6 +12,7 @@ import { accentAlpha, useThemeTokens } from "../styles/tokens";
 import { ReEvalDrawer } from "./research/ReEvalDrawer";
 import { RunBacktestDrawer } from "./research/RunBacktestDrawer";
 import { PredictionReplayPanel } from "./research/PredictionReplayPanel";
+import { BacktestLinkPanel, FactorAttachPanel } from "./research/CaseEvidenceEnrich";
 
 type TabId = "cases" | "factors" | "backtests" | "replay" | "supply_chain";
 
@@ -205,17 +206,28 @@ function CasesTab({
     void load().catch((e: Error) => onError(e.message));
   }, [load, onError]);
 
+  const refreshDetail = useCallback(async () => {
+    if (!openCaseId) return;
+    const res = await fetch(`/api/research/cases/${openCaseId}`);
+    if (!res.ok) throw new Error(await res.text());
+    setDetail(await res.json());
+  }, [openCaseId]);
+
+  const handleCaseUpdated = useCallback(
+    (updated: CaseItem) => {
+      setDetail(updated);
+      setItems((prev) => prev.map((c) => (c.id === updated.id ? { ...c, ...updated } : c)));
+    },
+    [],
+  );
+
   useEffect(() => {
     if (!openCaseId) {
       setDetail(null);
       return;
     }
-    void (async () => {
-      const res = await fetch(`/api/research/cases/${openCaseId}`);
-      if (!res.ok) throw new Error(await res.text());
-      setDetail(await res.json());
-    })().catch((e: Error) => onError(e.message));
-  }, [openCaseId, onError]);
+    void refreshDetail().catch((e: Error) => onError(e.message));
+  }, [openCaseId, refreshDetail, onError]);
 
   return (
     <>
@@ -260,13 +272,30 @@ function CasesTab({
         onClose={onCloseCase}
         width={480}
       >
-        {detail ? <CaseDrawerBody detail={detail} /> : null}
+        {detail ? (
+          <CaseDrawerBody
+            caseId={openCaseId!}
+            detail={detail}
+            onUpdated={handleCaseUpdated}
+            onError={onError}
+          />
+        ) : null}
       </Drawer>
     </>
   );
 }
 
-function CaseDrawerBody({ detail }: { detail: any }) {
+function CaseDrawerBody({
+  caseId,
+  detail,
+  onUpdated,
+  onError,
+}: {
+  caseId: string;
+  detail: any;
+  onUpdated: (d: any) => void;
+  onError: (e: string | null) => void;
+}) {
   const layers = detail.completeness?.layers || {};
   const sections: { key: string; title: string; ok: boolean; body: ReactNode }[] = [
     {
@@ -321,30 +350,57 @@ function CaseDrawerBody({ detail }: { detail: any }) {
       key: "factors",
       title: "因子",
       ok: layers.factors,
-      body: layers.factors ? (
-        <ul className="space-y-1">
-          {(detail.factors || []).map((f: any) => (
-            <li key={f.id} className="text-[13px] text-ink">
-              {f.missing ? f.name : `${f.name} · ${f.status}`}
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <MissingHint label="支撑因子" />
+      body: (
+        <div className="space-y-2">
+          {layers.factors ? (
+            <ul className="space-y-1">
+              {(detail.factors || []).map((f: any) => (
+                <li key={f.id} className="text-[13px] text-ink">
+                  {f.missing ? f.name : `${f.name} · ${f.status}`}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <MissingHint label="支撑因子" />
+          )}
+          <FactorAttachPanel
+            caseId={caseId}
+            detail={detail}
+            onUpdated={onUpdated}
+            onError={onError}
+          />
+        </div>
       ),
     },
     {
       key: "backtest",
       title: "回测",
       ok: layers.backtest,
-      body: layers.backtest ? (
-        <p className="text-[13px] text-ink">
-          {detail.backtest?.missing
-            ? `回测 ${detail.backtest_id} 缺失`
-            : `${detail.backtest?.name}（${detail.backtest?.start_date} → ${detail.backtest?.end_date}）`}
-        </p>
-      ) : (
-        <MissingHint label="回测记录（未回测）" />
+      body: (
+        <div className="space-y-2">
+          {layers.backtest ? (
+            detail.backtest?.missing ? (
+              <p className="text-[13px] text-ink">回测 {detail.backtest_id} 缺失</p>
+            ) : (
+              <BacktestLinkPanel
+                caseId={caseId}
+                detail={detail}
+                onUpdated={onUpdated}
+                onError={onError}
+              />
+            )
+          ) : (
+            <>
+              <MissingHint label="回测记录（未回测）" />
+              <BacktestLinkPanel
+                caseId={caseId}
+                detail={detail}
+                onUpdated={onUpdated}
+                onError={onError}
+              />
+            </>
+          )}
+        </div>
       ),
     },
     {

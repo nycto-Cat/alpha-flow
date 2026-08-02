@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { Badge, Banner, Button, Card, CitationBadges, DemoDataBanner, Drawer } from "../../components/ui";
+import { BacktestLinkPanel, FactorAttachPanel } from "../research/CaseEvidenceEnrich";
 import type { TraceState, UiMessage } from "../../hooks/useSessionChat";
 
 export const ROLE_META: Record<
@@ -476,6 +477,62 @@ export function EvidenceCaseDrawer({
 
   const layers = detail?.completeness?.layers || {};
 
+  const handleUpdated = (updated: any) => {
+    setDetail(updated);
+    setErr(null);
+  };
+
+  const factorBody = detail ? (
+    <div key="f" className="space-y-2">
+      {layers.factors ? (
+        <ul className="text-[13px] text-ink">
+          {(detail.factors || []).map((f: any) => (
+            <li key={f.id}>{f.name || f.id}</li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-[12px] text-muted">本环节缺失：支撑因子</p>
+      )}
+      {caseId ? (
+        <FactorAttachPanel
+          caseId={caseId}
+          detail={detail}
+          onUpdated={handleUpdated}
+          onError={setErr}
+        />
+      ) : null}
+    </div>
+  ) : null;
+
+  const backtestBody = detail ? (
+    <div key="b" className="space-y-2">
+      {layers.backtest ? (
+        detail.backtest?.missing ? (
+          <p className="text-[13px] text-ink">回测 {detail.backtest_id} 缺失</p>
+        ) : (
+          <BacktestLinkPanel
+            caseId={caseId!}
+            detail={detail}
+            onUpdated={handleUpdated}
+            onError={setErr}
+          />
+        )
+      ) : (
+        <>
+          <p className="text-[12px] text-muted">本环节缺失：回测记录（未回测）</p>
+          {caseId ? (
+            <BacktestLinkPanel
+              caseId={caseId}
+              detail={detail}
+              onUpdated={handleUpdated}
+              onError={setErr}
+            />
+          ) : null}
+        </>
+      )}
+    </div>
+  ) : null;
+
   return (
     <Drawer
       open={!!caseId}
@@ -503,24 +560,12 @@ export function EvidenceCaseDrawer({
               [
                 "因子",
                 layers.factors,
-                layers.factors ? (
-                  <ul key="f" className="text-[13px] text-ink">
-                    {(detail.factors || []).map((f: any) => (
-                      <li key={f.id}>{f.name || f.id}</li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p key="fm" className="text-[12px] text-muted">本环节缺失：支撑因子</p>
-                ),
+                factorBody,
               ],
               [
                 "回测",
                 layers.backtest,
-                layers.backtest ? (
-                  <p key="b" className="text-[13px] text-ink">{detail.backtest?.name || detail.backtest_id}</p>
-                ) : (
-                  <p key="bm" className="text-[12px] text-muted">本环节缺失：回测记录（未回测）</p>
-                ),
+                backtestBody,
               ],
               [
                 "风险",
@@ -544,7 +589,7 @@ export function EvidenceCaseDrawer({
                 {title}
                 {!ok ? <span className="ml-2 text-warn">缺失</span> : null}
               </h3>
-              {ok ? body : <p className="text-[12px] text-muted">本环节缺失</p>}
+              {ok || title === "因子" || title === "回测" ? body : <p className="text-[12px] text-muted">本环节缺失</p>}
             </section>
           ))}
         </div>

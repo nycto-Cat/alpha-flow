@@ -37,6 +37,15 @@ class CaseCreateBody(BaseModel):
     meta: dict[str, Any] = Field(default_factory=dict)
 
 
+class CasePatchBody(BaseModel):
+    factor_ids: list[str] | None = None
+    backtest_id: str | None = None
+    risks: list[str] | None = None
+    thesis: str | None = None
+    stance: str | None = None
+    operator: str = "user"
+
+
 class FactorCreateBody(BaseModel):
     name: str
     category: str = "momentum"
@@ -114,6 +123,28 @@ async def api_get_case(case_id: str) -> dict[str, Any]:
 @router.post("/research/cases")
 async def api_create_case(body: CaseCreateBody) -> dict[str, Any]:
     return await case_svc.create_selection_case(**body.model_dump())
+
+
+@router.patch("/research/cases/{case_id}")
+async def api_patch_case(case_id: str, body: CasePatchBody) -> dict[str, Any]:
+    payload = body.model_dump(exclude_unset=True)
+    operator = payload.pop("operator", "user")
+    try:
+        d = await case_svc.patch_selection_case(case_id, operator=operator, **payload)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if d is None:
+        raise HTTPException(404, "selection case not found")
+    return d
+
+
+@router.get("/research/cases/{case_id}/factor-suggestions")
+async def api_case_factor_suggestions(case_id: str, limit: int = 3) -> dict[str, Any]:
+    d = await case_svc.get_case(case_id)
+    if d is None:
+        raise HTTPException(404, "selection case not found")
+    items = await case_svc.factor_suggestions_for_symbol(str(d.get("symbol") or ""), limit=limit)
+    return {"items": items, "count": len(items), "symbol": d.get("symbol")}
 
 
 @router.get("/research/factor-weights")
