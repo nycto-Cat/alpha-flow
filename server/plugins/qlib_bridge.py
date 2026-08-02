@@ -82,6 +82,9 @@ def expected_qlib_coverage_date(*, as_of: date | None = None, now: datetime | No
 
     Before 16:00 Asia/Shanghai on a weekday, today's bar is not required yet
     (close snapshot is 15:35). Weekends → previous Friday (approx.).
+
+    For T+1 prediction default score_day, prefer ``resolve_prediction_score_day``
+    which uses the qlib trading calendar (handles holidays).
     """
     try:
         from zoneinfo import ZoneInfo
@@ -96,6 +99,121 @@ def expected_qlib_coverage_date(*, as_of: date | None = None, now: datetime | No
     if d.weekday() < 5 and (clock.hour, clock.minute) < (16, 0):
         d = d - timedelta(days=1)
     return last_weekday_on_or_before(d)
+
+
+def shanghai_now(now: datetime | None = None) -> datetime:
+    """Current time in Asia/Shanghai (or configured timezone)."""
+    if now is not None:
+        if now.tzinfo is None:
+            try:
+                from zoneinfo import ZoneInfo
+
+                tz = ZoneInfo(get_settings().timezone or "Asia/Shanghai")
+            except Exception:  # noqa: BLE001
+                tz = timezone(timedelta(hours=8))
+            return now.replace(tzinfo=tz)
+        return now
+    try:
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo(get_settings().timezone or "Asia/Shanghai")
+    except Exception:  # noqa: BLE001
+        tz = timezone(timedelta(hours=8))
+    return datetime.now(tz)
+
+
+def is_data_update_window(now: datetime | None = None) -> bool:
+    """Daily qlib ingest window: 16:00–18:35 Asia/Shanghai."""
+    clock = shanghai_now(now)
+    hm = (clock.hour, clock.minute)
+    return hm >= (16, 0) and hm <= (18, 35)
+
+
+def load_trading_calendar_days(*, start: date, end: date) -> list[date]:
+    """Trading days in [start, end] from qlib day.txt, D.calendar, or weekday fallback."""
+    out: list[date] = []
+    root = data_dir()
+    if root and root.exists():
+        for rel in ("calendars/day.txt", "calendars/days.txt"):
+            path = root / rel
+            if not path.is_file():
+                continue
+            try:
+                for ln in path.read_text(encoding="utf-8").splitlines():
+                    d = _parse_date(ln.strip())
+                    if d is not None and start <= d <= end:
+                        out.append(d)
+            except OSError as exc:
+                logger.warning("read calendar range failed: %s", exc)
+            if out:
+                return sorted(out)
+
+    ok, _msg = ensure_qlib_init()
+    if ok:
+        try:
+            from qlib.data import D
+
+            cal = list(
+                D.calendar(
+                    start_time=start.isoformat(),
+                    end_time=end.isoformat(),
+                )
+            )
+            qlib_days: list[date] = []
+            for pd_ts in cal:
+                if hasattr(pd_ts, "date"):
+                    qlib_days.append(pd_ts.date())
+                else:
+                    parsed = _parse_date(pd_ts)
+                    if parsed is not None:
+                        qlib_days.append(parsed)
+            if qlib_days:
+                return sorted(qlib_days)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("D.calendar range soft-fail: %s", exc)
+
+    d = start
+    while d <= end:
+        if d.weekday() < 5:
+            out.append(d)
+        d += timedelta(days=1)
+    return out
+
+
+def resolve_prediction_score_day(*, now: datetime | None = None) -> date:
+    """Calendar-aware score day for T+1 prediction (default when date_s omitted).
+
+    Before 16:00 local → last trading day strictly before today.
+    At/after 16:00 → last trading day on or before today.
+    """
+    clock = shanghai_now(now)
+    today = clock.date()
+    after_close = (clock.hour, clock.minute) >= (16, 0)
+    lookback = today - timedelta(days=120)
+    days = load_trading_calendar_days(start=lookback, end=today + timedelta(days=5))
+    if not days:
+        return expected_qlib_coverage_date(now=clock)
+    if after_close:
+        eligible = [d for d in days if d <= today]
+    else:
+        eligible = [d for d in days if d < today]
+    if not eligible:
+        return days[-1]
+    return eligible[-1]
+
+
+def prediction_stale_reason(
+    *,
+    score_day: date,
+    cov_last: date,
+    now: datetime | None = None,
+) -> str:
+    """Tiered skip message when qlib coverage lags score_day."""
+    if is_data_update_window(now):
+        return "今日数据尚未入库（每日 18:35 自动更新），请稍后再生成"
+    return (
+        f"数据覆盖至 {cov_last.isoformat()}，期望 {score_day.isoformat()}，请检查数据更新任务"
+    )
 
 
 def evaluate_qlib_coverage(

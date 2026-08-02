@@ -1343,11 +1343,12 @@ async def check_mining_data_health() -> dict[str, Any]:
     """Preflight qlib freshness + stock_daily archive; never blocks the job."""
     from sqlalchemy import func
 
-    from server.research.composite import assert_qlib_fresh_for_prediction, expected_qlib_coverage_date
+    from server.plugins.qlib_bridge import resolve_prediction_score_day
+    from server.research.composite import assert_qlib_fresh_for_prediction
     from server.storage.models import StockDaily
 
     fresh, reason, qlib_last = assert_qlib_fresh_for_prediction()
-    expected = expected_qlib_coverage_date()
+    expected = resolve_prediction_score_day()
     factory = get_session_factory()
     async with factory() as db:
         stock_n = int(

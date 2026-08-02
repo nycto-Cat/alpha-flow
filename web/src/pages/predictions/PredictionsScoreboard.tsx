@@ -10,6 +10,54 @@ import { accentAlpha, useThemeTokens } from "../../styles/tokens";
 import { formatFactorTop3, formatRetPct, formatScore } from "./formatters";
 import { PredictionRowActions, PredictionToast } from "./PredictionRowActions";
 
+type NextSessionPreview = {
+  score_day?: string;
+  target_date?: string;
+  data_ready?: boolean;
+  reason?: string | null;
+  coverage_last?: string | null;
+};
+
+function PredictionRunControls({
+  running,
+  onRun,
+  nextSession,
+  loadingSession,
+}: {
+  running: boolean;
+  onRun: () => void;
+  nextSession: NextSessionPreview | null;
+  loadingSession: boolean;
+}) {
+  const ready = nextSession?.data_ready === true;
+  const scoreDay = nextSession?.score_day;
+  const targetDate = nextSession?.target_date;
+  const disabled = running || loadingSession || !ready;
+
+  return (
+    <div className="flex flex-col items-end gap-1">
+      {loadingSession ? (
+        <p className="text-[11px] text-muted">加载预测会话…</p>
+      ) : scoreDay && targetDate ? (
+        ready ? (
+          <p className="text-[11px] text-muted">
+            将生成 <span className="font-mono text-ink">{scoreDay}</span>
+            {" → "}
+            <span className="font-mono text-ink">{targetDate}</span> 的预测
+          </p>
+        ) : (
+          <p className="max-w-xs text-right text-[11px] text-warn" title={nextSession?.reason || undefined}>
+            {nextSession?.reason || "数据未就绪，暂不可生成"}
+          </p>
+        )
+      ) : null}
+      <Button variant="secondary" size="sm" disabled={disabled} onClick={onRun}>
+        {running ? "生成中…" : "立即生成 T+1"}
+      </Button>
+    </div>
+  );
+}
+
 export function PredictionsScoreboard({ onError }: { onError: (e: string | null) => void }) {
   const { tokens } = useThemeTokens();
   const [subTab, setSubTab] = useState<"daily" | "stats">("daily");
@@ -23,6 +71,23 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [dailyBoard, setDailyBoard] = useState<any | null>(null);
   const [toast, setToast] = useState<{ message: string; tone: "ok" | "err" } | null>(null);
+  const [nextSession, setNextSession] = useState<NextSessionPreview | null>(null);
+  const [loadingSession, setLoadingSession] = useState(true);
+
+  const loadNextSession = useCallback(() => {
+    setLoadingSession(true);
+    return fetch("/api/predictions/next-session")
+      .then(async (r) => {
+        if (!r.ok) throw new Error(await r.text());
+        return r.json() as Promise<NextSessionPreview>;
+      })
+      .then((data) => setNextSession(data))
+      .finally(() => setLoadingSession(false));
+  }, []);
+
+  useEffect(() => {
+    void loadNextSession().catch((e: Error) => onError(e.message));
+  }, [loadNextSession, onError]);
 
   const showToast = useCallback((message: string, tone: "ok" | "err" = "ok") => {
     setToast({ message, tone });
@@ -218,7 +283,13 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
         body: "{}",
       });
       const raw = await res.text();
-      let data: { skipped?: boolean; reason?: string; detail?: string; ok?: boolean } = {};
+      let data: {
+        skipped?: boolean;
+        reason?: string;
+        detail?: string;
+        ok?: boolean;
+        result?: { date?: string; target_date?: string };
+      } = {};
       try {
         data = raw ? (JSON.parse(raw) as typeof data) : {};
       } catch {
@@ -232,9 +303,14 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
       }
       if (data.skipped) {
         onError(data.reason || "预测已跳过");
+        showToast(data.reason || "预测已跳过", "err");
       } else {
         onError(null);
+        const sd = data.result?.date || nextSession?.score_day || "—";
+        const td = data.result?.target_date || nextSession?.target_date || "—";
+        showToast(`已生成 ${sd} → ${td} 的 T+1 预测`, "ok");
       }
+      await loadNextSession();
       await loadDates();
       if (subTab === "stats") {
         await load();
@@ -291,9 +367,12 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
                 {dailyBoard?.snapshot_hint || "快照字段自上线日起积累"}
               </p>
             </div>
-            <Button variant="secondary" size="sm" disabled={running} onClick={() => void runNow()}>
-              {running ? "生成中…" : "立即生成 T+1"}
-            </Button>
+            <PredictionRunControls
+              running={running}
+              onRun={() => void runNow()}
+              nextSession={nextSession}
+              loadingSession={loadingSession}
+            />
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -443,9 +522,12 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
             <p className="mt-1 max-w-3xl text-[11px] text-muted">{stats.methodology}</p>
           ) : null}
         </div>
-        <Button variant="secondary" size="sm" disabled={running} onClick={() => void runNow()}>
-          {running ? "生成中…" : "立即生成 T+1"}
-        </Button>
+        <PredictionRunControls
+          running={running}
+          onRun={() => void runNow()}
+          nextSession={nextSession}
+          loadingSession={loadingSession}
+        />
       </div>
 
       {showScoreboardEmpty ? (

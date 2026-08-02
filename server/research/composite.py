@@ -21,6 +21,8 @@ from server.plugins.qlib_bridge import (
     calendar_coverage,
     ensure_qlib_init,
     expected_qlib_coverage_date,
+    prediction_stale_reason,
+    resolve_prediction_score_day,
 )
 
 logger = logging.getLogger(__name__)
@@ -476,23 +478,40 @@ def _factor_cross_section(formula: str, universe: str, as_of: date, *, factor_id
     return batch.get(factor_id, {})
 
 
-def assert_qlib_fresh_for_prediction(*, as_of: date | None = None) -> tuple[bool, str, date | None]:
-    """Require qlib calendar last >= expected session (default: today if after close)."""
+def assert_qlib_fresh_for_prediction(
+    *,
+    as_of: date | None = None,
+    now: datetime | None = None,
+) -> tuple[bool, str, date | None]:
+    """Require qlib calendar last >= score_day (calendar-resolved when as_of omitted)."""
     ok, msg = ensure_qlib_init()
     if not ok:
         return False, f"qlib 未初始化：{msg}", None
     first, last = calendar_coverage()
-    target = expected_qlib_coverage_date(as_of=as_of)
+    target = as_of if as_of is not None else resolve_prediction_score_day(now=now)
     if last is None:
         return False, "Qlib 日历缺失，无法生成 T+1 预测", None
     if last < target:
         return (
             False,
-            f"Qlib 数据未更新到最近交易日：覆盖至 {last.isoformat()}，期望 ≥ {target.isoformat()}；"
-            "已跳过预测（禁止用旧数据假装新预测）",
+            prediction_stale_reason(score_day=target, cov_last=last, now=now),
             last,
         )
     return True, "ok", last
+
+
+def preview_next_prediction_session(*, now: datetime | None = None) -> dict[str, Any]:
+    """Preview score_day → target_date and whether qlib data is ready."""
+    score_day = resolve_prediction_score_day(now=now)
+    target = next_trading_day(score_day)
+    fresh, reason, cov_last = assert_qlib_fresh_for_prediction(as_of=score_day, now=now)
+    return {
+        "score_day": score_day.isoformat(),
+        "target_date": target.isoformat(),
+        "data_ready": fresh,
+        "reason": None if fresh else reason,
+        "coverage_last": cov_last.isoformat() if cov_last else None,
+    }
 
 
 def next_trading_day(after: date) -> date:
@@ -613,7 +632,7 @@ def rank_by_composite(
         else:
             score_day = as_of
     else:
-        score_day = date.fromisoformat(date_s[:10]) if date_s else expected_qlib_coverage_date()
+        score_day = date.fromisoformat(date_s[:10]) if date_s else resolve_prediction_score_day()
     weight_as_of = as_of if as_of is not None else score_day
 
     from server.config import get_settings

@@ -17,6 +17,7 @@ from server.research import freshness as fresh_svc
 from server.research.composite import (
     format_prediction_table,
     persist_prediction_cards,
+    preview_next_prediction_session,
     rank_by_composite,
 )
 from server.research.prediction_stats import latest_predictions, prediction_stats
@@ -362,6 +363,12 @@ async def api_predictions_latest(
 @router.get("/predictions/stats")
 async def api_predictions_stats(days: int = 30) -> dict[str, Any]:
     return await prediction_stats(days=days)
+
+
+@router.get("/predictions/next-session")
+async def api_predictions_next_session() -> dict[str, Any]:
+    """Preview score_day → target_date and data readiness for manual T+1 generation."""
+    return await asyncio.to_thread(preview_next_prediction_session)
 
 
 class PredictionRunBody(BaseModel):
