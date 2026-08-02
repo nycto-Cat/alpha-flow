@@ -177,3 +177,64 @@ async def api_auto_run(force: bool = False) -> dict[str, Any]:
     from server.trading import auto_trade as at
 
     return await at.run_auto_trade(force=force)
+
+
+class ResetAllBody(BaseModel):
+    initial_cash: float | None = Field(default=None, gt=0)
+    reason: str = Field(min_length=1, max_length=500)
+    confirm: str = Field(min_length=1)
+
+
+class ResetAccountBody(BaseModel):
+    initial_cash: float | None = Field(default=None, gt=0)
+    reason: str = Field(min_length=1, max_length=500)
+    confirm: str = Field(min_length=1)
+
+
+@router.post("/accounts/reset_all")
+async def api_reset_all_paper(body: ResetAllBody) -> dict[str, Any]:
+    from server.trading import paper_reset as pr
+
+    if body.confirm.strip() != "RESET_ALL":
+        raise HTTPException(status_code=400, detail="confirm 必须为 RESET_ALL")
+    try:
+        return await pr.reset_all_paper(initial_cash=body.initial_cash, reason=body.reason.strip())
+    except pr.PaperResetError as exc:
+        raise HTTPException(status_code=400, detail=exc.to_dict()) from exc
+
+
+@router.post("/accounts/{account_id}/reset")
+async def api_reset_paper_account(account_id: str, body: ResetAccountBody) -> dict[str, Any]:
+    from server.trading import paper_reset as pr
+
+    if body.confirm.strip() != account_id:
+        raise HTTPException(status_code=400, detail=f"confirm 必须为账户 id：{account_id}")
+    try:
+        return await pr.reset_paper_account(
+            account_id,
+            initial_cash=body.initial_cash,
+            reason=body.reason.strip(),
+        )
+    except pr.PaperResetError as exc:
+        raise HTTPException(status_code=400, detail=exc.to_dict()) from exc
+
+
+@router.get("/accounts/{account_id}/archives")
+async def api_list_paper_archives(account_id: str) -> dict[str, Any]:
+    from server.trading import paper_reset as pr
+
+    try:
+        items = await pr.list_paper_archives(account_id)
+    except pr.PaperResetError as exc:
+        raise HTTPException(status_code=400, detail=exc.to_dict()) from exc
+    return {"items": items, "count": len(items)}
+
+
+@router.get("/accounts/{account_id}/archives/{archive_id}")
+async def api_get_paper_archive(account_id: str, archive_id: str) -> dict[str, Any]:
+    from server.trading import paper_reset as pr
+
+    try:
+        return await pr.get_paper_archive(account_id, archive_id)
+    except pr.PaperResetError as exc:
+        raise HTTPException(status_code=404, detail=exc.to_dict()) from exc

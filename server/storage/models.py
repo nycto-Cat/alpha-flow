@@ -1052,3 +1052,24 @@ class AutoTradeLog(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
+
+class PaperResetArchive(Base):
+    """Archived paper-trading generation snapshot before account reset."""
+
+    __tablename__ = "paper_reset_archives"
+    __table_args__ = (Index("ix_paper_reset_archives_account_generation", "account_id", "generation"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    operator: Mapped[str] = mapped_column(String(64), nullable=False, default="local")
+    initial_cash: Mapped[float] = mapped_column(Float, nullable=False)
+    final_cash: Mapped[float] = mapped_column(Float, nullable=False)
+    final_total_assets: Mapped[float | None] = mapped_column(Float, nullable=True)
+    trades_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+

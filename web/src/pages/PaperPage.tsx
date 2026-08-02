@@ -198,6 +198,24 @@ type EquityCompare = {
   };
 };
 
+type PaperArchiveSummary = {
+  id: string;
+  generation: number;
+  reason: string;
+  final_total_assets?: number | null;
+  trades_count: number;
+  created_at?: string | null;
+};
+
+type PaperArchiveDetail = PaperArchiveSummary & {
+  snapshot?: {
+    positions?: { symbol: string; quantity: number; cost: number; notes?: string | null }[];
+    trades?: Trade[];
+    equity_curve?: EquityPoint[];
+  };
+  snapshot_counts?: Record<string, number>;
+};
+
 type PaperAccountId = "paper_user" | "paper_default" | "paper_mechanical";
 
 const USER_ACCOUNT_ID: PaperAccountId = "paper_user";
@@ -290,7 +308,7 @@ export function PaperPage() {
   );
   const [selectedAccountId, setSelectedAccountId] = useState<PaperAccountId>(USER_ACCOUNT_ID);
   const [accountList, setAccountList] = useState<
-    { id: string; name?: string; cumulative_return?: number }[]
+    { id: string; name?: string; cumulative_return?: number; generation?: number; initial_cash?: number }[]
   >([]);
   const [account, setAccount] = useState<Account | null>(null);
   const [positions, setPositions] = useState<Position[]>([]);
@@ -319,6 +337,18 @@ export function PaperPage() {
   const [autoSaving, setAutoSaving] = useState(false);
   const [costCorrectionPos, setCostCorrectionPos] = useState<Position | null>(null);
   const [cashCorrectionOpen, setCashCorrectionOpen] = useState(false);
+  const [resetOpen, setResetOpen] = useState(false);
+  const [resetInitialCash, setResetInitialCash] = useState("");
+  const [resetReason, setResetReason] = useState("");
+  const [resetConfirm, setResetConfirm] = useState("");
+  const [resetBusy, setResetBusy] = useState(false);
+  const [advancedResetOpen, setAdvancedResetOpen] = useState(false);
+  const [singleResetAccount, setSingleResetAccount] = useState<PaperAccountId>("paper_default");
+  const [singleResetConfirm, setSingleResetConfirm] = useState("");
+  const [archivesOpen, setArchivesOpen] = useState(false);
+  const [archives, setArchives] = useState<PaperArchiveSummary[]>([]);
+  const [archiveDetail, setArchiveDetail] = useState<PaperArchiveDetail | null>(null);
+  const [archiveLoading, setArchiveLoading] = useState(false);
 
   useEffect(() => {
     if (location.pathname.endsWith("/replay")) {
@@ -363,7 +393,13 @@ export function PaperPage() {
     if (listRes.ok) {
       const ld = await listRes.json();
       setAccountList(
-        (ld.items || []) as { id: string; name?: string; cumulative_return?: number }[],
+        (ld.items || []) as {
+          id: string;
+          name?: string;
+          cumulative_return?: number;
+          generation?: number;
+          initial_cash?: number;
+        }[],
       );
     }
     if (!accRes.ok) throw new Error(await accRes.text());
@@ -408,6 +444,130 @@ export function PaperPage() {
       }
     }
   }, [selectedAccountId]);
+
+  const loadArchives = useCallback(async (accountId: PaperAccountId = selectedAccountId) => {
+    setArchiveLoading(true);
+    try {
+      const res = await fetch(`/api/paper/accounts/${encodeURIComponent(accountId)}/archives`);
+      if (!res.ok) throw new Error(await res.text());
+      const data = await res.json();
+      setArchives((data.items || []) as PaperArchiveSummary[]);
+    } finally {
+      setArchiveLoading(false);
+    }
+  }, [selectedAccountId]);
+
+  const openArchiveDetail = async (archiveId: string) => {
+    setArchiveLoading(true);
+    try {
+      const res = await fetch(
+        `/api/paper/accounts/${encodeURIComponent(selectedAccountId)}/archives/${encodeURIComponent(archiveId)}`,
+      );
+      if (!res.ok) throw new Error(await res.text());
+      setArchiveDetail((await res.json()) as PaperArchiveDetail);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setArchiveLoading(false);
+    }
+  };
+
+  const openResetModal = () => {
+    const cur = accountList.find((a) => a.id === selectedAccountId);
+    const init = cur?.initial_cash ?? account?.initial_cash ?? 10000;
+    setResetInitialCash(String(init));
+    setResetReason("");
+    setResetConfirm("");
+    setSingleResetConfirm("");
+    setAdvancedResetOpen(false);
+    setResetOpen(true);
+  };
+
+  const submitResetAll = async () => {
+    const reason = resetReason.trim();
+    if (!reason) {
+      setError("请填写重置原因");
+      return;
+    }
+    if (resetConfirm.trim() !== "RESET_ALL") {
+      setError("请在确认框输入 RESET_ALL");
+      return;
+    }
+    setResetBusy(true);
+    setError(null);
+    try {
+      const body: Record<string, unknown> = { reason, confirm: "RESET_ALL" };
+      const cash = Number(resetInitialCash);
+      if (Number.isFinite(cash) && cash > 0) body.initial_cash = cash;
+      const res = await fetch("/api/paper/accounts/reset_all", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const detail = data?.detail;
+        const msg =
+          typeof detail === "object" && detail?.message
+            ? String(detail.message)
+            : typeof detail === "string"
+              ? detail
+              : res.statusText;
+        throw new Error(msg);
+      }
+      setResetOpen(false);
+      setArchiveDetail(null);
+      await refresh();
+      if (archivesOpen) await loadArchives();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
+  const submitSingleReset = async () => {
+    const reason = resetReason.trim();
+    if (!reason) {
+      setError("请填写重置原因");
+      return;
+    }
+    if (singleResetConfirm.trim() !== singleResetAccount) {
+      setError(`请在确认框输入账户 id：${singleResetAccount}`);
+      return;
+    }
+    setResetBusy(true);
+    setError(null);
+    try {
+      const body: Record<string, unknown> = { reason, confirm: singleResetAccount };
+      const cash = Number(resetInitialCash);
+      if (Number.isFinite(cash) && cash > 0) body.initial_cash = cash;
+      const res = await fetch(`/api/paper/accounts/${encodeURIComponent(singleResetAccount)}/reset`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const detail = data?.detail;
+        const msg =
+          typeof detail === "object" && detail?.message
+            ? String(detail.message)
+            : typeof detail === "string"
+              ? detail
+              : res.statusText;
+        throw new Error(msg);
+      }
+      setResetOpen(false);
+      setArchiveDetail(null);
+      await refresh();
+      if (archivesOpen) await loadArchives(singleResetAccount);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setResetBusy(false);
+    }
+  };
 
   useEffect(() => {
     void refresh().catch((e: Error) => setError(e.message));
@@ -697,13 +857,18 @@ export function PaperPage() {
             完整交易闭环：下单 · 资金 · 成交 · 收益曲线。费用口径：{FEE_LABEL_ZH}。
           </p>
         </div>
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() => void refresh().catch((e: Error) => setError(e.message))}
-        >
-          刷新
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="secondary" size="sm" onClick={openResetModal}>
+            重新模拟
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void refresh().catch((e: Error) => setError(e.message))}
+          >
+            刷新
+          </Button>
+        </div>
       </div>
 
       {/* 账户切换 */}
@@ -713,6 +878,7 @@ export function PaperPage() {
         {ACCOUNT_SWITCHER.map((a) => {
           const fromApi = accountList.find((x) => x.id === a.id);
           const label = fromApi?.name || a.label;
+          const gen = fromApi?.generation ?? 1;
           const active = selectedAccountId === a.id;
           return (
             <button
@@ -725,9 +891,111 @@ export function PaperPage() {
               onClick={() => setSelectedAccountId(a.id)}
             >
               {label}
+              {gen > 1 ? (
+                <span className="ml-1 rounded-[4px] bg-elevated px-1 py-0.5 text-[10px] text-muted">
+                  第 {gen} 代
+                </span>
+              ) : null}
             </button>
           );
         })}
+      </div>
+
+      <div className="rounded-[8px] border border-line bg-panel px-4 py-3">
+        <button
+          type="button"
+          className="flex w-full items-center justify-between text-left text-[13px] font-medium text-ink"
+          onClick={() => {
+            const next = !archivesOpen;
+            setArchivesOpen(next);
+            if (next) void loadArchives().catch((e: Error) => setError(e.message));
+          }}
+        >
+          <span>历史世代</span>
+          <span className="text-[11px] text-muted">{archivesOpen ? "收起" : "展开"}</span>
+        </button>
+        {archivesOpen ? (
+          <div className="mt-3 space-y-2">
+            {archiveLoading && archives.length === 0 ? (
+              <p className="text-[12px] text-muted">加载中…</p>
+            ) : archives.length === 0 ? (
+              <p className="text-[12px] text-muted">暂无归档世代（重置后会在此保留快照）</p>
+            ) : (
+              archives.map((ar) => (
+                <div key={ar.id} className="rounded-[6px] border border-line bg-elevated/30 px-3 py-2">
+                  <button
+                    type="button"
+                    className="flex w-full flex-wrap items-center justify-between gap-2 text-left"
+                    onClick={() => void openArchiveDetail(ar.id)}
+                  >
+                    <span className="text-[12px] text-ink">
+                      第 {ar.generation} 代 · 终止总资产 {fmt2(ar.final_total_assets)} · 成交{" "}
+                      {ar.trades_count} 笔
+                    </span>
+                    <span className="text-[11px] text-muted">
+                      {ar.created_at ? formatCnDateTime(ar.created_at) : "—"}
+                    </span>
+                  </button>
+                  <p className="mt-1 text-[11px] text-muted">{ar.reason}</p>
+                  {archiveDetail?.id === ar.id ? (
+                    <div className="mt-3 space-y-3 border-t border-line pt-3">
+                      <p className="text-[11px] text-muted">
+                        终态持仓 {archiveDetail.snapshot?.positions?.length ?? 0} · 权益点{" "}
+                        {archiveDetail.snapshot?.equity_curve?.length ?? 0}
+                      </p>
+                      {(archiveDetail.snapshot?.positions || []).length > 0 ? (
+                        <Table>
+                          <THead>
+                            <TR>
+                              <TH>代码</TH>
+                              <TH className="text-right">数量</TH>
+                              <TH className="text-right">成本</TH>
+                            </TR>
+                          </THead>
+                          <TBody>
+                            {(archiveDetail.snapshot?.positions || []).map((p) => (
+                              <TR key={p.symbol}>
+                                <TD className="font-num">{p.symbol}</TD>
+                                <TD className="text-right font-num">{p.quantity}</TD>
+                                <TD className="text-right font-num">{fmt2(p.cost)}</TD>
+                              </TR>
+                            ))}
+                          </TBody>
+                        </Table>
+                      ) : null}
+                      {(archiveDetail.snapshot?.trades || []).length > 0 ? (
+                        <div className="max-h-48 overflow-y-auto">
+                          <Table>
+                            <THead>
+                              <TR>
+                                <TH>日期</TH>
+                                <TH>方向</TH>
+                                <TH>代码</TH>
+                                <TH className="text-right">价格</TH>
+                                <TH className="text-right">数量</TH>
+                              </TR>
+                            </THead>
+                            <TBody>
+                              {(archiveDetail.snapshot?.trades || []).slice(0, 50).map((t) => (
+                                <TR key={t.id}>
+                                  <TD>{t.trade_date || "—"}</TD>
+                                  <TD>{t.side}</TD>
+                                  <TD className="font-num">{t.symbol}</TD>
+                                  <TD className="text-right font-num">{fmt2(t.price)}</TD>
+                                  <TD className="text-right font-num">{t.quantity}</TD>
+                                </TR>
+                              ))}
+                            </TBody>
+                          </Table>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              ))
+            )}
+          </div>
+        ) : null}
       </div>
 
       {anyDemo ? <DemoDataBanner /> : null}
@@ -1494,6 +1762,100 @@ export function PaperPage() {
             void refresh().catch((e: Error) => setError(e.message));
           }}
         />
+      ) : null}
+
+      {resetOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-[8px] border border-line bg-panel p-4 shadow-lg">
+            <h2 className="text-[16px] font-semibold text-ink">重新模拟</h2>
+            <p className="mt-2 text-[12px] text-down">
+              将归档当前全部数据并重新开始（三个账户同时重置）。归档后可于「历史世代」回看，不会静默删除。
+            </p>
+            <div className="mt-4 space-y-3">
+              <label className="block text-[12px] text-muted">
+                初始资金（留空则用各账户当前 initial_cash）
+                <input
+                  type="number"
+                  min={1}
+                  step={100}
+                  className="mt-1 w-full rounded-[6px] border border-line bg-elevated px-3 py-2 font-num text-[13px] text-ink"
+                  value={resetInitialCash}
+                  onChange={(e) => setResetInitialCash(e.target.value)}
+                />
+              </label>
+              <label className="block text-[12px] text-muted">
+                原因（必填）
+                <input
+                  type="text"
+                  className="mt-1 w-full rounded-[6px] border border-line bg-elevated px-3 py-2 text-[13px] text-ink"
+                  value={resetReason}
+                  onChange={(e) => setResetReason(e.target.value)}
+                  placeholder="例如：策略大改，需要同起跑线重跑"
+                />
+              </label>
+              <label className="block text-[12px] text-muted">
+                确认（输入 RESET_ALL）
+                <input
+                  type="text"
+                  className="mt-1 w-full rounded-[6px] border border-line bg-elevated px-3 py-2 font-num text-[13px] text-ink"
+                  value={resetConfirm}
+                  onChange={(e) => setResetConfirm(e.target.value)}
+                  placeholder="RESET_ALL"
+                />
+              </label>
+            </div>
+            <div className="mt-4 flex flex-wrap gap-2">
+              <Button variant="primary" size="sm" disabled={resetBusy} onClick={() => void submitResetAll()}>
+                {resetBusy ? "处理中…" : "三账户同时重置"}
+              </Button>
+              <Button variant="secondary" size="sm" disabled={resetBusy} onClick={() => setResetOpen(false)}>
+                取消
+              </Button>
+            </div>
+            <div className="mt-4 border-t border-line pt-3">
+              <button
+                type="button"
+                className="text-[12px] text-accent hover:underline"
+                onClick={() => setAdvancedResetOpen((v) => !v)}
+              >
+                {advancedResetOpen ? "收起高级选项" : "高级：单账户重置"}
+              </button>
+              {advancedResetOpen ? (
+                <div className="mt-3 space-y-2 rounded-[6px] border border-line bg-elevated/30 p-3">
+                  <p className="text-[11px] text-down">
+                    单独重置会使 Agent vs 机械基准对比失去同代基准；仅在你明确只需重置某一账户时使用。
+                  </p>
+                  <select
+                    className="w-full rounded-[6px] border border-line bg-panel px-2 py-1.5 text-[12px]"
+                    value={singleResetAccount}
+                    onChange={(e) => setSingleResetAccount(e.target.value as PaperAccountId)}
+                  >
+                    {ACCOUNT_SWITCHER.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.label}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    className="w-full rounded-[6px] border border-line bg-panel px-3 py-2 font-num text-[12px]"
+                    value={singleResetConfirm}
+                    onChange={(e) => setSingleResetConfirm(e.target.value)}
+                    placeholder={`输入 ${singleResetAccount} 确认`}
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={resetBusy}
+                    onClick={() => void submitSingleReset()}
+                  >
+                    单账户重置
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </div>
       ) : null}
     </div>
   );

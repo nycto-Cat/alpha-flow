@@ -442,6 +442,7 @@ async def account_summary(account_id: str | None = None) -> dict[str, Any]:
         cum_pnl = total - initial
         cum_ret = (cum_pnl / initial) if initial else 0.0
         name = None
+        meta = account.meta if isinstance(account.meta, dict) else {}
         if isinstance(account.meta, dict):
             name = account.meta.get("name")
         return {
@@ -454,6 +455,9 @@ async def account_summary(account_id: str | None = None) -> dict[str, Any]:
             "total_assets": round(total, 4),
             "cumulative_pnl": round(cum_pnl, 4),
             "cumulative_return": round(cum_ret, 6),
+            "generation": int(meta.get("generation") or 1),
+            "last_reset_at": meta.get("last_reset_at"),
+            "last_reset_reason": meta.get("last_reset_reason"),
             "positions": details,
             "as_of": datetime.now(timezone.utc).isoformat(),
         }
