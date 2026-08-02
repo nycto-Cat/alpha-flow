@@ -518,6 +518,86 @@ def next_trading_day(after: date) -> date:
     return d
 
 
+def build_composite_day_context(
+    *,
+    score_day: date,
+    universe: str = "CSI300",
+    as_of: date | datetime | None = None,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Load valid factors, cross-section z maps, and kept set for one score day."""
+    weight_as_of = as_of if as_of is not None else score_day
+    factors = _load_valid_factors_sync(limit=limit, as_of=weight_as_of)
+    if not factors:
+        return {
+            "ok": False,
+            "reason": "无 status=valid 因子，无法复合打分",
+            "score_day": score_day,
+            "factors": [],
+            "meta_by_id": {},
+            "factor_zs": {},
+            "weights": {},
+            "kept": [],
+        }
+
+    factors = [f for f in factors if f["weight"] > 1e-9]
+    if not factors:
+        return {
+            "ok": False,
+            "reason": "有效因子 ICIR 均为 0",
+            "score_day": score_day,
+            "factors": [],
+            "meta_by_id": {},
+            "factor_zs": {},
+            "weights": {},
+            "kept": [],
+        }
+
+    factor_zs: dict[str, dict[str, float]] = {}
+    meta_by_id = {f["id"]: f for f in factors}
+    uni = universe or "CSI300"
+    from server.research.factor_cross_section import load_factor_cross_sections_for_day
+
+    raw_by_id = load_factor_cross_sections_for_day(
+        factors, trade_date=score_day, universe=uni, prefer_db=True, write_through=False
+    )
+    for f in factors:
+        raw = raw_by_id.get(f["id"]) or {}
+        z = winsorize_zscore(raw)
+        if z is None or len(z) < 10:
+            logger.warning(
+                "因子 %s 当日截面无效（std=0/全空），已剔除",
+                f.get("name") or f["id"],
+            )
+            continue
+        factor_zs[f["id"]] = z
+
+    if not factor_zs:
+        return {
+            "ok": False,
+            "reason": "所有有效因子当日截面为空",
+            "score_day": score_day,
+            "factors": factors,
+            "meta_by_id": meta_by_id,
+            "factor_zs": {},
+            "weights": {},
+            "kept": [],
+        }
+
+    weights = {fid: float(meta_by_id[fid]["weight"]) for fid in factor_zs}
+    kept = drop_redundant_factors(factor_zs, weights, threshold=CORR_DROP_THRESHOLD)
+    return {
+        "ok": True,
+        "reason": None,
+        "score_day": score_day,
+        "factors": factors,
+        "meta_by_id": meta_by_id,
+        "factor_zs": factor_zs,
+        "weights": weights,
+        "kept": kept,
+    }
+
+
 def rank_by_composite(
     *,
     date_s: str | None = None,
@@ -560,60 +640,26 @@ def rank_by_composite(
             "short": [],
         }
 
-    factors = _load_valid_factors_sync(limit=30, as_of=weight_as_of)
-    if not factors:
-        return {
-            "ok": False,
-            "skipped": True,
-            "reason": "无 status=valid 因子，无法复合打分",
-            "date": score_day.isoformat(),
-            "long": [],
-            "short": [],
-        }
-
-    # Drop zero-weight
-    factors = [f for f in factors if f["weight"] > 1e-9]
-    if not factors:
-        return {
-            "ok": False,
-            "skipped": True,
-            "reason": "有效因子 ICIR 均为 0",
-            "date": score_day.isoformat(),
-            "long": [],
-            "short": [],
-        }
-
-    factor_zs: dict[str, dict[str, float]] = {}
-    meta_by_id = {f["id"]: f for f in factors}
-    uni = universe or "CSI300"
-    from server.research.factor_cross_section import load_factor_cross_sections_for_day
-
-    raw_by_id = load_factor_cross_sections_for_day(
-        factors, trade_date=score_day, universe=uni, prefer_db=True, write_through=False
+    ctx = build_composite_day_context(
+        score_day=score_day,
+        universe=universe,
+        as_of=weight_as_of,
+        limit=30,
     )
-    for f in factors:
-        raw = raw_by_id.get(f["id"]) or {}
-        z = winsorize_zscore(raw)
-        if z is None or len(z) < 10:
-            logger.warning(
-                "因子 %s 当日截面无效（std=0/全空），已剔除",
-                f.get("name") or f["id"],
-            )
-            continue
-        factor_zs[f["id"]] = z
-
-    if not factor_zs:
+    if not ctx["ok"]:
         return {
             "ok": False,
             "skipped": True,
-            "reason": "所有有效因子当日截面为空",
+            "reason": ctx["reason"],
             "date": score_day.isoformat(),
             "long": [],
             "short": [],
         }
 
-    weights = {fid: float(meta_by_id[fid]["weight"]) for fid in factor_zs}
-    kept = drop_redundant_factors(factor_zs, weights, threshold=CORR_DROP_THRESHOLD)
+    factor_zs = ctx["factor_zs"]
+    meta_by_id = ctx["meta_by_id"]
+    kept = ctx["kept"]
+    weights = ctx["weights"]
     dropped = [fid for fid in factor_zs if fid not in kept]
 
     scores, contrib_map, nan_factor_skips = compute_composite_scores(

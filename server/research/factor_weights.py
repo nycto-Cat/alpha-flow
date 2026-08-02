@@ -93,6 +93,55 @@ def normalize_final_weights(raw_finals: list[float]) -> list[float]:
     return [max(0.0, float(x)) / total for x in raw_finals]
 
 
+def apply_max_share_cap(norm: list[float], max_share: float) -> list[float]:
+    """Cap each normalized weight at max_share; redistribute excess proportionally."""
+    if not norm or max_share >= 1.0 - 1e-12:
+        return list(norm)
+    cap = float(max_share)
+    w = [max(0.0, float(x)) for x in norm]
+    n = len(w)
+    if n == 0:
+        return w
+    # Feasibility: n * cap must be >= 1; else relax to equal-weight ceiling.
+    cap = max(cap, 1.0 / n)
+    for _ in range(n + 3):
+        total = sum(w)
+        if total <= 1e-12:
+            return [0.0] * n
+        w = [x / total for x in w]
+        over = [i for i in range(n) if w[i] > cap + 1e-12]
+        if not over:
+            return w
+        excess = sum(w[i] - cap for i in over)
+        for i in over:
+            w[i] = cap
+        under = [i for i in range(n) if w[i] < cap - 1e-12]
+        if not under:
+            return w
+        under_sum = sum(w[i] for i in under)
+        if under_sum <= 1e-12:
+            add = excess / len(under)
+            for i in under:
+                w[i] += add
+        else:
+            for i in under:
+                w[i] += excess * (w[i] / under_sum)
+    total = sum(w)
+    return [x / total for x in w] if total > 1e-12 else w
+
+
+def normalize_final_weights_with_cap(
+    raw_finals: list[float],
+    *,
+    max_share: float | None = None,
+) -> list[float]:
+    """Normalize to sum=1, then optionally enforce per-factor max share."""
+    norm = normalize_final_weights(raw_finals)
+    if max_share is None or max_share >= 1.0:
+        return norm
+    return apply_max_share_cap(norm, max_share)
+
+
 def base_weight_from_metrics(
     *,
     icirs: list[float],
@@ -371,7 +420,11 @@ async def run_reweight(*, as_of: datetime | None = None, job_id: str | None = No
                 }
             )
 
-        norm_finals = normalize_final_weights([p["final_capped"] for p in pending])
+        max_share = float(get_settings().factor_weight_max_share)
+        norm_finals = normalize_final_weights_with_cap(
+            [p["final_capped"] for p in pending],
+            max_share=max_share,
+        )
         weight_sum = sum(norm_finals)
 
         for p, final_norm in zip(pending, norm_finals):

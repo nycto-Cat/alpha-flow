@@ -111,17 +111,40 @@ class PatchCaseApiTests(unittest.IsolatedAsyncioTestCase):
                 with patch(
                     "server.api.research.case_svc.factor_suggestions_for_symbol",
                     new=AsyncMock(
-                        return_value=[
-                            {"id": "f1", "name": "mom", "contribution": 0.12, "source": "prediction"},
-                        ]
+                        return_value={
+                            "symbol": "600519",
+                            "trade_date": "2026-07-28",
+                            "reason": None,
+                            "by_contribution": [
+                                {
+                                    "id": "f1",
+                                    "name": "mom",
+                                    "contribution": 0.12,
+                                    "rank_by": "contribution",
+                                    "source": "prediction",
+                                },
+                            ],
+                            "by_z": [
+                                {
+                                    "id": "f2",
+                                    "name": "vol",
+                                    "z": 1.5,
+                                    "rank_by": "z",
+                                    "direction": "positive",
+                                    "source": "cross_section",
+                                },
+                            ],
+                            "overlap_ids": [],
+                        }
                     ),
                 ):
                     async with await self._client() as client:
                         resp = await client.get(f"/api/research/cases/{case_id}/factor-suggestions")
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
-        self.assertEqual(data["symbol"], "SH600519")
-        self.assertEqual(len(data["items"]), 1)
+        self.assertEqual(data["symbol"], "600519")
+        self.assertEqual(len(data["by_contribution"]), 1)
+        self.assertEqual(len(data["by_z"]), 1)
 
 
 if __name__ == "__main__":

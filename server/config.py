@@ -113,6 +113,7 @@ class Settings(BaseSettings):
     # Factor weight caps (ICIR → base → final pipeline)
     factor_weight_base_cap: float = Field(default=5.0, alias="ALPHAFLOW_FACTOR_WEIGHT_BASE_CAP")
     factor_weight_abs_cap: float = Field(default=10.0, alias="ALPHAFLOW_FACTOR_WEIGHT_ABS_CAP")
+    factor_weight_max_share: float = Field(default=0.15, alias="ALPHAFLOW_FACTOR_WEIGHT_MAX_SHARE")
 
     # Plugin placeholders
     qlib_data_dir: str = Field(default="", alias="QLIB_DATA_DIR")

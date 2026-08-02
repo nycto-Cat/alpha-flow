@@ -143,8 +143,16 @@ async def api_case_factor_suggestions(case_id: str, limit: int = 3) -> dict[str,
     d = await case_svc.get_case(case_id)
     if d is None:
         raise HTTPException(404, "selection case not found")
-    items = await case_svc.factor_suggestions_for_symbol(str(d.get("symbol") or ""), limit=limit)
-    return {"items": items, "count": len(items), "symbol": d.get("symbol")}
+    payload = await case_svc.factor_suggestions_for_symbol(str(d.get("symbol") or ""), limit=limit)
+    return {
+        "symbol": payload.get("symbol") or d.get("symbol"),
+        "trade_date": payload.get("trade_date"),
+        "reason": payload.get("reason"),
+        "by_contribution": payload.get("by_contribution") or [],
+        "by_z": payload.get("by_z") or [],
+        "overlap_ids": payload.get("overlap_ids") or [],
+        "count": len(payload.get("by_z") or []) + len(payload.get("by_contribution") or []),
+    }
 
 
 @router.get("/research/factor-weights")

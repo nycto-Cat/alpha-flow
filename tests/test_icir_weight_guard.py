@@ -8,8 +8,10 @@ import unittest
 from server.research.factor_weights import (
     apply_base_cap,
     apply_final_caps,
+    apply_max_share_cap,
     base_weight_from_metrics,
     normalize_final_weights,
+    normalize_final_weights_with_cap,
 )
 from server.research.icir_guard import guard_icir, metrics_from_ic_series
 
@@ -74,6 +76,12 @@ class NormalizeTests(unittest.TestCase):
         norm = normalize_final_weights(raw)
         self.assertAlmostEqual(sum(norm), 1.0, places=9)
         self.assertAlmostEqual(norm[0], 708.16 / sum(raw), places=9)
+
+    def test_max_share_cap_after_normalize(self) -> None:
+        raw = [708.16, 2.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.5]
+        capped = normalize_final_weights_with_cap(raw, max_share=0.15)
+        self.assertAlmostEqual(sum(capped), 1.0, places=9)
+        self.assertLessEqual(max(capped), 0.15 + 1e-9)
 
 
 if __name__ == "__main__":

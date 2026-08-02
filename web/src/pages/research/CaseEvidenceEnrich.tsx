@@ -18,8 +18,20 @@ type FactorSuggestion = {
   name: string;
   contribution?: number;
   value?: number;
-  predict_date?: string;
+  z?: number;
+  direction?: "positive" | "negative";
+  rank_by?: "contribution" | "z";
+  trade_date?: string;
   source?: string;
+};
+
+type FactorSuggestionsPayload = {
+  symbol?: string;
+  trade_date?: string | null;
+  reason?: string | null;
+  by_contribution?: FactorSuggestion[];
+  by_z?: FactorSuggestion[];
+  overlap_ids?: string[];
 };
 
 type CaseDetail = {
@@ -78,7 +90,8 @@ export function FactorAttachPanel({
   onError: (msg: string | null) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [suggestions, setSuggestions] = useState<FactorSuggestion[]>([]);
+  const [suggestions, setSuggestions] = useState<FactorSuggestionsPayload | null>(null);
+  const [modelExpanded, setModelExpanded] = useState(false);
   const [loadingSuggest, setLoadingSuggest] = useState(false);
   const [query, setQuery] = useState("");
   const [library, setLibrary] = useState<FactorBrief[]>([]);
@@ -95,8 +108,8 @@ export function FactorAttachPanel({
     try {
       const res = await fetch(`/api/research/cases/${caseId}/factor-suggestions?limit=3`);
       if (!res.ok) throw new Error(await res.text());
-      const data = await res.json();
-      setSuggestions(data.items || []);
+      const data = (await res.json()) as FactorSuggestionsPayload;
+      setSuggestions(data);
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -145,9 +158,49 @@ export function FactorAttachPanel({
     });
   };
 
-  const adoptSuggestion = (s: FactorSuggestion) => {
-    if (s.id) toggle(s.id);
-  };
+  const overlapSet = useMemo(
+    () => new Set((suggestions?.overlap_ids || []).map(String)),
+    [suggestions?.overlap_ids],
+  );
+
+  const renderSuggestionRow = (s: FactorSuggestion, keySuffix: string) => (
+    <li key={`${s.name}-${keySuffix}`} className="flex items-center justify-between gap-2">
+      <span className="text-[12px] text-ink">
+        {s.name}
+        {s.rank_by === "z" && s.z != null ? (
+          <span className="ml-1 font-mono text-muted">
+            z={num(s.z, 4)}
+            {s.direction === "positive" ? " ↑" : s.direction === "negative" ? " ↓" : ""}
+          </span>
+        ) : null}
+        {s.rank_by === "contribution" && s.contribution != null ? (
+          <span className="ml-1 font-mono text-muted">c={num(s.contribution, 4)}</span>
+        ) : null}
+        {s.id && overlapSet.has(s.id) ? (
+          <span className="ml-1">
+            <Badge tone="muted">重合</Badge>
+          </span>
+        ) : null}
+        {!s.id ? <span className="ml-1 text-warn">（未入库）</span> : null}
+      </span>
+      <Button
+        type="button"
+        size="sm"
+        variant="ghost"
+        disabled={!s.id || existingIds.has(s.id)}
+        onClick={() => {
+          if (s.id) toggle(s.id);
+        }}
+      >
+        {s.id && selected.has(s.id) ? "已选" : existingIds.has(s.id || "") ? "已有" : "采纳"}
+      </Button>
+    </li>
+  );
+
+  const byZ = suggestions?.by_z || [];
+  const byContribution = suggestions?.by_contribution || [];
+  const suggestReason = suggestions?.reason;
+  const hasSuggestions = byZ.length > 0 || byContribution.length > 0;
 
   const confirm = async () => {
     if (selected.size === 0) return;
@@ -174,36 +227,47 @@ export function FactorAttachPanel({
       </Button>
       {open ? (
         <div className="rounded-[6px] border border-line bg-base p-3 space-y-3">
-          <div>
-            <p className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">智能建议</p>
-            {loadingSuggest ? (
-              <p className="text-[12px] text-muted">加载建议…</p>
-            ) : suggestions.length === 0 ? (
-              <p className="text-[12px] text-muted">暂无当日 composite 贡献建议</p>
-            ) : (
-              <ul className="space-y-1">
-                {suggestions.map((s) => (
-                  <li key={`${s.name}-${s.predict_date}`} className="flex items-center justify-between gap-2">
-                    <span className="text-[12px] text-ink">
-                      {s.name}
-                      {s.contribution != null ? (
-                        <span className="ml-1 font-mono text-muted">c={num(s.contribution, 4)}</span>
-                      ) : null}
-                      {!s.id ? <span className="ml-1 text-warn">（未入库）</span> : null}
-                    </span>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      disabled={!s.id || existingIds.has(s.id)}
-                      onClick={() => adoptSuggestion(s)}
-                    >
-                      {s.id && selected.has(s.id) ? "已选" : existingIds.has(s.id || "") ? "已有" : "采纳"}
-                    </Button>
-                  </li>
-                ))}
-              </ul>
-            )}
+          <div className="space-y-3">
+            <div>
+              <p className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
+                个股特异因子（为什么是这只票）
+              </p>
+              {loadingSuggest ? (
+                <p className="text-[12px] text-muted">加载建议…</p>
+              ) : byZ.length === 0 ? (
+                <p className="text-[12px] text-muted">
+                  {suggestReason === "no_prediction"
+                    ? "暂无预测记录"
+                    : suggestReason === "no_cross_section"
+                      ? "暂无截面数据，无法重算 z"
+                      : "暂无个股特异因子建议"}
+                </p>
+              ) : (
+                <ul className="space-y-1">{byZ.map((s) => renderSuggestionRow(s, "z"))}</ul>
+              )}
+            </div>
+            <div>
+              <button
+                type="button"
+                className="mb-1 flex w-full items-center justify-between text-left text-[11px] font-semibold uppercase tracking-wide text-muted"
+                onClick={() => setModelExpanded((v) => !v)}
+              >
+                <span>模型主导因子（当前高权重）</span>
+                <span>{modelExpanded ? "▾" : "▸"}</span>
+              </button>
+              {modelExpanded ? (
+                byContribution.length === 0 ? (
+                  <p className="text-[12px] text-muted">暂无 composite 贡献建议</p>
+                ) : (
+                  <ul className="space-y-1">
+                    {byContribution.map((s) => renderSuggestionRow(s, "c"))}
+                  </ul>
+                )
+              ) : null}
+            </div>
+            {!loadingSuggest && !hasSuggestions && suggestReason ? (
+              <p className="text-[11px] text-muted">原因：{suggestReason}</p>
+            ) : null}
           </div>
           <div>
             <p className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">手动选择</p>

@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.storage.db import get_session_factory
-from server.storage.models import AgentPrediction, AnalysisCard, Backtest, BacktestResult, Factor, SelectionCase
+from server.storage.models import AnalysisCard, Backtest, BacktestResult, Factor, SelectionCase
 
 
 def evidence_completeness(case: SelectionCase | dict[str, Any]) -> dict[str, Any]:
@@ -288,41 +288,11 @@ async def link_backtest(case_id: str, backtest_id: str) -> dict[str, Any] | None
         return None
 
 
-async def factor_suggestions_for_symbol(symbol: str, *, limit: int = 3) -> list[dict[str, Any]]:
-    """Top factor suggestions from latest agent prediction composite contributions."""
-    from server.research.agent_predictions import sanitize_top_factors
+async def factor_suggestions_for_symbol(symbol: str, *, limit: int = 3) -> dict[str, Any]:
+    """Dual-source factor suggestions (contribution + stock-specific |z|)."""
+    from server.research.factor_suggestions import factor_suggestions_for_symbol as _dual
 
-    sym = symbol.strip().upper()
-    factory = get_session_factory()
-    async with factory() as db:
-        row = (
-            await db.execute(
-                select(AgentPrediction)
-                .where(AgentPrediction.symbol == sym)
-                .order_by(AgentPrediction.predict_date.desc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        if row is None:
-            return []
-        tops = sanitize_top_factors(list(row.top_factors or []))
-        suggestions: list[dict[str, Any]] = []
-        for tf in tops[: max(1, min(int(limit), 10))]:
-            name = str(tf.get("name") or "").strip()
-            if not name:
-                continue
-            factor = (await db.execute(select(Factor).where(Factor.name == name))).scalar_one_or_none()
-            suggestions.append(
-                {
-                    "id": factor.id if factor else None,
-                    "name": name,
-                    "contribution": tf.get("contribution"),
-                    "value": tf.get("value"),
-                    "predict_date": row.predict_date.isoformat(),
-                    "source": "prediction",
-                }
-            )
-        return suggestions
+    return await _dual(symbol, limit=limit)
 
 
 async def cases_for_backtest(db: AsyncSession, backtest_id: str) -> list[dict[str, Any]]:
