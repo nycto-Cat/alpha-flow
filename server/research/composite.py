@@ -255,25 +255,47 @@ def _attach_market_fields(items: list[dict[str, Any]], market: dict[str, dict[st
             it["support_ma5"] = m["support_ma5"]
 
 
-def winsorize_zscore(raw: dict[str, float], *, sigma: float = WINSOR_SIGMA) -> dict[str, float]:
-    """Cross-section winsorize at ±sigma·std then z-score. Empty → {}."""
+def winsorize_zscore(
+    raw: dict[str, float],
+    *,
+    sigma: float = WINSOR_SIGMA,
+) -> dict[str, float] | None:
+    """Cross-section winsorize at ±sigma·std then z-score.
+
+    Returns ``None`` when the cross-section is invalid (empty, std=0, or non-finite output).
+    """
     if not raw:
-        return {}
-    syms = list(raw.keys())
-    arr = np.array([raw[s] for s in syms], dtype=float)
-    if len(arr) < 3:
-        mu = float(np.nanmean(arr))
-        sd = float(np.nanstd(arr, ddof=0)) or 1.0
-        return {s: float((raw[s] - mu) / sd) for s in syms}
-    mu = float(np.nanmean(arr))
-    sd = float(np.nanstd(arr, ddof=0))
+        return None
+    clean: dict[str, float] = {}
+    for sym, val in raw.items():
+        try:
+            fv = float(val)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv):
+            clean[sym] = fv
+    if len(clean) < 3:
+        return None
+    syms = list(clean.keys())
+    arr = np.array([clean[s] for s in syms], dtype=float)
+    mu = float(np.mean(arr))
+    sd = float(np.std(arr, ddof=0))
     if sd < 1e-12:
-        return {s: 0.0 for s in syms}
+        return None
     lo, hi = mu - sigma * sd, mu + sigma * sd
     clipped = np.clip(arr, lo, hi)
-    mu2 = float(np.nanmean(clipped))
-    sd2 = float(np.nanstd(clipped, ddof=0)) or 1.0
-    return {s: float((clipped[i] - mu2) / sd2) for i, s in enumerate(syms)}
+    mu2 = float(np.mean(clipped))
+    sd2 = float(np.std(clipped, ddof=0))
+    if sd2 < 1e-12:
+        return None
+    out: dict[str, float] = {}
+    for i, s in enumerate(syms):
+        z = float((clipped[i] - mu2) / sd2)
+        if math.isfinite(z):
+            out[s] = z
+    if len(out) < 3:
+        return None
+    return out
 
 
 def _pearson(a: dict[str, float], b: dict[str, float]) -> float:
@@ -306,6 +328,63 @@ def drop_redundant_factors(
         if not redundant:
             kept.append(fid)
     return kept
+
+
+def compute_composite_scores(
+    factor_zs: dict[str, dict[str, float]],
+    kept: list[str],
+    weights: dict[str, float],
+    meta_by_id: dict[str, dict[str, Any]],
+) -> tuple[dict[str, float], dict[str, list[dict[str, Any]]], dict[str, int]]:
+    """Sum ICIR-weighted z contributions; skip non-finite z/contrib per symbol."""
+    all_syms: set[str] = set()
+    for fid in kept:
+        all_syms |= set(factor_zs[fid])
+    scores: dict[str, float] = {}
+    contrib_map: dict[str, list[dict[str, Any]]] = {}
+    nan_factor_skips: dict[str, int] = {}
+    for sym in all_syms:
+        parts: list[dict[str, Any]] = []
+        total = 0.0
+        for fid in kept:
+            zmap = factor_zs[fid]
+            if sym not in zmap:
+                continue
+            meta = meta_by_id[fid]
+            z = zmap[sym]
+            if not math.isfinite(z):
+                fname = str(meta.get("name") or fid)
+                nan_factor_skips[fname] = nan_factor_skips.get(fname, 0) + 1
+                continue
+            signed_z = -z if meta["flip"] else z
+            w = weights[fid]
+            c = w * signed_z
+            if not math.isfinite(c):
+                fname = str(meta.get("name") or fid)
+                nan_factor_skips[fname] = nan_factor_skips.get(fname, 0) + 1
+                continue
+            total += c
+            parts.append(
+                {
+                    "factor_id": fid,
+                    "name": meta["name"],
+                    "weight": round(w, 6),
+                    "weight_source": meta.get("weight_source") or "fallback_icir",
+                    "ic": meta["ic"],
+                    "icir": meta["icir"],
+                    "z": round(z, 6),
+                    "contrib": round(c, 6),
+                    "flipped": bool(meta["flip"]),
+                }
+            )
+        if not parts:
+            continue
+        if not math.isfinite(total):
+            continue
+        parts.sort(key=lambda x: abs(x["contrib"]), reverse=True)
+        scores[sym] = total
+        contrib_map[sym] = parts[:3]
+    return scores, contrib_map, nan_factor_skips
 
 
 def _load_valid_factors_sync(
@@ -502,8 +581,13 @@ def rank_by_composite(
     for f in factors:
         raw = raw_by_id.get(f["id"]) or {}
         z = winsorize_zscore(raw)
-        if len(z) >= 10:
-            factor_zs[f["id"]] = z
+        if z is None or len(z) < 10:
+            logger.warning(
+                "因子 %s 当日截面无效（std=0/全空），已剔除",
+                f.get("name") or f["id"],
+            )
+            continue
+        factor_zs[f["id"]] = z
 
     if not factor_zs:
         return {
@@ -519,43 +603,9 @@ def rank_by_composite(
     kept = drop_redundant_factors(factor_zs, weights, threshold=CORR_DROP_THRESHOLD)
     dropped = [fid for fid in factor_zs if fid not in kept]
 
-    # Composite
-    all_syms: set[str] = set()
-    for fid in kept:
-        all_syms |= set(factor_zs[fid])
-    scores: dict[str, float] = {}
-    contrib_map: dict[str, list[dict[str, Any]]] = {}
-    for sym in all_syms:
-        parts: list[dict[str, Any]] = []
-        total = 0.0
-        for fid in kept:
-            zmap = factor_zs[fid]
-            if sym not in zmap:
-                continue
-            meta = meta_by_id[fid]
-            z = zmap[sym]
-            signed_z = -z if meta["flip"] else z
-            w = weights[fid]
-            c = w * signed_z
-            total += c
-            parts.append(
-                {
-                    "factor_id": fid,
-                    "name": meta["name"],
-                    "weight": round(w, 6),
-                    "weight_source": meta.get("weight_source") or "fallback_icir",
-                    "ic": meta["ic"],
-                    "icir": meta["icir"],
-                    "z": round(z, 6),
-                    "contrib": round(c, 6),
-                    "flipped": bool(meta["flip"]),
-                }
-            )
-        if not parts:
-            continue
-        parts.sort(key=lambda x: abs(x["contrib"]), reverse=True)
-        scores[sym] = total
-        contrib_map[sym] = parts[:3]
+    scores, contrib_map, nan_factor_skips = compute_composite_scores(
+        factor_zs, kept, weights, meta_by_id
+    )
 
     ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
     long_n = max(1, min(int(top_n), 50))
@@ -602,7 +652,7 @@ def rank_by_composite(
         "target_date": target.isoformat(),
         "coverage_last": cov_last.isoformat() if cov_last else None,
         "universe": universe,
-        "universe_size": len(all_syms),
+        "universe_size": len({sym for fid in kept for sym in factor_zs[fid]}),
         "factors_used": [
             {
                 "id": fid,
@@ -625,6 +675,7 @@ def rank_by_composite(
         "factors_dropped_corr": dropped,
         "skipped": False,
         "coverage": coverage,
+        "nan_factor_skips": {k: v for k, v in nan_factor_skips.items() if v > 0},
     }
 
 

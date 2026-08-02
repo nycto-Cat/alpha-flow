@@ -686,7 +686,7 @@ def reweight_factors(
     for fid in weights_raw:
         raw = (panels.get(fid) or {}).get(prev_td.isoformat()) or {}
         z = winsorize_zscore(raw)
-        if len(z) >= 10:
+        if z is not None and len(z) >= 10:
             factor_zs[fid] = z
     kept = drop_redundant_factors(factor_zs, weights_raw, threshold=CORR_DROP_THRESHOLD)
     # Re-normalize after prune
@@ -709,7 +709,7 @@ def score_universe(
     for fid in kept:
         raw = (panels.get(fid) or {}).get(as_of.isoformat()) or {}
         z = winsorize_zscore(raw)
-        if len(z) >= 5:
+        if z is not None and len(z) >= 5:
             factor_zs[fid] = z
     if not factor_zs:
         return {}
@@ -727,8 +727,13 @@ def score_universe(
             if sym not in zmap:
                 continue
             z = zmap[sym]
+            if not math.isfinite(z):
+                continue
             signed = -z if flips.get(fid) else z
-            total += float(weights.get(fid, 0.0)) * signed
+            c = float(weights.get(fid, 0.0)) * signed
+            if not math.isfinite(c):
+                continue
+            total += c
             n += 1
         if n:
             scores[sym] = total

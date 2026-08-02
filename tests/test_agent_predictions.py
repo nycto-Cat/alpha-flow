@@ -7,7 +7,11 @@ import unittest.mock
 from datetime import date
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from server.research.agent_predictions import top_factors_from_contribs
+from server.research.agent_predictions import (
+    sanitize_top_factors,
+    settle_predictions,
+    top_factors_from_contribs,
+)
 from server.research.pit_snapshot import assert_pit_dates, trading_days_on_or_before
 
 
@@ -24,6 +28,25 @@ class TopFactorsTests(unittest.TestCase):
         self.assertEqual(tops[0]["name"], "A")
         self.assertAlmostEqual(float(tops[0]["contribution"]), 0.36)
         self.assertAlmostEqual(float(tops[0]["value"]), 1.2)
+
+    def test_filters_non_finite(self) -> None:
+        contribs = [
+            {"name": "NaN", "z": float("nan"), "contrib": 0.5},
+            {"name": "Ok", "z": 1.0, "contrib": 0.3},
+            {"name": "Inf", "z": float("inf"), "contrib": 0.2},
+        ]
+        tops = top_factors_from_contribs(contribs)
+        self.assertEqual(len(tops), 1)
+        self.assertEqual(tops[0]["name"], "Ok")
+
+    def test_sanitize_stored_top_factors(self) -> None:
+        stored = [
+            {"name": "A", "value": float("nan"), "contribution": 0.1},
+            {"name": "B", "value": 1.2, "contribution": 0.36},
+        ]
+        cleaned = sanitize_top_factors(stored)
+        self.assertEqual(len(cleaned), 1)
+        self.assertEqual(cleaned[0]["name"], "B")
 
 
 class Support5dWindowTests(unittest.TestCase):
@@ -117,6 +140,59 @@ class SettleTests(unittest.IsolatedAsyncioTestCase):
             changed = await _settle_row(db, row, as_of=date(2026, 7, 10))
         self.assertTrue(changed)
         self.assertIsNotNone(row.ret_t5)
+
+    async def test_settle_counts_missing_baseline(self) -> None:
+        row = MagicMock()
+        row.symbol = "600519"
+        row.predict_date = date(2026, 7, 1)
+        row.price_at_predict = None
+
+        mock_result = MagicMock()
+        mock_result.scalars.return_value.all.return_value = [row]
+        mock_db = MagicMock()
+        mock_db.execute = AsyncMock(return_value=mock_result)
+        mock_db.commit = AsyncMock()
+
+        mock_factory = MagicMock()
+        mock_factory.return_value.__aenter__ = AsyncMock(return_value=mock_db)
+        mock_factory.return_value.__aexit__ = AsyncMock(return_value=False)
+
+        with patch("server.research.agent_predictions.get_session_factory", return_value=mock_factory):
+            result = await settle_predictions(as_of=date(2026, 7, 10), limit=10)
+
+        self.assertEqual(result["skipped_no_baseline"], 1)
+        self.assertIn("600519@2026-07-01", result["skipped_symbols"])
+
+    async def test_backfill_fills_baseline(self) -> None:
+        from server.research.agent_predictions import backfill_missing_baselines
+
+        row = MagicMock()
+        row.symbol = "600519"
+        row.predict_date = date(2026, 7, 1)
+        row.price_at_predict = None
+        row.meta = {}
+
+        mock_result = MagicMock()
+        mock_result.scalars.return_value.all.return_value = [row]
+        mock_db = MagicMock()
+        mock_db.execute = AsyncMock(return_value=mock_result)
+        mock_db.commit = AsyncMock()
+
+        mock_factory = MagicMock()
+        mock_factory.return_value.__aenter__ = AsyncMock(return_value=mock_db)
+        mock_factory.return_value.__aexit__ = AsyncMock(return_value=False)
+
+        with (
+            patch("server.research.agent_predictions.get_session_factory", return_value=mock_factory),
+            patch(
+                "server.research.agent_predictions.price_at_predict_pit",
+                return_value=(99.5, {"price_trade_date": "2026-06-30"}),
+            ),
+        ):
+            result = await backfill_missing_baselines(dry_run=False)
+
+        self.assertEqual(result["filled"], 1)
+        self.assertEqual(row.price_at_predict, 99.5)
 
 
 if __name__ == "__main__":

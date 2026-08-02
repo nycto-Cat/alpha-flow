@@ -1602,6 +1602,28 @@ function formatRetPct(v: number | null | undefined): string | null {
   return `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
 }
 
+function isFiniteNum(v: unknown): boolean {
+  if (v == null) return false;
+  const n = Number(v);
+  return Number.isFinite(n);
+}
+
+function formatScore(v: unknown): string {
+  if (!isFiniteNum(v)) return "—";
+  return Number(v).toFixed(3);
+}
+
+function formatFactorTop3(factors: any[]): string {
+  const valid = factors.filter(
+    (c) => isFiniteNum(c.contribution ?? c.contrib) && isFiniteNum(c.value ?? c.z),
+  );
+  if (valid.length === 0) return "—";
+  return valid
+    .slice(0, 3)
+    .map((c) => `${c.name}(${Number(c.contribution ?? c.contrib).toFixed(2)})`)
+    .join(" ");
+}
+
 function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
   const { tokens } = useThemeTokens();
   const [subTab, setSubTab] = useState<"daily" | "stats" | "replay">("daily");
@@ -1948,6 +1970,7 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
                       const factors = (it.top_factors || it.contributions || []).slice(0, 3);
                       const ret1 = formatRetPct(it.ret_t1);
                       const ret5 = formatRetPct(it.ret_t5);
+                      const factorText = formatFactorTop3(factors);
                       return (
                         <TR key={it.id}>
                           <TD>
@@ -1967,22 +1990,8 @@ function PredictionsTab({ onError }: { onError: (e: string | null) => void }) {
                           <TD className="text-right font-num">
                             {it.support_5d == null ? "—" : Number(it.support_5d).toFixed(2)}
                           </TD>
-                          <TD className="text-right font-num">
-                            {it.score == null ? "—" : Number(it.score).toFixed(3)}
-                          </TD>
-                          <TD className="text-[11px] text-muted">
-                            {factors.length === 0
-                              ? "—"
-                              : factors.map((c: any, i: number) => (
-                                  <span
-                                    key={`${c.name}-${i}`}
-                                    title={c.value != null ? `因子值 ${Number(c.value).toFixed(4)}` : undefined}
-                                    className="mr-2 inline-block"
-                                  >
-                                    {c.name}({Number(c.contribution ?? c.contrib ?? 0).toFixed(2)})
-                                  </span>
-                                ))}
-                          </TD>
+                          <TD className="text-right font-num">{formatScore(it.score)}</TD>
+                          <TD className="text-[11px] text-muted">{factorText}</TD>
                           <TD className="text-[11px]">
                             <div className="space-y-0.5">
                               <div>

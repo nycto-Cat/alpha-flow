@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
@@ -21,17 +22,57 @@ logger = logging.getLogger(__name__)
 PRED_SOURCE = "composite"
 
 
+def _is_finite_number(value: Any) -> bool:
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
 def top_factors_from_contribs(contribs: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    def _contrib_abs(c: dict[str, Any]) -> float:
+        raw = c.get("contrib") if c.get("contrib") is not None else c.get("contribution")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return -1.0
+        return abs(val) if math.isfinite(val) else -1.0
+
+    ranked = sorted(contribs or [], key=_contrib_abs, reverse=True)
     out: list[dict[str, Any]] = []
-    for c in (contribs or [])[:3]:
+    for c in ranked:
+        if len(out) >= 3:
+            break
+        z = c.get("z")
+        contrib = c.get("contrib") if c.get("contrib") is not None else c.get("contribution")
+        if not _is_finite_number(z) or not _is_finite_number(contrib):
+            continue
         out.append(
             {
                 "name": str(c.get("name") or ""),
-                "value": c.get("z"),
-                "contribution": c.get("contrib"),
+                "value": float(z),
+                "contribution": float(contrib),
             }
         )
     return out
+
+
+def sanitize_top_factors(stored: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Filter non-finite entries from persisted top_factors JSONB."""
+    out: list[dict[str, Any]] = []
+    for item in stored or []:
+        value = item.get("value")
+        contrib = item.get("contribution")
+        if not _is_finite_number(value) or not _is_finite_number(contrib):
+            continue
+        out.append(
+            {
+                "name": str(item.get("name") or ""),
+                "value": float(value),
+                "contribution": float(contrib),
+            }
+        )
+    return out[:3]
 
 
 def _build_rationale(it: dict[str, Any], *, pred_date: str, target: str, mean_icir: Any) -> str:
@@ -238,6 +279,7 @@ async def settle_predictions(*, as_of: date | None = None, limit: int = 2000) ->
     factory = get_session_factory()
     settled = 0
     skipped = 0
+    skipped_symbols: list[str] = []
     warnings: list[str] = []
 
     async with factory() as db:
@@ -252,24 +294,80 @@ async def settle_predictions(*, as_of: date | None = None, limit: int = 2000) ->
         for row in rows:
             if row.price_at_predict is None:
                 skipped += 1
-                warnings.append(f"{row.symbol}@{row.predict_date}: no baseline price")
+                label = f"{row.symbol}@{row.predict_date}"
+                skipped_symbols.append(label)
+                warnings.append(f"{label}: no baseline price")
                 continue
             if await _settle_row(db, row, as_of=today):
                 settled += 1
         await db.commit()
 
+    if skipped:
+        logger.warning(
+            "settle_predictions skipped %d row(s) without baseline (first 10): %s",
+            skipped,
+            ", ".join(skipped_symbols[:10]),
+        )
+
     return {
         "ok": True,
         "settled": settled,
         "skipped_no_baseline": skipped,
+        "skipped_symbols": skipped_symbols[:50],
         "warnings": warnings[:20],
         "as_of": today.isoformat(),
+    }
+
+
+async def backfill_missing_baselines(*, dry_run: bool = False) -> dict[str, Any]:
+    """Fill price_at_predict for rows missing baseline using PIT as-of predict_date."""
+    factory = get_session_factory()
+    filled = 0
+    blocked = 0
+    blocked_rows: list[str] = []
+    async with factory() as db:
+        rows = (
+            await db.execute(
+                select(AgentPrediction).where(AgentPrediction.price_at_predict.is_(None))
+            )
+        ).scalars().all()
+        for row in rows:
+            px, px_meta = price_at_predict_pit(row.symbol, row.predict_date)
+            if px is not None and _is_finite_number(px):
+                filled += 1
+                if not dry_run:
+                    row.price_at_predict = px
+                    meta = dict(row.meta or {})
+                    meta.update(px_meta)
+                    meta.pop("settle_blocked", None)
+                    row.meta = meta
+            else:
+                blocked += 1
+                label = f"{row.symbol}@{row.predict_date}"
+                blocked_rows.append(label)
+                if not dry_run:
+                    meta = dict(row.meta or {})
+                    meta["settle_blocked"] = "no_baseline_data"
+                    row.meta = meta
+        if not dry_run:
+            await db.commit()
+    return {
+        "ok": True,
+        "scanned": len(rows),
+        "filled": filled,
+        "blocked": blocked,
+        "blocked_rows": blocked_rows[:50],
+        "dry_run": dry_run,
     }
 
 
 def prediction_row_brief(row: AgentPrediction) -> dict[str, Any]:
     direction = str(row.direction or "long")
     meta = dict(row.meta or {})
+    score = row.score
+    if score is not None and not _is_finite_number(score):
+        score = None
+    top_factors = sanitize_top_factors(list(row.top_factors or []))
     return {
         "id": row.id,
         "predict_date": row.predict_date.isoformat(),
@@ -286,9 +384,9 @@ def prediction_row_brief(row: AgentPrediction) -> dict[str, Any]:
         "rank": row.rank,
         "price_at_predict": row.price_at_predict,
         "support_5d": row.support_5d,
-        "score": row.score,
-        "top_factors": list(row.top_factors or []),
-        "contributions": list(row.top_factors or []),
+        "score": score,
+        "top_factors": top_factors,
+        "contributions": top_factors,
         "ret_t1": row.ret_t1,
         "ret_t5": row.ret_t5,
         "hit_t1": row.hit_t1,
