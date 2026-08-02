@@ -453,12 +453,27 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
             {stats?.overall_hits ?? 0}/{stats?.overall_reviewed ?? 0} 可判定
           </p>
         </article>
-        <article className="rounded-[8px] border border-line bg-panel px-4 py-3">
+        <article
+          className="rounded-[8px] border border-line bg-panel px-4 py-3"
+          title={
+            stats?.mean_abs_icir_source === "live_eval_fallback"
+              ? "当前有效因子最新评估的平均 |ICIR|（存量行无快照时的实时口径）"
+              : stats?.mean_abs_icir_source === "pit_snapshot"
+                ? "预测落库当日的有效因子平均 |ICIR|（PIT 快照）"
+                : undefined
+          }
+        >
           <p className="text-[11px] text-muted">历史平均 |ICIR|</p>
           <p className="font-num mt-1 text-[24px] text-ink">
             {stats?.mean_abs_icir == null ? "—" : Number(stats.mean_abs_icir).toFixed(3)}
           </p>
-          <p className="text-[11px] text-muted">复合权重来源</p>
+          <p className="text-[11px] text-muted">
+            {stats?.mean_abs_icir_source === "live_eval_fallback"
+              ? "实时评估口径"
+              : stats?.mean_abs_icir_source === "pit_snapshot"
+                ? "PIT 快照口径"
+                : "复合权重来源"}
+          </p>
         </article>
         <article className="rounded-[8px] border border-line bg-panel px-4 py-3">
           <p className="text-[11px] text-muted">最新预测日</p>

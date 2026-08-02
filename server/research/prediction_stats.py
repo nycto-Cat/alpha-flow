@@ -13,6 +13,54 @@ from server.storage.db import get_session_factory
 from server.storage.models import AnalysisCard, StockDaily
 
 
+def live_mean_abs_icir_from_evaluations() -> float | None:
+    """Mean |ICIR| over valid factors' latest FactorEvaluation (skip NULL icir)."""
+    from sqlalchemy import select
+
+    from server.storage.db_sync import sync_session
+    from server.storage.models import Factor, FactorEvaluation
+
+    abs_icirs: list[float] = []
+    with sync_session() as db:
+        factors = (
+            db.execute(
+                select(Factor).where(Factor.status == "valid", Factor.formula.is_not(None))
+            )
+        ).scalars().all()
+        for factor in factors:
+            ev = (
+                db.execute(
+                    select(FactorEvaluation)
+                    .where(FactorEvaluation.factor_id == factor.id)
+                    .order_by(FactorEvaluation.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if ev is None or ev.icir is None:
+                continue
+            abs_icirs.append(abs(float(ev.icir)))
+    if not abs_icirs:
+        return None
+    return round(sum(abs_icirs) / len(abs_icirs), 6)
+
+
+def resolve_mean_abs_icir(rows: list[Any]) -> tuple[float | None, str | None]:
+    """PIT snapshot from row meta first; else live evaluation fallback."""
+    for row in rows:
+        meta = getattr(row, "meta", None) or {}
+        raw = meta.get("mean_abs_icir")
+        if raw is None:
+            continue
+        try:
+            return float(raw), "pit_snapshot"
+        except (TypeError, ValueError):
+            continue
+    live = live_mean_abs_icir_from_evaluations()
+    if live is not None:
+        return live, "live_eval_fallback"
+    return None, None
+
+
 def _to_date(v: Any) -> date | None:
     if v is None:
         return None
@@ -528,12 +576,7 @@ async def prediction_stats(*, days: int = 30) -> dict[str, Any]:
         }
 
         pending = sum(1 for c in rows if c.hit_t1 is None and c.ret_t1 is None)
-        mean_icir = None
-        for c in rows:
-            m = (c.meta or {}).get("mean_abs_icir")
-            if m is not None:
-                mean_icir = float(m)
-                break
+        mean_icir, mean_icir_source = resolve_mean_abs_icir(rows)
 
         diag = {
             "source": "agent_predictions",
@@ -566,6 +609,7 @@ async def prediction_stats(*, days: int = 30) -> dict[str, Any]:
         "by_direction": by_direction,
         "by_regime": by_regime,
         "mean_abs_icir": mean_icir,
+        "mean_abs_icir_source": mean_icir_source,
         "daily": daily,
         "hit_curve": hit_curve,
         "ic_bars": [{"date": d["prediction_date"], "prediction_ic": d["prediction_ic"]} for d in daily],
@@ -694,12 +738,7 @@ async def _prediction_stats_legacy_cards(*, days: int = 30) -> dict[str, Any]:
         ]
         overall_hits = sum(1 for c in all_reviewed if c.review_result.get("hit") is True)  # type: ignore[union-attr]
         overall_rate = (overall_hits / len(all_reviewed)) if all_reviewed else None
-        mean_icir = None
-        for c in pred_cards:
-            m = (c.meta or {}).get("mean_abs_icir")
-            if m is not None:
-                mean_icir = float(m)
-                break
+        mean_icir, mean_icir_source = resolve_mean_abs_icir(pred_cards)
 
         diag = compute_prediction_diag(
             pred_cards, hs300_rows=hs300_rows, bench_probe_ok=bench_probe_ok
@@ -711,6 +750,7 @@ async def _prediction_stats_legacy_cards(*, days: int = 30) -> dict[str, Any]:
         "overall_hits": overall_hits,
         "overall_reviewed": len(all_reviewed),
         "mean_abs_icir": mean_icir,
+        "mean_abs_icir_source": mean_icir_source,
         "daily": daily,
         "hit_curve": hit_curve,
         "ic_bars": [{"date": d["prediction_date"], "prediction_ic": d["prediction_ic"]} for d in daily],

@@ -116,7 +116,13 @@ async def persist_agent_predictions(result: dict[str, Any]) -> dict[str, Any]:
         )
         px, px_meta = price_at_predict_pit(code, pred_date)
         sup, sup_meta = support_5d_pit(code, pred_date)
-        snap_meta = {"kind": PRED_KIND, **px_meta, **sup_meta, "confidence_note": conf_note}
+        snap_meta = {
+            "kind": PRED_KIND,
+            **px_meta,
+            **sup_meta,
+            "confidence_note": conf_note,
+            "mean_abs_icir": float(mean_icir) if mean_icir is not None else None,
+        }
         rows.append(
             {
                 "id": uuid4().hex,

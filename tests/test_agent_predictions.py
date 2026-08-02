@@ -6,6 +6,7 @@ import unittest
 import unittest.mock
 from contextlib import contextmanager
 from datetime import date
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from server.research.agent_predictions import (
@@ -95,6 +96,60 @@ class PitDisciplineTests(unittest.TestCase):
         assert_pit_dates(predict, [row.trade_date])
         self.assertLessEqual(row.trade_date, predict)
         self.assertEqual(meta.get("price_trade_date"), "2026-07-30")
+
+
+class PersistMeanAbsIcirTests(unittest.IsolatedAsyncioTestCase):
+    async def test_persist_writes_mean_abs_icir_meta(self) -> None:
+        from server.research.agent_predictions import persist_agent_predictions
+
+        captured: list[dict] = []
+
+        def capture_add(obj: Any) -> None:
+            captured.append(
+                {
+                    "meta": dict(obj.meta or {}),
+                    "symbol": obj.symbol,
+                }
+            )
+
+        mock_db = MagicMock()
+        mock_db.execute = AsyncMock(return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=None)))
+        mock_db.add = capture_add
+        mock_db.commit = AsyncMock()
+
+        mock_factory = MagicMock()
+        mock_factory.return_value.__aenter__ = AsyncMock(return_value=mock_db)
+        mock_factory.return_value.__aexit__ = AsyncMock(return_value=False)
+
+        result = {
+            "ok": True,
+            "date": "2026-08-01",
+            "target_date": "2026-08-04",
+            "mean_abs_icir": 0.42,
+            "regime": "bull",
+            "long": [
+                {
+                    "symbol": "600519",
+                    "name": "茅台",
+                    "score": 2.0,
+                    "rank": 1,
+                    "side": "long",
+                    "contributions": [{"name": "A", "z": 1.0, "contrib": 0.3, "weight": 0.3}],
+                }
+            ],
+            "short": [],
+        }
+
+        with (
+            patch("server.research.agent_predictions.get_session_factory", return_value=mock_factory),
+            patch("server.research.agent_predictions.price_at_predict_pit", return_value=(100.0, {})),
+            patch("server.research.agent_predictions.support_5d_pit", return_value=(99.0, {})),
+        ):
+            out = await persist_agent_predictions(result)
+
+        self.assertEqual(out["saved"], 1)
+        self.assertEqual(len(captured), 1)
+        self.assertAlmostEqual(float(captured[0]["meta"]["mean_abs_icir"]), 0.42)
 
 
 class SettleTests(unittest.IsolatedAsyncioTestCase):
