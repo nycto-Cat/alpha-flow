@@ -7,6 +7,7 @@ from datetime import date, datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+from tests.paper_state_helpers import restore_builtin_paper_state, snapshot_builtin_paper_state
 from server.trading.paper_reset import (
     BUILTIN_PAPER_ACCOUNTS,
     PaperResetError,
@@ -32,6 +33,25 @@ class ValidateBuiltinTests(unittest.TestCase):
 
 
 class ResetIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    _state_snapshot: dict | None = None
+    _db_available: bool = False
+
+    async def asyncSetUp(self) -> None:
+        try:
+            self._state_snapshot = await snapshot_builtin_paper_state()
+            self._db_available = True
+        except Exception:
+            self._state_snapshot = None
+            self._db_available = False
+
+    async def asyncTearDown(self) -> None:
+        if not self._db_available or self._state_snapshot is None:
+            return
+        try:
+            await restore_builtin_paper_state(self._state_snapshot)
+        except Exception:
+            pass
+
     async def _seed_account(self, account_id: str) -> tuple[int, int]:
         from server.storage.db import get_session_factory
         from server.storage.models import TradeAccount, TradeAccountDaily, TradePosition, TradeRecord
@@ -103,6 +123,8 @@ class ResetIntegrationTests(unittest.IsolatedAsyncioTestCase):
         return pos_n, trade_n
 
     async def test_reset_all_archives_and_clears_active(self) -> None:
+        if not self._db_available:
+            self.skipTest("DB not available")
         try:
             from server.storage.db import get_session_factory
             from server.storage.models import (
@@ -184,6 +206,8 @@ class ResetIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.skipTest(f"DB not available: {exc}")
 
     async def test_single_reset_paper_default_clears_working_positions(self) -> None:
+        if not self._db_available:
+            self.skipTest("DB not available")
         try:
             from server.storage.db import get_session_factory
             from server.storage.models import WorkingPosition
@@ -221,6 +245,8 @@ class ResetIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.skipTest(f"DB not available: {exc}")
 
     async def test_list_and_get_archive(self) -> None:
+        if not self._db_available:
+            self.skipTest("DB not available")
         try:
             await self._seed_account(USER_ACCOUNT_ID)
             result = await reset_paper_account(USER_ACCOUNT_ID, reason="pytest list archive")
