@@ -19,6 +19,12 @@ data/logs/
 data/cache/
 data/replay_jobs/
 data/**/*checkpoint*.json
+*.checkpoint.json
+data/*.sqlite*
+data/*.sqlite
+
+# Local examples (not for version control)
+scripts/examples/local_*.json
 
 # Frontend
 web/node_modules/
