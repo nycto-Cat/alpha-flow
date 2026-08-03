@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from pathlib import Path
 from typing import Any
 
-from server.config import ROOT_DIR, get_settings
+from server.config import ROOT_DIR
 
 logger = logging.getLogger(__name__)
 
 SESSION_PATH = ROOT_DIR / "data" / "wechat_session.json"
 SHOT_DIR = ROOT_DIR / "data" / "logs" / "publish_shots"
 MP_URL = "https://mp.weixin.qq.com/"
+
+PASTE_PROBE = "AI 生成"
+PASTE_MIN_LEN = 200
 
 
 def session_valid() -> bool:
@@ -54,6 +56,120 @@ async def _screenshot(page: Any, run_id: str, step: str) -> str | None:
         return None
 
 
+def paste_content_landed(content: str | None) -> bool:
+    """True when editor body shows the commentary probe or enough text."""
+    text = (content or "").strip()
+    return (PASTE_PROBE in (content or "")) or len(text) >= PASTE_MIN_LEN
+
+
+async def _paste_landed(editor: Any) -> bool:
+    try:
+        content = await editor.inner_text()
+        return paste_content_landed(content)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _grant_clipboard_browser_cdp(browser: Any) -> None:
+    """Best-effort browser-level clipboard permission (level-3 fallback only)."""
+    browser_cdp = await browser.new_browser_cdp_session()
+    for perm in ("clipboard-read", "clipboard-write"):
+        try:
+            await browser_cdp.send(
+                "Browser.setPermission",
+                {"permission": {"name": perm}, "setting": "granted"},
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Browser.setPermission %s failed: %s", perm, exc)
+
+
+async def _paste_html_into_editor(
+    *,
+    page: Any,
+    browser: Any,
+    editor: Any,
+    html: str,
+    run_id: str,
+    shots: list[str],
+) -> bool:
+    """Three-level paste: synthetic ClipboardEvent → execCommand → real clipboard."""
+    await editor.click()
+    await page.wait_for_timeout(300)
+
+    await page.evaluate(
+        """(htmlContent) => {
+            const dt = new DataTransfer();
+            dt.setData('text/html', htmlContent);
+            const div = document.createElement('div');
+            div.innerHTML = htmlContent;
+            dt.setData('text/plain', div.innerText);
+            const target = document.querySelector('.ProseMirror')
+                || document.activeElement
+                || document.body;
+            target.dispatchEvent(new ClipboardEvent('paste', {
+                clipboardData: dt, bubbles: true, cancelable: true,
+            }));
+        }""",
+        html,
+    )
+    await page.wait_for_timeout(1500)
+
+    if await _paste_landed(editor):
+        logger.info("browser paste lv1 synthetic ClipboardEvent succeeded run=%s", run_id)
+        return True
+
+    shot = await _screenshot(page, run_id, "paste_lv1_failed")
+    if shot:
+        shots.append(shot)
+    logger.info("browser paste lv1 failed, trying execCommand run=%s", run_id)
+
+    await editor.click()
+    await page.evaluate(
+        "(htmlContent) => document.execCommand('insertHTML', false, htmlContent)",
+        html,
+    )
+    await page.wait_for_timeout(1500)
+
+    if await _paste_landed(editor):
+        logger.info("browser paste lv2 execCommand insertHTML succeeded run=%s", run_id)
+        return True
+
+    shot = await _screenshot(page, run_id, "paste_lv2_failed")
+    if shot:
+        shots.append(shot)
+    logger.info("browser paste lv2 failed, trying real clipboard run=%s", run_id)
+
+    try:
+        await _grant_clipboard_browser_cdp(browser)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("browser paste lv3 CDP permission grant failed run=%s: %s", run_id, exc)
+
+    await editor.click()
+    try:
+        await page.evaluate(
+            """async (htmlContent) => {
+                const blob = new Blob([htmlContent], { type: 'text/html' });
+                await navigator.clipboard.write([
+                    new ClipboardItem({ 'text/html': blob })
+                ]);
+            }""",
+            html,
+        )
+        await page.keyboard.press("Control+V")
+        await page.wait_for_timeout(1500)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("browser paste lv3 clipboard.write failed run=%s: %s", run_id, exc)
+
+    if await _paste_landed(editor):
+        logger.info("browser paste lv3 real clipboard succeeded run=%s", run_id)
+        return True
+
+    shot = await _screenshot(page, run_id, "paste_all_failed")
+    if shot:
+        shots.append(shot)
+    return False
+
+
 async def publish_via_browser(
     *,
     run_id: str,
@@ -87,28 +203,22 @@ async def publish_via_browser(
             if shot:
                 shots.append(shot)
 
-            # Paste HTML via clipboard + CDP
-            cdp = await page.context.new_cdp_session(page)
-            await cdp.send(
-                "Browser.setPermission",
-                {"origin": MP_URL.rstrip("/"), "permission": {"name": "clipboard-read"}, "setting": "granted"},
-            )
-            await cdp.send(
-                "Browser.setPermission",
-                {"origin": MP_URL.rstrip("/"), "permission": {"name": "clipboard-write"}, "setting": "granted"},
-            )
-            await page.evaluate(
-                """async (htmlContent) => {
-                    const blob = new Blob([htmlContent], { type: 'text/html' });
-                    const item = new ClipboardItem({ 'text/html': blob });
-                    await navigator.clipboard.write([item]);
-                }""",
-                html,
-            )
             editor = page.locator(".ProseMirror, #edui1_content, .editor-container").first
-            await editor.click()
-            await page.keyboard.press("Control+V")
-            await page.wait_for_timeout(1500)
+            pasted = await _paste_html_into_editor(
+                page=page,
+                browser=browser,
+                editor=editor,
+                html=html,
+                run_id=run_id,
+                shots=shots,
+            )
+            if not pasted:
+                await browser.close()
+                return {
+                    "ok": False,
+                    "error": "三级粘贴均未生效（编辑器选择器可能已改版，请查看截图）",
+                    "shots": shots,
+                }
 
             await page.fill('input[name="title"], #title', title)
             author_sel = page.locator('input[name="author"], #author')
