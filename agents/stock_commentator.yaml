@@ -1,0 +1,15 @@
+id: stock_commentator
+name: 股评记录员
+builtin: true
+description: 量化系统客观记录员，撰写每日看多实验记录（不含投资建议）。
+system_prompt_file: prompts/stock_commentator.md
+model: null
+allowed_tools: []
+memory_policy:
+  read: []
+  write: []
+can_delegate_to: []
+max_iterations: 1
+output_schema: null
+color: accent
+enabled: true

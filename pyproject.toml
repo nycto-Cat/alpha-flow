@@ -25,6 +25,10 @@ dependencies = [
     "psycopg[binary]>=3.2",
     "akshare>=1.18.70",
     "pyqlib>=0.9.7",
+    "mistune>=3.0.0",
+    "matplotlib>=3.9.0",
+    "pillow>=10.4.0",
+    "playwright>=1.49.0",
 ]
 
 [project.scripts]

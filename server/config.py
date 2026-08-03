@@ -122,6 +122,11 @@ class Settings(BaseSettings):
     # Plugin placeholders
     qlib_data_dir: str = Field(default="", alias="QLIB_DATA_DIR")
 
+    # WeChat official account publish
+    wechat_appid: str = Field(default="", alias="WECHAT_APPID")
+    wechat_appsecret: str = Field(default="", alias="WECHAT_APPSECRET")
+    wechat_publish_mode: str = Field(default="auto", alias="WECHAT_PUBLISH_MODE")
+
     @field_validator("database_url", "milvus_uri", "neo4j_uri", "neo4j_password", mode="before")
     @classmethod
     def _strip_str(cls, value: Any) -> Any:

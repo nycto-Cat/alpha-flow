@@ -12,9 +12,10 @@ import { accentAlpha, useThemeTokens } from "../styles/tokens";
 import { ReEvalDrawer } from "./research/ReEvalDrawer";
 import { RunBacktestDrawer } from "./research/RunBacktestDrawer";
 import { PredictionReplayPanel } from "./research/PredictionReplayPanel";
+import { DailyCommentaryPanel } from "./research/DailyCommentaryPanel";
 import { BacktestLinkPanel, FactorAttachPanel } from "./research/CaseEvidenceEnrich";
 
-type TabId = "cases" | "factors" | "backtests" | "replay" | "supply_chain";
+type TabId = "cases" | "factors" | "backtests" | "replay" | "supply_chain" | "commentary";
 
 const TABS: { id: TabId; label: string }[] = [
   { id: "cases", label: "选股案例" },
@@ -22,6 +23,7 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "backtests", label: "回测中心" },
   { id: "replay", label: "预测回放" },
   { id: "supply_chain", label: "供应链确认" },
+  { id: "commentary", label: "股评发布" },
 ];
 
 type Completeness = {
@@ -140,6 +142,7 @@ export function ResearchPage({
           </div>
         ) : null}
         {tab === "supply_chain" ? <SupplyChainPendingTab onError={setError} /> : null}
+        {tab === "commentary" ? <DailyCommentaryPanel /> : null}
       </div>
     </div>
   );

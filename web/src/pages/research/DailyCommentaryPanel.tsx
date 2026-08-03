@@ -1,0 +1,302 @@
+/**
+ * Daily AI stock commentary publish panel (WeChat dual-channel).
+ */
+import { useCallback, useEffect, useState } from "react";
+import { Badge, Banner, Button, Card, Drawer, Table, TBody, TD, TH, THead, TR } from "../../components/ui";
+import { Pagination, readStoredPageSize } from "../../components/Pagination";
+import { formatCnDateTime } from "../../lib/dataAsOf";
+
+type PublishRun = {
+  id: string;
+  pub_date: string;
+  status: string;
+  publish_mode: string | null;
+  title: string | null;
+  error: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+};
+
+type ConfigStatus = {
+  wechat_appid_configured: boolean;
+  wechat_appsecret_configured: boolean;
+  publish_mode: string;
+  browser_session_valid: boolean;
+  ready_api: boolean;
+  ready_browser: boolean;
+};
+
+function statusBadge(status: string) {
+  switch (status) {
+    case "published":
+      return <Badge tone="up">已发布</Badge>;
+    case "failed":
+      return <Badge tone="down">失败</Badge>;
+    case "pending":
+      return <Badge tone="muted">待处理</Badge>;
+    default:
+      return <Badge tone="accent">{status}</Badge>;
+  }
+}
+
+function modeBadge(mode: string | null) {
+  if (!mode) return <span className="text-muted">—</span>;
+  if (mode === "api") return <Badge tone="accent">API</Badge>;
+  if (mode === "browser") return <Badge tone="fresh">浏览器</Badge>;
+  return <Badge tone="muted">{mode}</Badge>;
+}
+
+export function DailyCommentaryPanel() {
+  const [runs, setRuns] = useState<PublishRun[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(readStoredPageSize);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [config, setConfig] = useState<ConfigStatus | null>(null);
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const [previewHtml, setPreviewHtml] = useState<string>("");
+  const [shots, setShots] = useState<{ name: string; url: string }[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  const loadConfig = useCallback(async () => {
+    const res = await fetch("/api/publish/config-status");
+    if (res.ok) setConfig(await res.json());
+  }, []);
+
+  const loadRuns = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/publish/runs?page=${page}&page_size=${pageSize}`);
+      if (!res.ok) throw new Error(await res.text());
+      const data = await res.json();
+      setRuns(data.items || []);
+      setTotal(data.total || 0);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "加载失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [page, pageSize]);
+
+  useEffect(() => {
+    void loadConfig();
+  }, [loadConfig]);
+
+  useEffect(() => {
+    void loadRuns();
+  }, [loadRuns]);
+
+  const runNow = async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const hasToday = runs.some((r) => r.pub_date === today);
+    if (hasToday && !window.confirm("今日已有记录，确认覆盖并重新生成？")) return;
+    setBusy(true);
+    try {
+      const qs = hasToday ? "?overwrite=1" : "";
+      const res = await fetch(`/api/publish/run-now${qs}`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || data.error || "触发失败");
+      await loadRuns();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "触发失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const retry = async (id: string) => {
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/publish/runs/${id}/retry`, { method: "POST" });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || "重试失败");
+      await loadRuns();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "重试失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openPreview = async (id: string) => {
+    setPreviewId(id);
+    setPreviewHtml("");
+    setShots([]);
+    const [detailRes, shotsRes] = await Promise.all([
+      fetch(`/api/publish/runs/${id}`),
+      fetch(`/api/publish/runs/${id}/shots`),
+    ]);
+    if (detailRes.ok) {
+      const d = await detailRes.json();
+      setPreviewHtml(d.article_html || "<p>无 HTML 预览</p>");
+    }
+    if (shotsRes.ok) {
+      const s = await shotsRes.json();
+      setShots(s.shots || []);
+    }
+  };
+
+  const copyHtml = async () => {
+    if (!previewHtml) return;
+    await navigator.clipboard.writeText(previewHtml);
+  };
+
+  const wechatLogin = async () => {
+    setBusy(true);
+    try {
+      const res = await fetch("/api/publish/wechat-login", { method: "POST" });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || "登录失败");
+      await loadConfig();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "登录失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const configBanner = () => {
+    if (!config) return null;
+    const missingCreds = !config.ready_api && !config.ready_browser;
+    if (missingCreds) {
+      return (
+        <Banner tone="warn">
+          <span>
+            公众号凭证未配置或浏览器未登录。请在 .env 填写 WECHAT_APPID/SECRET（认证号 API），或点击「重新登录扫码」（浏览器模式）。
+          </span>
+          <Button size="sm" variant="ghost" onClick={() => void wechatLogin()} disabled={busy}>
+            重新登录扫码
+          </Button>
+        </Banner>
+      );
+    }
+    if (
+      (config.publish_mode === "browser" || config.publish_mode === "auto") &&
+      !config.browser_session_valid
+    ) {
+      return (
+        <Banner tone="warn">
+          <span>浏览器登录态失效，请重新扫码。</span>
+          <Button size="sm" variant="ghost" onClick={() => void wechatLogin()} disabled={busy}>
+            重新登录扫码
+          </Button>
+        </Banner>
+      );
+    }
+    return null;
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      {configBanner()}
+      {error ? (
+        <Banner tone="warn">
+          <span>{error}</span>
+        </Banner>
+      ) : null}
+
+      <Card className="p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-[15px] font-semibold text-ink">每日股评流水线</h2>
+            <p className="mt-1 text-[12px] text-muted">
+              模式：{config?.publish_mode || "auto"} · API {config?.ready_api ? "就绪" : "未就绪"} · 浏览器{" "}
+              {config?.browser_session_valid ? "已登录" : "未登录"}
+            </p>
+          </div>
+          <Button onClick={() => void runNow()} disabled={busy || loading}>
+            立即生成今日股评
+          </Button>
+        </div>
+      </Card>
+
+      <Card className="overflow-hidden">
+        <Table>
+          <THead>
+            <TR>
+              <TH>日期</TH>
+              <TH>标题</TH>
+              <TH>通道</TH>
+              <TH>状态</TH>
+              <TH>更新时间</TH>
+              <TH>操作</TH>
+            </TR>
+          </THead>
+          <TBody>
+            {runs.map((r) => (
+              <TR key={r.id}>
+                <TD>{r.pub_date}</TD>
+                <TD className="max-w-[240px] truncate">{r.title || "—"}</TD>
+                <TD>{modeBadge(r.publish_mode)}</TD>
+                <TD>{statusBadge(r.status)}</TD>
+                <TD>{formatCnDateTime(r.updated_at)}</TD>
+                <TD>
+                  <div className="flex flex-wrap gap-2">
+                    <Button size="sm" variant="ghost" onClick={() => void openPreview(r.id)}>
+                      预览
+                    </Button>
+                    {r.status === "failed" ? (
+                      <Button size="sm" variant="ghost" onClick={() => void retry(r.id)} disabled={busy}>
+                        重试
+                      </Button>
+                    ) : null}
+                  </div>
+                </TD>
+              </TR>
+            ))}
+            {!loading && runs.length === 0 ? (
+              <TR>
+                <TD colSpan={6} className="text-center text-muted">
+                  暂无发布记录
+                </TD>
+              </TR>
+            ) : null}
+          </TBody>
+        </Table>
+        <Pagination
+          page={page}
+          pageSize={pageSize}
+          total={total}
+          onPageChange={setPage}
+          onPageSizeChange={(n) => {
+            setPageSize(n);
+            setPage(1);
+          }}
+        />
+      </Card>
+
+      <Drawer
+        open={!!previewId}
+        title="股评 HTML 预览"
+        onClose={() => setPreviewId(null)}
+        width={720}
+      >
+        <div className="flex flex-col gap-3">
+          <div className="flex gap-2">
+            <Button size="sm" onClick={() => void copyHtml()}>
+              复制 HTML
+            </Button>
+          </div>
+          {shots.length > 0 ? (
+            <div className="text-[12px] text-muted">
+              失败截图：
+              {shots.map((s) => (
+                <a key={s.url} href={s.url} target="_blank" rel="noreferrer" className="ml-2 text-accent">
+                  {s.name}
+                </a>
+              ))}
+            </div>
+          ) : null}
+          <iframe
+            title="preview"
+            className="h-[70vh] w-full rounded border border-line bg-white"
+            srcDoc={previewHtml}
+            sandbox="allow-same-origin"
+          />
+        </div>
+      </Drawer>
+    </div>
+  );
+}

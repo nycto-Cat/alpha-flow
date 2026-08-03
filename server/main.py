@@ -28,6 +28,7 @@ from server.api.supply_chain import router as supply_chain_router
 from server.api.market import router as market_router
 from server.api.logs import router as logs_router
 from server.api.paper import router as paper_router
+from server.api.publish import router as publish_router
 from server.api.simulation import router as simulation_router
 from server.config import ConfigError, get_settings, reload_settings
 from server.core.model_provider import ModelProvider
@@ -125,6 +126,7 @@ app.include_router(stocks_router)
 app.include_router(market_router)
 app.include_router(logs_router)
 app.include_router(paper_router)
+app.include_router(publish_router)
 app.include_router(simulation_router)
 
 

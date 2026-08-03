@@ -1214,6 +1214,22 @@ async def job_log_archive(job_id: str, **_kw: Any) -> dict[str, Any]:
     return {"ok": True, **detail}
 
 
+async def job_daily_commentary(job_id: str, **_kw: Any) -> dict[str, Any]:
+    """16:30 weekdays — AI stock commentary pipeline + WeChat publish."""
+    from server.publish import commentary
+
+    today = date.today()
+    await append_run_log(job_id, status="running", message=f"开始生成 {today.isoformat()} 股评")
+    result = await commentary.run_pipeline(today)
+    if result.get("ok"):
+        msg = f"股评发布成功（{result.get('publish_mode') or '—'}）"
+        await append_run_log(job_id, status="ok", detail=result, message=msg)
+    else:
+        msg = str(result.get("error") or "股评流水线失败")
+        await append_run_log(job_id, status="error", detail=result, message=msg)
+    return result
+
+
 HANDLERS: dict[str, Any] = {
     "premarket_brief": job_premarket_brief,
     "close_review": job_close_review,
@@ -1242,6 +1258,7 @@ HANDLERS: dict[str, Any] = {
     "trade_settle": job_trade_settle,
     "auto_trade": job_auto_trade,
     "log_archive": job_log_archive,
+    "daily_commentary": job_daily_commentary,
     "custom": job_custom,
 }
 
@@ -1478,6 +1495,15 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
         "role_id": "data_analyst",
         "handler": "log_archive",
         "prompt": "将前一日 agent/scheduler/api/web 按小时日志压缩为 archive-YYYY-MM-DD.zip",
+        "push_mode": "timeline_only",
+    },
+    {
+        "id": "builtin_daily_commentary",
+        "name": "每日股评发布",
+        "cron": "30 16 * * mon-fri",
+        "role_id": "stock_commentator",
+        "handler": "daily_commentary",
+        "prompt": "收盘后：看多预测 → AI 客观记录 → 配图排版 → 公众号发布",
         "push_mode": "timeline_only",
     },
     {

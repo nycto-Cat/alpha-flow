@@ -1069,6 +1069,30 @@ class AutoTradeLog(Base):
     )
 
 
+class PublishRun(Base):
+    """Daily AI stock commentary pipeline run (WeChat publish)."""
+
+    __tablename__ = "publish_runs"
+    __table_args__ = (Index("ix_publish_runs_pub_date", "pub_date", unique=True),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    pub_date: Mapped[date] = mapped_column(Date, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    publish_mode: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    title: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    article_md: Mapped[str | None] = mapped_column(Text, nullable=True)
+    article_html: Mapped[str | None] = mapped_column(Text, nullable=True)
+    draft_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    publish_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
 class PaperResetArchive(Base):
     """Archived paper-trading generation snapshot before account reset."""
 
