@@ -127,7 +127,7 @@ function PublishSettingsCard() {
       />
       <div className="space-y-3 px-4 py-4 text-[13px]">
         <p className="text-muted">
-          关：流水线存草稿即成功；开：存草稿后继续发表。定时任务 builtin_daily_commentary（16:30）同样读取此开关。
+          关：流水线存草稿即成功；开：存草稿后继续发表。定时任务 builtin_daily_commentary（19:30，依赖 19:00 T+1 预测）同样读取此开关。
         </p>
         <label className="flex items-center gap-2 text-ink">
           <input

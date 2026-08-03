@@ -361,7 +361,8 @@ async def run_pipeline(
             return await _fail(
                 run_id,
                 "collect",
-                f"{pub_date.isoformat()} 无看多预测，无法生成股评",
+                f"{pub_date.isoformat()} 无看多预测（当日预测由 T+1 预测任务 19:00 生成）；"
+                f"可 19:00 后重试，或以 run-now?date= 指定已有预测的日期",
             )
 
         if start in ("pending", "failed"):

@@ -1215,7 +1215,7 @@ async def job_log_archive(job_id: str, **_kw: Any) -> dict[str, Any]:
 
 
 async def job_daily_commentary(job_id: str, **_kw: Any) -> dict[str, Any]:
-    """16:30 weekdays — AI stock commentary pipeline + WeChat publish."""
+    """19:30 weekdays — AI stock commentary after T+1 predictions (19:00)."""
     from server.publish import commentary
 
     today = date.today()
@@ -1504,10 +1504,10 @@ BUILTIN_SPECS: list[dict[str, Any]] = [
     {
         "id": "builtin_daily_commentary",
         "name": "每日股评发布",
-        "cron": "30 16 * * mon-fri",
+        "cron": "30 19 * * mon-fri",
         "role_id": "stock_commentator",
         "handler": "daily_commentary",
-        "prompt": "收盘后：看多预测 → AI 客观记录 → 配图排版 → 公众号发布",
+        "prompt": "T+1 预测（19:00）+ qlib 更新（18:35）+ 战绩结算（16:10）之后：看多预测 → AI 客观记录 → 配图排版 → 公众号发布",
         "push_mode": "timeline_only",
     },
     {

@@ -364,7 +364,12 @@ export function DailyCommentaryPanel() {
       ) : null}
       {error ? (
         <Banner tone="warn">
-          <span>{error}</span>
+          <div className="flex flex-col gap-1">
+            <span>{error}</span>
+            {error.includes("无看多预测") ? (
+              <span className="text-[12px] text-muted">提示：当日预测每晚 19:00 生成</span>
+            ) : null}
+          </div>
         </Banner>
       ) : null}
 
