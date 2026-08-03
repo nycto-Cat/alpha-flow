@@ -78,6 +78,13 @@ class ValidateCommentaryTests(unittest.TestCase):
         result = validate.validate_commentary(md, facts)
         self.assertEqual(self._number_errors(result), [])
 
+    def test_yesterday_reviewed_allowed_via_recursive_walk(self) -> None:
+        facts = _sample_facts()
+        facts["yesterday_reviewed"] = 38
+        md = _valid_md(facts) + "\n昨日共审查 38只标的。"
+        result = validate.validate_commentary(md, facts)
+        self.assertEqual(self._number_errors(result), [])
+
     def test_time_not_counted_as_number(self) -> None:
         md = _valid_md() + "\n数据截至 16:38 收盘。"
         result = validate.validate_commentary(md, _sample_facts())

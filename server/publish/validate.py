@@ -103,23 +103,29 @@ def _fmt_number(value: Any) -> set[str]:
     return {x for x in out if x}
 
 
+def _walk_numbers(obj: Any, allowed: set[str]) -> None:
+    """事实块中出现的任何数值都自动进入白名单——白名单永远跟随事实块。"""
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, (int, float)):
+        allowed.update(_fmt_number(obj))
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _walk_numbers(v, allowed)
+        return
+    if isinstance(obj, (list, tuple)):
+        for v in obj:
+            _walk_numbers(v, allowed)
+
+
 def build_allowed_numbers(facts: dict[str, Any]) -> set[str]:
     allowed: set[str] = set()
-    allowed.update(_fmt_number(facts.get("n_bullish")))
-    allowed.update(_fmt_number(facts.get("yesterday_hits")))
-    allowed.update(_fmt_number(facts.get("yesterday_hit_rate")))
-    allowed.update(_fmt_number(facts.get("csi300_chg_pct")))
-    allowed.update(_fmt_number(facts.get("pub_date_display")))
+    _walk_numbers(facts, allowed)
     for stock in facts.get("stocks") or []:
-        allowed.update(_fmt_number(stock.get("close")))
-        allowed.update(_fmt_number(stock.get("chg_pct")))
-        allowed.update(_fmt_number(stock.get("score")))
-        allowed.update(_fmt_number(stock.get("capital_flow_main_pct")))
-        allowed.update(_fmt_number(stock.get("t1_hit_rate_20d")))
         sym = str(stock.get("symbol") or "")
         if sym:
             allowed.add(sym)
-    # date parts YYYY-MM-DD
     pub = str(facts.get("pub_date") or "")
     if pub:
         allowed.add(pub)
