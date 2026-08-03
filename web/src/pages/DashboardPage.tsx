@@ -13,6 +13,7 @@ import {
   THead,
   TR,
 } from "../components/ui";
+import { useAppStatus } from "../hooks/useAppStatus";
 import { useNotifyConnection } from "../hooks/useNotifyConnection";
 import { formatCnClock, formatCnDateTimeShort } from "../lib/dataAsOf";
 import { formatFactorTop3 } from "./predictions/formatters";
@@ -56,7 +57,8 @@ type Quote = {
 
 export function DashboardPage() {
   const navigate = useNavigate();
-  const { connected, status: notifyStatus, subscribe } = useNotifyConnection();
+  const { subscribe } = useNotifyConnection();
+  const { setMessage: setAppStatus } = useAppStatus();
   const [summary, setSummary] = useState<Summary | null>(null);
   const [timeline, setTimeline] = useState<Proactive[]>([]);
   const [history, setHistory] = useState<Proactive[]>([]);
@@ -181,6 +183,11 @@ export function DashboardPage() {
   }, [refresh]);
 
   useEffect(() => {
+    setAppStatus(error);
+    return () => setAppStatus(null);
+  }, [error, setAppStatus]);
+
+  useEffect(() => {
     return subscribe((data) => {
       if (data.type === "proactive_message") {
         void refresh().catch(() => undefined);
@@ -276,35 +283,7 @@ export function DashboardPage() {
 
       <div className="flex items-end justify-between gap-3">
         <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-page font-semibold text-ink">工作台</h1>
-            <Badge
-              tone={connected ? "fresh" : notifyStatus === "connecting" ? "warn" : "down"}
-              title={
-                connected
-                  ? "通知 WebSocket 已连接，可实时接收主动推送"
-                  : notifyStatus === "connecting"
-                    ? "通知 WebSocket 连接中"
-                    : "通知 WebSocket 已断开，正在自动重连"
-              }
-            >
-              <span className="inline-flex items-center gap-1.5">
-                <span
-                  className={[
-                    "inline-block h-1.5 w-1.5 rounded-full",
-                    connected ? "bg-fresh" : "bg-down-source",
-                    notifyStatus === "connecting" ? "animate-pulse" : "",
-                  ].join(" ")}
-                  aria-hidden
-                />
-                {connected
-                  ? "WS 已连接"
-                  : notifyStatus === "connecting"
-                    ? "WS 连接中"
-                    : "WS 已断开"}
-              </span>
-            </Badge>
-          </div>
+          <h1 className="text-page font-semibold text-ink">工作台</h1>
           <p className="mt-1 text-[13px] text-muted">
             主动消息经风控门禁后推送；行情数字旁标注数据截至时间。
           </p>
@@ -313,8 +292,6 @@ export function DashboardPage() {
           刷新
         </Button>
       </div>
-
-      {error ? <p className="text-[13px] text-up">{error}</p> : null}
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {cards.map((card) => (

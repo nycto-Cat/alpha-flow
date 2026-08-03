@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
+import { Badge } from "../components/ui";
+import { AppStatusProvider, useAppStatus } from "../hooks/useAppStatus";
 import {
   NotifyConnectionProvider,
   useNotifyConnection,
@@ -36,7 +38,9 @@ type FreshCat = {
 export function AppShell() {
   return (
     <NotifyConnectionProvider>
-      <AppShellInner />
+      <AppStatusProvider>
+        <AppShellInner />
+      </AppStatusProvider>
     </NotifyConnectionProvider>
   );
 }
@@ -44,7 +48,8 @@ export function AppShell() {
 function AppShellInner() {
   const location = useLocation();
   const isChat = location.pathname.startsWith("/chat");
-  const { connected, status } = useNotifyConnection();
+  const { connected, status: notifyStatus } = useNotifyConnection();
+  const { message: statusMessage } = useAppStatus();
   const [fresh, setFresh] = useState<FreshCat[]>([]);
 
   useEffect(() => {
@@ -60,28 +65,36 @@ function AppShellInner() {
     return () => window.clearInterval(t);
   }, []);
 
-  const connTitle =
-    status === "connected"
-      ? "通知通道已连接"
-      : status === "connecting"
-        ? "通知通道连接中…"
-        : "通知通道已断开，正在重连";
-
   return (
     <div className="flex h-full min-h-0 bg-base text-ink">
       <aside className="flex w-[var(--sidebar-width)] shrink-0 flex-col border-r border-line bg-panel">
-        <div className="flex h-[var(--topbar-height)] items-center gap-2 border-b border-line px-4">
-          <span
-            className={[
-              "inline-block h-2 w-2 shrink-0 rounded-full",
-              connected ? "bg-fresh" : "bg-down-source",
-              status === "connecting" ? "animate-pulse" : "",
-            ].join(" ")}
-            title={connTitle}
-            aria-label={connTitle}
-            role="status"
-          />
-          <span className="text-[15px] font-semibold tracking-wide text-ink">AlphaFlow</span>
+        <div className="flex min-h-[var(--topbar-height)] items-center gap-2 border-b border-line px-4 py-2">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <span className="text-[15px] font-semibold tracking-wide text-ink">AlphaFlow</span>
+              <Badge
+                tone={connected ? "fresh" : notifyStatus === "connecting" ? "warn" : "down"}
+                title={
+                  connected
+                    ? "通知 WebSocket 已连接，可实时接收主动推送"
+                    : notifyStatus === "connecting"
+                      ? "通知 WebSocket 连接中"
+                      : "通知 WebSocket 已断开，正在自动重连"
+                }
+              >
+                {connected
+                  ? "WS 已连接"
+                  : notifyStatus === "connecting"
+                    ? "WS 连接中"
+                    : "WS 已断开"}
+              </Badge>
+            </div>
+            {statusMessage ? (
+              <p className="mt-0.5 truncate text-[11px] text-up" title={statusMessage}>
+                {statusMessage}
+              </p>
+            ) : null}
+          </div>
         </div>
         <nav className="flex flex-1 flex-col gap-0.5 p-3" aria-label="主导航">
           {NAV.map((item) => (
