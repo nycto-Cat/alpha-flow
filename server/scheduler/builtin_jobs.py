@@ -1108,81 +1108,95 @@ async def job_t1_prediction(job_id: str, **_kw: Any) -> dict[str, Any]:
         persist_prediction_cards,
         rank_by_composite,
     )
+    from server.research.prediction_run import (
+        PredictionRunConflict,
+        prediction_run_guard,
+        prediction_run_note,
+    )
     from server.scheduler.run_context import report_progress
 
-    get_plugins(force=False)
-    await report_progress("加载权重快照", "加载权重快照", force=True)
-    fresh, reason, cov = await asyncio.to_thread(assert_qlib_fresh_for_prediction)
-    update_detail: dict[str, Any] | None = None
-    if not fresh:
-        await append_run_log(
-            job_id,
-            status="warn",
-            message=f"qlib 未覆盖期望交易日，先触发增量更新：{reason}",
-            detail={"coverage_last": cov.isoformat() if cov else None},
-        )
-        update_detail = await asyncio.to_thread(update_dataset_incremental)
-        fresh, reason, cov = await asyncio.to_thread(assert_qlib_fresh_for_prediction)
-        if not fresh:
-            skip_body = (
-                f"【明日预测清单】已跳过：{reason}\n"
-                "已尝试自动增量更新仍失败；禁止用旧数据假装新预测。"
-            )
-            if update_detail:
-                skip_body += (
-                    f"\n增量结果：ok={update_detail.get('ok')} "
-                    f"msg={update_detail.get('message') or ''}"
+    try:
+        async with prediction_run_guard("scheduler"):
+            get_plugins(force=False)
+            await report_progress("加载权重快照", "加载权重快照", force=True)
+            fresh, reason, cov = await asyncio.to_thread(assert_qlib_fresh_for_prediction)
+            update_detail: dict[str, Any] | None = None
+            if not fresh:
+                await append_run_log(
+                    job_id,
+                    status="warn",
+                    message=f"qlib 未覆盖期望交易日，先触发增量更新：{reason}",
+                    detail={"coverage_last": cov.isoformat() if cov else None},
                 )
-            await append_run_log(
-                job_id,
-                status="skipped",
-                message=reason[:4000],
-                detail={"reason": reason, "update": update_detail},
+                update_detail = await asyncio.to_thread(update_dataset_incremental)
+                fresh, reason, cov = await asyncio.to_thread(assert_qlib_fresh_for_prediction)
+                if not fresh:
+                    skip_body = (
+                        f"【明日预测清单】已跳过：{reason}\n"
+                        "已尝试自动增量更新仍失败；禁止用旧数据假装新预测。"
+                    )
+                    if update_detail:
+                        skip_body += (
+                            f"\n增量结果：ok={update_detail.get('ok')} "
+                            f"msg={update_detail.get('message') or ''}"
+                        )
+                    await append_run_log(
+                        job_id,
+                        status="skipped",
+                        message=reason[:4000],
+                        detail={"reason": reason, "update": update_detail},
+                    )
+                    prediction_run_note(ok=False, message=str(reason)[:500])
+                    return await publish_proactive(
+                        job_id=job_id,
+                        title="明日预测清单（已跳过）",
+                        body=skip_body,
+                        role_id="quant_researcher",
+                    )
+
+            await report_progress("计算截面得分", "计算截面得分", None)
+            result = await asyncio.to_thread(rank_by_composite)
+            table = format_prediction_table(result)
+            if result.get("skipped") or not result.get("ok"):
+                reason2 = result.get("reason") or "未知原因"
+                await append_run_log(
+                    job_id,
+                    status="skipped",
+                    message=reason2[:4000],
+                    detail=result,
+                )
+                prediction_run_note(ok=False, message=str(reason2)[:500])
+                return await publish_proactive(
+                    job_id=job_id,
+                    title="明日预测清单（已跳过）",
+                    body=f"【明日预测清单】已跳过：{reason2}\n禁止用旧数据假装新预测。",
+                    role_id="quant_researcher",
+                )
+
+            n_pred = int(result.get("top_n") or len(result.get("rows") or []) or 0)
+            await report_progress("生成预测", f"生成预测 {n_pred} 只", None)
+            saved = await persist_prediction_cards(result)
+            await report_progress("持久化完成", "持久化完成", force=True)
+            body = (
+                f"{table}\n\n"
+                f"已写入预测卡片 {saved.get('saved') or 0} 张；"
+                f"覆盖={result.get('coverage_last')}；"
+                f"universe={result.get('universe_size')}。"
             )
-            return await publish_proactive(
+            if update_detail and update_detail.get("ok"):
+                body += "\n（预测前已自动补齐一次 qlib 增量）"
+            pub = await publish_proactive(
                 job_id=job_id,
-                title="明日预测清单（已跳过）",
-                body=skip_body,
+                title="明日预测清单",
+                body=body,
                 role_id="quant_researcher",
             )
-
-    await report_progress("计算截面得分", "计算截面得分", None)
-    result = await asyncio.to_thread(rank_by_composite)
-    table = format_prediction_table(result)
-    if result.get("skipped") or not result.get("ok"):
-        reason2 = result.get("reason") or "未知原因"
-        await append_run_log(
-            job_id,
-            status="skipped",
-            message=reason2[:4000],
-            detail=result,
-        )
-        return await publish_proactive(
-            job_id=job_id,
-            title="明日预测清单（已跳过）",
-            body=f"【明日预测清单】已跳过：{reason2}\n禁止用旧数据假装新预测。",
-            role_id="quant_researcher",
-        )
-
-    n_pred = int(result.get("top_n") or len(result.get("rows") or []) or 0)
-    await report_progress("生成预测", f"生成预测 {n_pred} 只", None)
-    saved = await persist_prediction_cards(result)
-    await report_progress("持久化完成", "持久化完成", force=True)
-    body = (
-        f"{table}\n\n"
-        f"已写入预测卡片 {saved.get('saved') or 0} 张；"
-        f"覆盖={result.get('coverage_last')}；"
-        f"universe={result.get('universe_size')}。"
-    )
-    if update_detail and update_detail.get("ok"):
-        body += "\n（预测前已自动补齐一次 qlib 增量）"
-    pub = await publish_proactive(
-        job_id=job_id,
-        title="明日预测清单",
-        body=body,
-        role_id="quant_researcher",
-    )
-    return {**pub, **result, "cards": saved}
+            prediction_run_note(ok=True, message="ok")
+            return {**pub, **result, "cards": saved}
+    except PredictionRunConflict as exc:
+        msg = "手动生成进行中，调度跳过"
+        await append_run_log(job_id, status="skipped", message=msg)
+        return {"ok": True, "skipped": True, "reason": str(exc)}
 
 
 async def job_log_archive(job_id: str, **_kw: Any) -> dict[str, Any]:

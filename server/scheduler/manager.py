@@ -61,6 +61,25 @@ def get_scheduler() -> AsyncIOScheduler | None:
     return _scheduler
 
 
+async def _reconcile_stale_running_jobs() -> None:
+    """Clear last_status=running left by process restart or legacy bugs."""
+    from sqlalchemy import update
+
+    factory = get_session_factory()
+    async with factory() as db:
+        res = await db.execute(
+            update(ScheduledJob)
+            .where(ScheduledJob.last_status == "running")
+            .values(
+                last_status="error",
+                last_error="进程重启，上次执行中断（启动对账）",
+            )
+        )
+        await db.commit()
+        if res.rowcount:
+            logger.warning("startup reconcile: cleared %d stale running jobs", res.rowcount)
+
+
 async def start_scheduler(
     settings: Settings | None = None,
     *,
@@ -85,6 +104,7 @@ async def start_scheduler(
     # Start paused so missed jobs don't block FastAPI lifespan / health port bind
     sched.start(paused=True)
     _scheduler = sched
+    await _reconcile_stale_running_jobs()
     await ensure_builtins(settings)
     await reconcile_jobs(settings)
     if defer_resume:

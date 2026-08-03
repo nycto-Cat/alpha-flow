@@ -20,6 +20,12 @@ from server.research.composite import (
     preview_next_prediction_session,
     rank_by_composite,
 )
+from server.research.prediction_run import (
+    PredictionRunConflict,
+    prediction_run_guard,
+    prediction_run_note,
+    prediction_run_status,
+)
 from server.research.prediction_stats import latest_predictions, prediction_stats
 
 router = APIRouter(prefix="/api", tags=["research"])
@@ -375,30 +381,41 @@ class PredictionRunBody(BaseModel):
     date: str | None = None
 
 
+@router.get("/predictions/run-status")
+async def api_predictions_run_status() -> dict[str, Any]:
+    return prediction_run_status()
+
+
 @router.post("/predictions/run")
 async def api_predictions_run(body: PredictionRunBody | None = None) -> dict[str, Any]:
     """Manual trigger: composite score + persist cards (still respects qlib freshness)."""
     date_s = body.date if body else None
     try:
-        result = await asyncio.to_thread(rank_by_composite, date_s=date_s)
+        async with prediction_run_guard("manual"):
+            result = await asyncio.to_thread(rank_by_composite, date_s=date_s)
+            if result.get("skipped") or not result.get("ok"):
+                reason = str(result.get("reason") or "skipped")
+                prediction_run_note(ok=False, message=reason)
+                return {
+                    "ok": False,
+                    "skipped": True,
+                    "reason": result.get("reason"),
+                    "table": format_prediction_table(result),
+                    "result": result,
+                }
+            saved = await persist_prediction_cards(result)
+            prediction_run_note(ok=True, message="ok")
+            return {
+                "ok": True,
+                "skipped": False,
+                "table": format_prediction_table(result),
+                "cards": saved,
+                "result": result,
+            }
+    except PredictionRunConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"预测生成失败：{exc}") from exc
-    if result.get("skipped") or not result.get("ok"):
-        return {
-            "ok": False,
-            "skipped": True,
-            "reason": result.get("reason"),
-            "table": format_prediction_table(result),
-            "result": result,
-        }
-    saved = await persist_prediction_cards(result)
-    return {
-        "ok": True,
-        "skipped": False,
-        "table": format_prediction_table(result),
-        "cards": saved,
-        "result": result,
-    }
 
 # ---- Walk-forward prediction replay ----
 

@@ -1,7 +1,7 @@
 /**
  * Live forward prediction scoreboard (daily review + stats).
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import ReactECharts from "echarts-for-react";
 import { Badge, Button, Card, Table, TBody, TD, TH, THead, TR } from "../../components/ui";
@@ -18,13 +18,25 @@ type NextSessionPreview = {
   coverage_last?: string | null;
 };
 
+type PredictionRunStatus = {
+  running?: boolean;
+  trigger?: string | null;
+  last_ok?: boolean | null;
+  last_message?: string | null;
+  finished_at?: string | null;
+};
+
+const RUN_POLL_MS = 3000;
+
 function PredictionRunControls({
   running,
+  runTrigger,
   onRun,
   nextSession,
   loadingSession,
 }: {
   running: boolean;
+  runTrigger?: string | null;
   onRun: () => void;
   nextSession: NextSessionPreview | null;
   loadingSession: boolean;
@@ -33,6 +45,8 @@ function PredictionRunControls({
   const scoreDay = nextSession?.score_day;
   const targetDate = nextSession?.target_date;
   const disabled = running || loadingSession || !ready;
+  const runningLabel =
+    runTrigger === "scheduler" ? "生成中…（定时任务）" : "生成中…";
 
   return (
     <div className="flex flex-col items-end gap-1">
@@ -52,7 +66,7 @@ function PredictionRunControls({
         )
       ) : null}
       <Button variant="secondary" size="sm" disabled={disabled} onClick={onRun}>
-        {running ? "生成中…" : "立即生成 T+1"}
+        {running ? runningLabel : "立即生成 T+1"}
       </Button>
     </div>
   );
@@ -64,6 +78,9 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
   const [stats, setStats] = useState<any | null>(null);
   const [latest, setLatest] = useState<any | null>(null);
   const [running, setRunning] = useState(false);
+  const [runTrigger, setRunTrigger] = useState<string | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const pollToastPendingRef = useRef(false);
   const [sideFilter, setSideFilter] = useState<"all" | "long" | "short">("all");
   const [listPage, setListPage] = useState(1);
   const [listPageSize, setListPageSize] = useState(() => readStoredPageSize(20));
@@ -149,6 +166,80 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
       setLatest(l);
     });
   }, [listPage, listPageSize, sideFilter]);
+
+  const refreshAfterRun = useCallback(async () => {
+    await loadNextSession();
+    await loadDates();
+    if (subTab === "stats") {
+      await load();
+    } else if (selectedDate) {
+      await loadDaily(selectedDate);
+    }
+  }, [load, loadDaily, loadDates, loadNextSession, selectedDate, subTab]);
+
+  const fetchRunStatus = useCallback(async (): Promise<PredictionRunStatus> => {
+    const res = await fetch("/api/predictions/run-status");
+    if (!res.ok) throw new Error(await res.text());
+    return res.json() as Promise<PredictionRunStatus>;
+  }, []);
+
+  const applyRunStatus = useCallback(
+    async (opts?: { toastOnFinish?: boolean }) => {
+      const status = await fetchRunStatus();
+      setRunning(Boolean(status.running));
+      setRunTrigger(status.trigger || null);
+      if (!status.running && opts?.toastOnFinish && pollToastPendingRef.current) {
+        pollToastPendingRef.current = false;
+        if (status.last_ok === true) {
+          onError(null);
+          showToast("T+1 预测已生成", "ok");
+          await refreshAfterRun();
+        } else if (status.last_message) {
+          onError(status.last_message);
+          showToast(status.last_message, "err");
+          await refreshAfterRun();
+        }
+      }
+      return status;
+    },
+    [fetchRunStatus, onError, refreshAfterRun, showToast],
+  );
+
+  const stopRunPolling = useCallback(() => {
+    if (pollTimerRef.current != null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const startRunPolling = useCallback(() => {
+    pollToastPendingRef.current = true;
+    stopRunPolling();
+    const tick = () => {
+      void applyRunStatus({ toastOnFinish: true })
+        .then((status) => {
+          if (!status.running) {
+            stopRunPolling();
+          }
+        })
+        .catch(() => undefined);
+    };
+    void tick();
+    pollTimerRef.current = window.setInterval(tick, RUN_POLL_MS);
+  }, [applyRunStatus, stopRunPolling]);
+
+  useEffect(() => {
+    void applyRunStatus()
+      .then((status) => {
+        if (status.running) {
+          startRunPolling();
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      stopRunPolling();
+    };
+  }, [applyRunStatus, startRunPolling, stopRunPolling]);
 
   useEffect(() => {
     void loadDates().catch((e: Error) => onError(e.message));
@@ -276,6 +367,8 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
 
   const runNow = async () => {
     setRunning(true);
+    pollToastPendingRef.current = true;
+    let keepPolling = false;
     try {
       const res = await fetch("/api/predictions/run", {
         method: "POST",
@@ -293,7 +386,22 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
       try {
         data = raw ? (JSON.parse(raw) as typeof data) : {};
       } catch {
+        if (res.status === 409) {
+          showToast("正在生成中", "err");
+          keepPolling = true;
+          startRunPolling();
+          return;
+        }
+        keepPolling = true;
+        startRunPolling();
         throw new Error(raw.slice(0, 240) || `HTTP ${res.status}`);
+      }
+      if (res.status === 409) {
+        const detail = data.detail;
+        showToast(typeof detail === "string" ? detail : "正在生成中", "err");
+        keepPolling = true;
+        startRunPolling();
+        return;
       }
       if (!res.ok) {
         const detail = data.detail;
@@ -301,6 +409,7 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
           typeof detail === "string" ? detail : raw.slice(0, 240) || `HTTP ${res.status}`,
         );
       }
+      pollToastPendingRef.current = false;
       if (data.skipped) {
         onError(data.reason || "预测已跳过");
         showToast(data.reason || "预测已跳过", "err");
@@ -310,17 +419,27 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
         const td = data.result?.target_date || nextSession?.target_date || "—";
         showToast(`已生成 ${sd} → ${td} 的 T+1 预测`, "ok");
       }
-      await loadNextSession();
-      await loadDates();
-      if (subTab === "stats") {
-        await load();
-      } else if (selectedDate) {
-        await loadDaily(selectedDate);
-      }
+      await refreshAfterRun();
     } catch (e) {
-      onError(e instanceof Error ? e.message : String(e));
+      if (!keepPolling) {
+        keepPolling = true;
+        startRunPolling();
+      }
+      if (!(e instanceof Error && e.message.includes("正在生成"))) {
+        onError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setRunning(false);
+      if (!keepPolling) {
+        stopRunPolling();
+        try {
+          const status = await fetchRunStatus();
+          setRunning(Boolean(status.running));
+          setRunTrigger(status.trigger || null);
+        } catch {
+          setRunning(false);
+          setRunTrigger(null);
+        }
+      }
     }
   };
 
@@ -369,6 +488,7 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
             </div>
             <PredictionRunControls
               running={running}
+              runTrigger={runTrigger}
               onRun={() => void runNow()}
               nextSession={nextSession}
               loadingSession={loadingSession}
@@ -524,6 +644,7 @@ export function PredictionsScoreboard({ onError }: { onError: (e: string | null)
         </div>
         <PredictionRunControls
           running={running}
+          runTrigger={runTrigger}
           onRun={() => void runNow()}
           nextSession={nextSession}
           loadingSession={loadingSession}
