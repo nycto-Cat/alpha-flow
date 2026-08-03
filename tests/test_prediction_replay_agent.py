@@ -77,6 +77,9 @@ class AsOfFirewallTests(unittest.TestCase):
 
 
 class AgentReplayFallbackTests(unittest.TestCase):
+    async def _bad_llm_select(self, *_args, **_kwargs):
+        return None, "bad", {"parse_ok": False}
+
     def test_parse_failure_marks_fallback_without_mechanical_metrics(self) -> None:
         start = date(2026, 7, 23)
         end = date(2026, 7, 24)
@@ -103,7 +106,10 @@ class AgentReplayFallbackTests(unittest.TestCase):
             patch("server.research.prediction_replay_agent.load_cards_asof", return_value={}),
             patch("server.research.prediction_replay_agent.load_capital_flow_sum", return_value=None),
             patch("server.research.prediction_replay_agent.market_layer_asof", return_value={"regime": "bull"}),
-            patch("server.research.prediction_replay_agent._run_async", return_value=(None, "bad", {"parse_ok": False})),
+            patch(
+                "server.research.prediction_replay_agent.agent_llm_select",
+                side_effect=self._bad_llm_select,
+            ),
             patch("server.research.prediction_replay_agent.persist_agent_decision_row"),
             patch("server.research.prediction_replay_agent.persist_replay_result"),
             patch(
@@ -111,7 +117,13 @@ class AgentReplayFallbackTests(unittest.TestCase):
                 return_value=[start, end, date(2026, 7, 25)],
             ),
         ):
-            result = run_agent_replay(start=start, end=end, persist=False, top_n=1)
+            result = run_agent_replay(
+                start=start,
+                end=end,
+                persist=False,
+                top_n=1,
+                replay_mode="research",
+            )
 
         self.assertGreaterEqual(result["summary"].get("fallback_days", 0), 1)
         fb_rows = [r for r in result["daily"] if (r.get("meta") or {}).get("agent_fallback")]
