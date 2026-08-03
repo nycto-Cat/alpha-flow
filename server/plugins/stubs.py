@@ -22,54 +22,6 @@ def _stub_result(name: str, message: str, source: str) -> ToolResult:
     )
 
 
-class MarketSentimentPlugin(AlphaFlowPlugin):
-    spec = PluginSpec(
-        name="market_sentiment",
-        version="0.0.1",
-        category="news",
-        description="舆情热度/龙虎榜",
-        env_keys=[],
-        status="planned",
-    )
-
-    def tools(self) -> list[Tool]:
-        return [
-            Tool(
-                name="query_sentiment",
-                description="查询舆情热度（planned）。",
-                parameters={
-                    "type": "object",
-                    "properties": {"symbol": {"type": "string"}},
-                    "required": ["symbol"],
-                },
-            ),
-        ]
-
-    def handlers(self) -> dict[str, ToolHandler]:
-        def query_sentiment(symbol: str | None = None, **_kw: Any) -> ToolResult:
-            code, err = require_symbol(symbol, source="plugin.market_sentiment")
-            if err is not None:
-                return err
-            return _stub_result(
-                "query_sentiment",
-                f"market_sentiment planned：{code}",
-                "plugin.market_sentiment",
-            )
-
-        return {"query_sentiment": query_sentiment}
-
-    def healthcheck(self) -> bool:
-        return False
-
-    def freshness(self) -> FreshnessReport:
-        return FreshnessReport(
-            source="plugin.market_sentiment",
-            category="news",
-            status="down",
-            detail="planned",
-        )
-
-
 class ValuationPlugin(AlphaFlowPlugin):
     spec = PluginSpec(
         name="valuation",

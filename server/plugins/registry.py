@@ -14,9 +14,9 @@ from server.plugins.factor_toolkit import FactorToolkitPlugin
 from server.plugins.notifier import NotifierPlugin
 from server.plugins.qlib_bridge import QlibBridgePlugin
 from server.plugins.rss_news import RssNewsPlugin
+from server.plugins.sentiment_plugin import MarketSentimentPlugin
 from server.plugins.stubs import (
     BrokerGatewayPlugin,
-    MarketSentimentPlugin,
     PaperTradingPlugin,
     ValuationPlugin,
 )
