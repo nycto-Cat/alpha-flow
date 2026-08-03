@@ -87,9 +87,18 @@ def main() -> int:
                 browser.close()
                 _write_status("timeout", detail=_traceback_tail(exc))
                 return 1
+            try:
+                uin = page.evaluate("() => (window.wx && String(window.wx.uin)) || '0'")
+            except Exception:  # noqa: BLE001
+                uin = "0"
+            if uin in ("", "0"):
+                browser.close()
+                _write_status("error", detail="扫码后仍未获取登录态（uin=0），请重试")
+                return 1
             context.storage_state(path=str(SESSION_PATH))
             browser.close()
-        _write_status("success")
+        uin_suffix = uin[-4:] if len(uin) >= 4 else uin
+        _write_status("success", detail=f"uin 尾号 {uin_suffix}")
         return 0
     except Exception as exc:  # noqa: BLE001
         _write_status("error", detail=_traceback_tail(exc))

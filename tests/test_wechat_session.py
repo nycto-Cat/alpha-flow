@@ -23,38 +23,54 @@ def _session_payload(*, cookies: list[dict]) -> str:
 
 
 class SessionValidTests(unittest.TestCase):
-    def test_valid_mp_cookie_with_future_expiry(self) -> None:
+    def test_analytics_cookies_only_invalid(self) -> None:
         future = time.time() + 7 * 86400
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "wechat_session.json"
             path.write_text(
                 _session_payload(
-                    cookies=[{"domain": ".qq.com", "expires": future, "name": "sid"}]
+                    cookies=[
+                        {"domain": ".qq.com", "expires": future, "name": "pgv_pvi"},
+                        {"domain": ".qq.com", "expires": future, "name": "pgv_pvid"},
+                    ]
                 ),
                 encoding="utf-8",
             )
             with patch.object(browser_publisher, "SESSION_PATH", path):
-                self.assertTrue(browser_publisher.session_valid())
+                self.assertFalse(browser_publisher.session_valid())
 
-    def test_session_cookie_minus_one_counts_valid(self) -> None:
+    def test_valid_auth_cookie_with_future_expiry(self) -> None:
+        future = time.time() + 7 * 86400
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "wechat_session.json"
             path.write_text(
                 _session_payload(
-                    cookies=[{"domain": "mp.weixin.qq.com", "expires": -1, "name": "sid"}]
+                    cookies=[{"domain": ".qq.com", "expires": future, "name": "slave_sid"}]
                 ),
                 encoding="utf-8",
             )
             with patch.object(browser_publisher, "SESSION_PATH", path):
                 self.assertTrue(browser_publisher.session_valid())
 
-    def test_all_mp_cookies_expired(self) -> None:
+    def test_auth_cookie_session_type_counts_valid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "wechat_session.json"
+            path.write_text(
+                _session_payload(
+                    cookies=[{"domain": "mp.weixin.qq.com", "expires": -1, "name": "slave_sid"}]
+                ),
+                encoding="utf-8",
+            )
+            with patch.object(browser_publisher, "SESSION_PATH", path):
+                self.assertTrue(browser_publisher.session_valid())
+
+    def test_expired_auth_cookie_invalid(self) -> None:
         past = time.time() - 86400
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "wechat_session.json"
             path.write_text(
                 _session_payload(
-                    cookies=[{"domain": ".qq.com", "expires": past, "name": "sid"}]
+                    cookies=[{"domain": ".qq.com", "expires": past, "name": "slave_sid"}]
                 ),
                 encoding="utf-8",
             )

@@ -29,16 +29,26 @@ EDITOR_SELECTORS = (
 )
 SAVE_DRAFT_LABELS = ("保存为草稿", "保存草稿", "保存")
 
+MP_AUTH_COOKIES = frozenset({
+    "slave_sid",
+    "slave_user",
+    "bizuin",
+    "data_bizuin",
+    "data_ticket",
+    "appmsg_token",
+})
+
 
 def session_valid() -> bool:
-    """Parse storage_state; at least one mp.qq.com cookie unexpired (12h margin)."""
+    """存在至少一枚未过期的公众号【认证】cookie（统计 cookie 不算，留 12h 余量）。"""
     try:
         data = json.loads(SESSION_PATH.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001
         return False
     now = time.time()
     for ck in data.get("cookies") or []:
-        if "qq.com" not in str(ck.get("domain") or ""):
+        name = str(ck.get("name") or "")
+        if name not in MP_AUTH_COOKIES:
             continue
         exp_raw = ck.get("expires", -1)
         try:
@@ -140,6 +150,12 @@ async def _dump_page_html(page: Any, run_id: str) -> tuple[str, str | None]:
 async def _session_expired_on_page(page: Any) -> bool:
     url = (page.url or "").lower()
     if "login" in url:
+        return True
+    try:
+        uin = await page.evaluate("() => (window.wx && String(window.wx.uin)) || '0'")
+    except Exception:  # noqa: BLE001
+        uin = "0"
+    if uin in ("", "0"):
         return True
     try:
         indicators = page.get_by_text("扫码", exact=False).or_(
@@ -355,7 +371,7 @@ async def publish_via_browser(
                 return _fail(
                     run_id,
                     "session_expired",
-                    "登录态失效，请重新扫码",
+                    "登录态已被服务端吊销（uin=0 或跳转登录页），请到发布面板点「重新登录扫码」",
                     shots,
                     failed_stage="connect",
                 )

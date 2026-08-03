@@ -165,6 +165,16 @@ class SessionExpiredTests(unittest.IsolatedAsyncioTestCase):
         page.url = "https://mp.weixin.qq.com/cgi-bin/login"
         self.assertTrue(await _session_expired_on_page(page))
 
+    async def test_session_expired_when_uin_zero(self) -> None:
+        page = MagicMock()
+        page.url = "https://mp.weixin.qq.com/cgi-bin/appmsg"
+        page.evaluate = AsyncMock(return_value="0")
+        indicator = MagicMock()
+        indicator.count = AsyncMock(return_value=0)
+        indicator.or_ = MagicMock(return_value=indicator)
+        page.get_by_text = MagicMock(return_value=indicator)
+        self.assertTrue(await _session_expired_on_page(page))
+
     async def test_session_expired_when_qr_prompt_visible(self) -> None:
         indicator = MagicMock()
         indicator.count = AsyncMock(return_value=1)
