@@ -434,6 +434,13 @@ async def publish_via_browser(
 
     try:
         settings = get_settings()
+        headed = settings.wechat_browser_headed
+        logger.info(
+            "publish_via_browser start run_id=%s headed=%s draft_only=%s session_valid=true",
+            run_id,
+            headed,
+            draft_only,
+        )
         async with async_playwright() as p:
             browser = await launch_chromium(p, headed=settings.wechat_browser_headed)
             context = await new_stealth_context(browser, storage_state=str(SESSION_PATH))

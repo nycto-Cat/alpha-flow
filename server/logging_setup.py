@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from pathlib import Path
 
 from server.log_manage import (
@@ -121,6 +122,16 @@ def setup_logging(*, level: int = logging.INFO) -> Path:
         job_run_handler.setLevel(level)
         logging.getLogger().addHandler(job_run_handler)
         _HANDLERS["job_run"] = job_run_handler
+
+    # Mirror publish INFO+ to stdout so process_log (api.log) captures fingerprint lines.
+    publish_lg = logging.getLogger("server.publish")
+    publish_lg.setLevel(level)
+    if "publish_stdout" not in _HANDLERS:
+        stdout_handler = logging.StreamHandler(sys.stdout)
+        stdout_handler.setLevel(level)
+        stdout_handler.setFormatter(fmt)
+        publish_lg.addHandler(stdout_handler)
+        _HANDLERS["publish_stdout"] = stdout_handler
 
     logging.getLogger("alphaflow.scheduler").info(
         "logging ready → %s (%s)",
