@@ -61,8 +61,8 @@ def _fail(run_id: str, step: str, error: str, shots: list[str]) -> dict[str, Any
     return {"ok": False, "error": error, "shots": shots}
 
 
-async def _find_editor(page: Any) -> Any | None:
-    """Cross-frame editor discovery; returns ElementHandle or None."""
+async def _probe_editor_once(page: Any) -> Any | None:
+    """Single cross-frame editor probe (no waiting)."""
     try:
         frame = page.frame(name="ueditor_0") or next(
             (f for f in page.frames if "ueditor" in (f.name or "")),
@@ -86,6 +86,18 @@ async def _find_editor(page: Any) -> Any | None:
     return None
 
 
+async def _find_editor(page: Any, *, timeout_ms: int = 30_000) -> Any | None:
+    """Cross-frame editor discovery; poll until SPA renders or timeout."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    while True:
+        found = await _probe_editor_once(page)
+        if found is not None:
+            return found
+        if time.monotonic() >= deadline:
+            return None
+        await page.wait_for_timeout(1_000)
+
+
 async def _dom_outline(page: Any) -> str:
     """List frames and editor candidates for diagnostics."""
     lines = [f"url={page.url}", f"frames={len(page.frames)}"]
@@ -100,6 +112,22 @@ async def _dom_outline(page: Any) -> str:
             except Exception:  # noqa: BLE001
                 pass
     return "\n".join(lines)
+
+
+async def _dump_page_html(page: Any, run_id: str) -> tuple[str, str | None]:
+    """Return page HTML head (4000 chars) and optional full snapshot path."""
+    try:
+        full_html = await page.content()
+    except Exception:  # noqa: BLE001
+        return "<page.content() 失败>", None
+    snapshot_path = SHOT_DIR / f"{run_id}_editor_not_found.html"
+    try:
+        SHOT_DIR.mkdir(parents=True, exist_ok=True)
+        snapshot_path.write_text(full_html, encoding="utf-8")
+        return full_html[:4000], str(snapshot_path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("html snapshot write failed run=%s: %s", run_id, exc)
+        return full_html[:4000], None
 
 
 async def _session_expired_on_page(page: Any) -> bool:
@@ -306,7 +334,10 @@ async def publish_via_browser(
             context = await browser.new_context(storage_state=str(SESSION_PATH))
             page = await context.new_page()
             await page.goto(f"{MP_URL}cgi-bin/appmsg?t=media/appmsg_edit_v2&action=edit&isNew=1&type=10")
-            await page.wait_for_timeout(2000)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=15_000)
+            except Exception:  # noqa: BLE001
+                pass
 
             if await _session_expired_on_page(page):
                 shot = await _screenshot(page, run_id, "session_expired")
@@ -327,14 +358,17 @@ async def publish_via_browser(
             editor = await _find_editor(page)
             if editor is None:
                 outline = await _dom_outline(page)
+                body_html, html_path = await _dump_page_html(page, run_id)
                 shot = await _screenshot(page, run_id, "editor_not_found")
                 if shot:
                     shots.append(shot)
+                html_note = f"\n--- full html ---\n{html_path}" if html_path else ""
                 await browser.close()
                 return _fail(
                     run_id,
                     "find_editor",
-                    f"未找到正文编辑器（选择器需按 DOM 轮廓更新）：\n{outline}",
+                    "未找到正文编辑器（等待 30s 后仍无候选元素）："
+                    f"\n{outline}\n--- page html head ---\n{body_html}{html_note}",
                     shots,
                 )
 
