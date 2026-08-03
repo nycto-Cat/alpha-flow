@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator
 
+from server.core.freshness_policy import format_cn_datetime
+
 _PRED_RUN_LOCK = asyncio.Lock()
 _PRED_RUN_STATE: dict[str, Any] = {
     "running": False,
@@ -27,8 +29,16 @@ def prediction_run_status() -> dict[str, Any]:
     for k in ("started_at", "finished_at"):
         val = s.get(k)
         if isinstance(val, datetime):
-            s[k] = val.isoformat()
+            s[k] = format_cn_datetime(val)
     return s
+
+
+def _trigger_label(trigger: str | None) -> str:
+    if trigger == "manual":
+        return "手动"
+    if trigger == "scheduler":
+        return "定时任务"
+    return str(trigger or "—")
 
 
 def prediction_run_note(*, ok: bool | None = None, message: str | None = None) -> None:
@@ -42,9 +52,9 @@ def prediction_run_note(*, ok: bool | None = None, message: str | None = None) -
 async def prediction_run_guard(trigger: str) -> AsyncIterator[None]:
     if _PRED_RUN_LOCK.locked():
         started = _PRED_RUN_STATE.get("started_at")
-        started_s = started.isoformat() if isinstance(started, datetime) else started
+        started_cn = format_cn_datetime(started) if isinstance(started, datetime) else str(started or "—")
         raise PredictionRunConflict(
-            f"T+1 预测正在生成中（{_PRED_RUN_STATE.get('trigger')} 于 {started_s} 触发）"
+            f"T+1 预测正在生成中（{_trigger_label(_PRED_RUN_STATE.get('trigger'))} 于 {started_cn} 触发）"
         )
     async with _PRED_RUN_LOCK:
         _PRED_RUN_STATE.update(

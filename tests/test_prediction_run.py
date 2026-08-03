@@ -41,12 +41,14 @@ class PredictionRunGuardTests(unittest.TestCase):
         async def _run() -> None:
             async with prediction_run_guard("manual"):
                 status = prediction_run_status()
-                self.assertIsInstance(status["started_at"], str)
+                self.assertIn("2026", status["started_at"])
+                self.assertNotIn("+00:00", status["started_at"])
 
         asyncio.run(_run())
         status = prediction_run_status()
         self.assertFalse(status["running"])
         self.assertIsInstance(status.get("finished_at"), str)
+        self.assertNotIn("+00:00", status.get("finished_at") or "")
 
 
 if __name__ == "__main__":
