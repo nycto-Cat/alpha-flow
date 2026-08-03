@@ -14,9 +14,12 @@ from server.publish.browser_publisher import (
     _dump_page_html,
     _fail,
     _find_editor,
+    _log_publish_fingerprint,
     _probe_editor_once,
     _session_expired_on_page,
+    new_stealth_context,
     paste_content_landed,
+    publish_launch_args,
     _paste_landed,
 )
 
@@ -157,6 +160,54 @@ class DomOutlineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("frames=1", outline)
         self.assertIn("frame name='ueditor_0'", outline)
         self.assertIn("[contenteditable] × 2", outline)
+
+
+class StealthLaunchTests(unittest.TestCase):
+    def test_headless_launch_args(self) -> None:
+        headless, args = publish_launch_args(headed=False)
+        self.assertTrue(headless)
+        self.assertIn("--disable-blink-features=AutomationControlled", args)
+        self.assertNotIn("--window-position=-2400,0", args)
+
+    def test_headed_offscreen_launch_args(self) -> None:
+        headless, args = publish_launch_args(headed=True)
+        self.assertFalse(headless)
+        self.assertIn("--window-position=-2400,0", args)
+
+
+class StealthContextTests(unittest.IsolatedAsyncioTestCase):
+    async def test_new_stealth_context_applies_init_script(self) -> None:
+        browser = MagicMock()
+        context = MagicMock()
+        context.add_init_script = AsyncMock()
+        browser.new_context = AsyncMock(return_value=context)
+
+        ctx = await new_stealth_context(browser, storage_state="/tmp/session.json")
+
+        self.assertIs(ctx, context)
+        browser.new_context.assert_awaited_once()
+        kwargs = browser.new_context.await_args.kwargs
+        self.assertEqual(kwargs.get("locale"), "zh-CN")
+        self.assertEqual(kwargs.get("storage_state"), "/tmp/session.json")
+        context.add_init_script.assert_awaited_once()
+
+
+class FingerprintLogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_log_publish_fingerprint(self) -> None:
+        page = MagicMock()
+        page.evaluate = AsyncMock(
+            side_effect=[
+                "Mozilla/5.0 Chrome/126.0.0.0 Safari/537.36",
+                "undefined",
+            ]
+        )
+        with self.assertLogs("server.publish.browser_publisher", level="INFO") as captured:
+            await _log_publish_fingerprint(page, "1234567890")
+        joined = "\n".join(captured.output)
+        self.assertIn("publish browser fingerprint", joined)
+        self.assertNotIn("HeadlessChrome", joined)
+        self.assertIn("undefined", joined)
+        self.assertIn("7890", joined)
 
 
 class SessionExpiredTests(unittest.IsolatedAsyncioTestCase):

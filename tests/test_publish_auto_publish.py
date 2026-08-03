@@ -100,6 +100,7 @@ class BrowserDraftOnlyTests(unittest.IsolatedAsyncioTestCase):
         page.locator = MagicMock(return_value=make_locator(with_first=True))
         page.frames = []
         page.frame = MagicMock(return_value=None)
+        page.evaluate = AsyncMock(return_value="1234567890")
 
         editor = MagicMock()
         editor.click = AsyncMock()
@@ -109,6 +110,7 @@ class BrowserDraftOnlyTests(unittest.IsolatedAsyncioTestCase):
         browser = MagicMock()
         context = MagicMock()
         context.new_page = AsyncMock(return_value=page)
+        context.add_init_script = AsyncMock()
         context.close = AsyncMock()
         browser.new_context = AsyncMock(return_value=context)
         browser.close = AsyncMock()
@@ -123,6 +125,9 @@ class BrowserDraftOnlyTests(unittest.IsolatedAsyncioTestCase):
             "playwright.async_api.async_playwright",
             return_value=playwright_cm,
             create=True,
+        ), patch(
+            "server.config.get_settings",
+            return_value=MagicMock(wechat_browser_headed=False),
         ), patch.object(
             browser_publisher,
             "_session_expired_on_page",

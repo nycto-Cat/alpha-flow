@@ -38,6 +38,64 @@ MP_AUTH_COOKIES = frozenset({
     "appmsg_token",
 })
 
+CHROME_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/126.0.0.0 Safari/537.36"
+)
+
+ANTI_DETECT_LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
+
+HEADED_OFFSCREEN_ARGS = [
+    "--disable-blink-features=AutomationControlled",
+    "--window-position=-2400,0",
+]
+
+ANTI_DETECT_INIT_SCRIPT = """
+Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+Object.defineProperty(navigator, 'languages', { get: () => ['zh-CN', 'zh'] });
+Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3] });
+window.chrome = window.chrome || { runtime: {} };
+"""
+
+STEALTH_CONTEXT_OPTIONS: dict[str, Any] = {
+    "user_agent": CHROME_UA,
+    "locale": "zh-CN",
+    "viewport": {"width": 1920, "height": 1080},
+}
+
+
+def publish_launch_args(*, headed: bool) -> tuple[bool, list[str]]:
+    """Return (headless, chromium args) for publish/login browsers."""
+    if headed:
+        return False, list(HEADED_OFFSCREEN_ARGS)
+    return True, list(ANTI_DETECT_LAUNCH_ARGS)
+
+
+async def launch_chromium(playwright: Any, *, headed: bool) -> Any:
+    """Launch Chromium with anti-automation flags; prefer full channel when available."""
+    headless, args = publish_launch_args(headed=headed)
+    try:
+        return await playwright.chromium.launch(
+            headless=headless,
+            channel="chromium",
+            args=args,
+        )
+    except Exception:  # noqa: BLE001
+        return await playwright.chromium.launch(
+            headless=headless,
+            args=args,
+        )
+
+
+async def new_stealth_context(browser: Any, *, storage_state: str | None = None) -> Any:
+    kwargs = dict(STEALTH_CONTEXT_OPTIONS)
+    if storage_state:
+        kwargs["storage_state"] = storage_state
+    context = await browser.new_context(**kwargs)
+    await context.add_init_script(ANTI_DETECT_INIT_SCRIPT)
+    return context
+
 
 def session_valid() -> bool:
     """存在至少一枚未过期的公众号【认证】cookie（统计 cookie 不算，留 12h 余量）。"""
@@ -147,14 +205,34 @@ async def _dump_page_html(page: Any, run_id: str) -> tuple[str, str | None]:
         return full_html[:4000], None
 
 
-async def _session_expired_on_page(page: Any) -> bool:
+async def _read_page_uin(page: Any) -> str:
+    try:
+        return await page.evaluate("() => (window.wx && String(window.wx.uin)) || '0'")
+    except Exception:  # noqa: BLE001
+        return "0"
+
+
+async def _log_publish_fingerprint(page: Any, uin: str) -> None:
+    try:
+        ua = await page.evaluate("() => navigator.userAgent")
+        webdriver = await page.evaluate("() => String(navigator.webdriver)")
+    except Exception:  # noqa: BLE001
+        ua, webdriver = "?", "?"
+    uin_disp = uin[-4:] if uin not in ("", "0") else uin
+    logger.info(
+        "publish browser fingerprint: ua=%s webdriver=%s uin=%s",
+        ua,
+        webdriver,
+        uin_disp,
+    )
+
+
+async def _session_expired_on_page(page: Any, *, uin: str | None = None) -> bool:
     url = (page.url or "").lower()
     if "login" in url:
         return True
-    try:
-        uin = await page.evaluate("() => (window.wx && String(window.wx.uin)) || '0'")
-    except Exception:  # noqa: BLE001
-        uin = "0"
+    if uin is None:
+        uin = await _read_page_uin(page)
     if uin in ("", "0"):
         return True
     try:
@@ -349,13 +427,16 @@ async def publish_via_browser(
         )
     try:
         from playwright.async_api import async_playwright
+
+        from server.config import get_settings
     except ImportError:
         return _fail(run_id, "playwright_missing", "未安装 playwright", shots)
 
     try:
+        settings = get_settings()
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
-            context = await browser.new_context(storage_state=str(SESSION_PATH))
+            browser = await launch_chromium(p, headed=settings.wechat_browser_headed)
+            context = await new_stealth_context(browser, storage_state=str(SESSION_PATH))
             page = await context.new_page()
             await page.goto(f"{MP_URL}cgi-bin/appmsg?t=media/appmsg_edit_v2&action=edit&isNew=1&type=10")
             try:
@@ -363,7 +444,9 @@ async def publish_via_browser(
             except Exception:  # noqa: BLE001
                 pass
 
-            if await _session_expired_on_page(page):
+            uin = await _read_page_uin(page)
+            await _log_publish_fingerprint(page, uin)
+            if await _session_expired_on_page(page, uin=uin):
                 shot = await _screenshot(page, run_id, "session_expired")
                 if shot:
                     shots.append(shot)

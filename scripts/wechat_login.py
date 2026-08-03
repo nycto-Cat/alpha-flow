@@ -17,7 +17,14 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from server.publish.browser_publisher import MP_URL, SESSION_PATH  # noqa: E402
+from server.publish.browser_publisher import (  # noqa: E402
+    ANTI_DETECT_INIT_SCRIPT,
+    ANTI_DETECT_LAUNCH_ARGS,
+    CHROME_UA,
+    MP_URL,
+    SESSION_PATH,
+    STEALTH_CONTEXT_OPTIONS,
+)
 from server.publish.wechat_login import LOGIN_STATUS_PATH  # noqa: E402
 
 WAIT_TIMEOUT_MS = 300_000
@@ -77,8 +84,12 @@ def main() -> int:
 
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=False)
-            context = browser.new_context()
+            browser = playwright.chromium.launch(
+                headless=False,
+                args=ANTI_DETECT_LAUNCH_ARGS,
+            )
+            context = browser.new_context(**STEALTH_CONTEXT_OPTIONS)
+            context.add_init_script(ANTI_DETECT_INIT_SCRIPT)
             page = context.new_page()
             page.goto(MP_URL)
             try:
