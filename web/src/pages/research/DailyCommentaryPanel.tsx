@@ -82,6 +82,21 @@ function parseValidationErrors(error: string | null | undefined): string[] {
     .filter(Boolean);
 }
 
+function SessionIndicator({ valid }: { valid: boolean | null }) {
+  if (valid === null) {
+    return <span className="text-[12px] text-muted">登录态 …</span>;
+  }
+  return (
+    <span className="flex items-center gap-1.5 text-[12px] text-ink">
+      <span
+        className={["inline-block h-2 w-2 rounded-full", valid ? "bg-fresh" : "bg-up"].join(" ")}
+        aria-hidden
+      />
+      {valid ? "有效" : "已失效"}
+    </span>
+  );
+}
+
 export function DailyCommentaryPanel() {
   const [runs, setRuns] = useState<PublishRun[]>([]);
   const [total, setTotal] = useState(0);
@@ -98,7 +113,15 @@ export function DailyCommentaryPanel() {
   const [loginPolling, setLoginPolling] = useState(false);
   const [loginState, setLoginState] = useState<LoginPollState>("idle");
   const [loginDetail, setLoginDetail] = useState<string | null>(null);
+  const [sessionValid, setSessionValid] = useState<boolean | null>(null);
   const loginPollStartedRef = useRef<number | null>(null);
+
+  const loadSessionStatus = useCallback(async () => {
+    const res = await fetch("/api/publish/wechat-login/status");
+    if (!res.ok) return;
+    const data = (await res.json()) as { session_valid?: boolean };
+    setSessionValid(Boolean(data.session_valid));
+  }, []);
 
   const loadConfig = useCallback(async () => {
     const res = await fetch("/api/publish/config");
@@ -123,7 +146,8 @@ export function DailyCommentaryPanel() {
 
   useEffect(() => {
     void loadConfig();
-  }, [loadConfig]);
+    void loadSessionStatus();
+  }, [loadConfig, loadSessionStatus]);
 
   useEffect(() => {
     void loadRuns();
@@ -141,14 +165,17 @@ export function DailyCommentaryPanel() {
         const data = (await res.json()) as {
           state?: LoginPollState;
           detail?: string;
+          session_valid?: boolean;
         };
         const state = (data.state || "idle") as LoginPollState;
         setLoginState(state);
         setLoginDetail(data.detail || null);
+        setSessionValid(Boolean(data.session_valid));
 
         if (state === "success") {
           setLoginPolling(false);
           await loadConfig();
+          await loadSessionStatus();
           return;
         }
         if (state === "timeout" || state === "error") {
@@ -173,7 +200,7 @@ export function DailyCommentaryPanel() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [loginPolling, loadConfig]);
+  }, [loginPolling, loadConfig, loadSessionStatus]);
 
   const confirmOverwriteIfToday = (): boolean => {
     const today = new Date().toISOString().slice(0, 10);
@@ -290,11 +317,8 @@ export function DailyCommentaryPanel() {
       return (
         <Banner tone="warn">
           <span>
-            公众号凭证未配置或浏览器未登录。请在 .env 填写 WECHAT_APPID/SECRET（认证号 API），或点击「重新登录扫码」（浏览器模式）。
+            公众号凭证未配置或浏览器未登录。请在 .env 填写 WECHAT_APPID/SECRET（认证号 API），或使用下方「重新登录扫码」（浏览器模式）。
           </span>
-          <Button size="sm" variant="ghost" onClick={() => void wechatLogin()} disabled={busy || loginPolling}>
-            {loginPolling ? "等待扫码…" : "重新登录扫码"}
-          </Button>
         </Banner>
       );
     }
@@ -304,10 +328,7 @@ export function DailyCommentaryPanel() {
     ) {
       return (
         <Banner tone="warn">
-          <span>浏览器登录态失效，请重新扫码。</span>
-          <Button size="sm" variant="ghost" onClick={() => void wechatLogin()} disabled={busy || loginPolling}>
-            {loginPolling ? "等待扫码…" : "重新登录扫码"}
-          </Button>
+          <span>浏览器登录态失效，请使用下方「重新登录扫码」。</span>
         </Banner>
       );
     }
@@ -337,7 +358,7 @@ export function DailyCommentaryPanel() {
         </Banner>
       ) : null}
       {loginState === "timeout" || loginState === "error" ? (
-        <Banner tone="down">
+        <Banner tone="up">
           <span>{loginDetail || (loginState === "timeout" ? "扫码超时" : "扫码失败")}</span>
         </Banner>
       ) : null}
@@ -370,7 +391,16 @@ export function DailyCommentaryPanel() {
               {config?.browser_session_valid ? "已登录" : "未登录"}
             </p>
           </div>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <SessionIndicator valid={sessionValid} />
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => void wechatLogin()}
+              disabled={busy || loginPolling}
+            >
+              {loginPolling ? "等待扫码…" : "重新登录扫码"}
+            </Button>
             <Button onClick={() => void runNow()} disabled={busy || loading}>
               生成今日股评
             </Button>

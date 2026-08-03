@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import sys
 import time
@@ -12,6 +13,8 @@ from typing import Any
 
 from server.config import ROOT_DIR
 from server.publish.browser_publisher import session_valid
+
+logger = logging.getLogger(__name__)
 
 LOGIN_STATUS_PATH = ROOT_DIR / "data" / "wechat_login.status.json"
 LOGIN_LOG_PATH = ROOT_DIR / "data" / "logs" / "wechat_login.log"
@@ -90,8 +93,9 @@ def start_login_subprocess() -> dict[str, Any]:
         popen_kwargs["start_new_session"] = True
         popen_kwargs["close_fds"] = True
 
-    subprocess.Popen([sys.executable, str(LOGIN_SCRIPT)], **popen_kwargs)
-    return {"ok": True, "started": True}
+    proc = subprocess.Popen([sys.executable, str(LOGIN_SCRIPT)], **popen_kwargs)
+    logger.info("wechat login subprocess started pid=%s", proc.pid)
+    return {"ok": True, "started": True, "pid": proc.pid}
 
 
 def login_status_payload(*, now: float | None = None) -> dict[str, Any]:
