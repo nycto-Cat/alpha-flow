@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,33 +18,27 @@ MP_URL = "https://mp.weixin.qq.com/"
 
 PASTE_PROBE = "AI 生成"
 PASTE_MIN_LEN = 200
+SESSION_EXPIRY_MARGIN_S = 12 * 3600
 
 
 def session_valid() -> bool:
-    return SESSION_PATH.exists() and SESSION_PATH.stat().st_size > 100
-
-
-async def save_login_session(*, timeout_ms: int = 300_000) -> dict[str, Any]:
-    """Open headed browser for QR login; persist storage_state."""
+    """Parse storage_state; at least one mp.qq.com cookie unexpired (12h margin)."""
     try:
-        from playwright.async_api import async_playwright
-    except ImportError as exc:
-        return {"ok": False, "error": "未安装 playwright，请运行 uv run playwright install chromium"}
-
-    SESSION_PATH.parent.mkdir(parents=True, exist_ok=True)
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=False)
-        context = await browser.new_context()
-        page = await context.new_page()
-        await page.goto(MP_URL)
+        data = json.loads(SESSION_PATH.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return False
+    now = time.time()
+    for ck in data.get("cookies") or []:
+        if "qq.com" not in str(ck.get("domain") or ""):
+            continue
+        exp_raw = ck.get("expires", -1)
         try:
-            await page.wait_for_url("**/cgi-bin/home**", timeout=timeout_ms)
-        except Exception:  # noqa: BLE001
-            await browser.close()
-            return {"ok": False, "error": "扫码登录超时，请重试"}
-        await context.storage_state(path=str(SESSION_PATH))
-        await browser.close()
-    return {"ok": True, "path": str(SESSION_PATH)}
+            exp = float(exp_raw if exp_raw is not None else -1)
+        except (TypeError, ValueError):
+            continue
+        if exp == -1 or exp > now + SESSION_EXPIRY_MARGIN_S:
+            return True
+    return False
 
 
 async def _screenshot(page: Any, run_id: str, step: str) -> str | None:

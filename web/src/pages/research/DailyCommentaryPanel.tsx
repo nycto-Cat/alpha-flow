@@ -1,7 +1,7 @@
 /**
  * Daily AI stock commentary publish panel (WeChat dual-channel).
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Banner, Button, Card, Drawer, Table, TBody, TD, TH, THead, TR } from "../../components/ui";
 import { Pagination, readStoredPageSize } from "../../components/Pagination";
 import { formatCnDateTime } from "../../lib/dataAsOf";
@@ -32,6 +32,11 @@ type ConfigStatus = {
   auto_publish: boolean;
   auto_publish_source: "web" | "env" | "default" | "override";
 };
+
+type LoginPollState = "idle" | "pending" | "success" | "timeout" | "error";
+
+const LOGIN_POLL_MS = 2000;
+const LOGIN_POLL_MAX_MS = 300_000;
 
 function sourceLabel(source: ConfigStatus["auto_publish_source"] | undefined): string {
   switch (source) {
@@ -90,6 +95,10 @@ export function DailyCommentaryPanel() {
   const [shots, setShots] = useState<{ name: string; url: string }[]>([]);
   const [busy, setBusy] = useState(false);
   const [savingToggle, setSavingToggle] = useState(false);
+  const [loginPolling, setLoginPolling] = useState(false);
+  const [loginState, setLoginState] = useState<LoginPollState>("idle");
+  const [loginDetail, setLoginDetail] = useState<string | null>(null);
+  const loginPollStartedRef = useRef<number | null>(null);
 
   const loadConfig = useCallback(async () => {
     const res = await fetch("/api/publish/config");
@@ -119,6 +128,52 @@ export function DailyCommentaryPanel() {
   useEffect(() => {
     void loadRuns();
   }, [loadRuns]);
+
+  useEffect(() => {
+    if (!loginPolling) return;
+
+    let cancelled = false;
+
+    const poll = async () => {
+      try {
+        const res = await fetch("/api/publish/wechat-login/status");
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {
+          state?: LoginPollState;
+          detail?: string;
+        };
+        const state = (data.state || "idle") as LoginPollState;
+        setLoginState(state);
+        setLoginDetail(data.detail || null);
+
+        if (state === "success") {
+          setLoginPolling(false);
+          await loadConfig();
+          return;
+        }
+        if (state === "timeout" || state === "error") {
+          setLoginPolling(false);
+          return;
+        }
+
+        const started = loginPollStartedRef.current;
+        if (started != null && Date.now() - started >= LOGIN_POLL_MAX_MS) {
+          setLoginPolling(false);
+          setLoginState("timeout");
+          setLoginDetail("轮询超时（5 分钟），请重试");
+        }
+      } catch {
+        /* keep polling until timeout */
+      }
+    };
+
+    void poll();
+    const timer = window.setInterval(() => void poll(), LOGIN_POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [loginPolling, loadConfig]);
 
   const confirmOverwriteIfToday = (): boolean => {
     const today = new Date().toISOString().slice(0, 10);
@@ -211,13 +266,18 @@ export function DailyCommentaryPanel() {
 
   const wechatLogin = async () => {
     setBusy(true);
+    setError(null);
+    setLoginDetail(null);
+    setLoginState("idle");
     try {
-      const res = await fetch("/api/publish/wechat-login", { method: "POST" });
+      const res = await fetch("/api/publish/wechat-login/start", { method: "POST" });
       const data = await res.json();
-      if (!data.ok) throw new Error(data.error || "登录失败");
-      await loadConfig();
+      if (!data.ok) throw new Error(data.error || "启动扫码失败");
+      loginPollStartedRef.current = Date.now();
+      setLoginPolling(true);
+      setLoginState("pending");
     } catch (e) {
-      setError(e instanceof Error ? e.message : "登录失败");
+      setError(e instanceof Error ? e.message : "启动扫码失败");
     } finally {
       setBusy(false);
     }
@@ -232,8 +292,8 @@ export function DailyCommentaryPanel() {
           <span>
             公众号凭证未配置或浏览器未登录。请在 .env 填写 WECHAT_APPID/SECRET（认证号 API），或点击「重新登录扫码」（浏览器模式）。
           </span>
-          <Button size="sm" variant="ghost" onClick={() => void wechatLogin()} disabled={busy}>
-            重新登录扫码
+          <Button size="sm" variant="ghost" onClick={() => void wechatLogin()} disabled={busy || loginPolling}>
+            {loginPolling ? "等待扫码…" : "重新登录扫码"}
           </Button>
         </Banner>
       );
@@ -245,8 +305,8 @@ export function DailyCommentaryPanel() {
       return (
         <Banner tone="warn">
           <span>浏览器登录态失效，请重新扫码。</span>
-          <Button size="sm" variant="ghost" onClick={() => void wechatLogin()} disabled={busy}>
-            重新登录扫码
+          <Button size="sm" variant="ghost" onClick={() => void wechatLogin()} disabled={busy || loginPolling}>
+            {loginPolling ? "等待扫码…" : "重新登录扫码"}
           </Button>
         </Banner>
       );
@@ -266,6 +326,21 @@ export function DailyCommentaryPanel() {
   return (
     <div className="flex flex-col gap-4">
       {configBanner()}
+      {loginPolling ? (
+        <Banner tone="warn">
+          <span>请在弹出的浏览器窗口中扫码登录公众号</span>
+        </Banner>
+      ) : null}
+      {loginState === "success" ? (
+        <Banner tone="fresh">
+          <span>登录成功，浏览器会话已更新</span>
+        </Banner>
+      ) : null}
+      {loginState === "timeout" || loginState === "error" ? (
+        <Banner tone="down">
+          <span>{loginDetail || (loginState === "timeout" ? "扫码超时" : "扫码失败")}</span>
+        </Banner>
+      ) : null}
       {error ? (
         <Banner tone="warn">
           <span>{error}</span>

@@ -82,7 +82,7 @@ class AgentReplayFallbackTests(unittest.TestCase):
         end = date(2026, 7, 24)
 
         with (
-            patch("server.research.prediction_replay_agent.load_factors_asof", return_value=[{"id": "f1", "name": "A", "formula": "$close", "universe": "CSI300", "family": "other", "created_at": "2020-01-01"}]),
+            patch("server.research.prediction_replay_agent.load_factor_pool", return_value=[{"id": "f1", "name": "A", "formula": "$close", "universe": "CSI300", "family": "other", "created_at": "2020-01-01"}]),
             patch("server.research.prediction_replay_agent.preload_factor_panels", return_value=({"f1": {"2026-07-23": {"600519": 1.0}, "2026-07-24": {"600519": 1.1}}}, {})),
             patch(
                 "server.research.prediction_replay_agent.preload_close_panel",

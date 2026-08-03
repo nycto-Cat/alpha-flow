@@ -623,6 +623,10 @@ def cmd_dev(_args: argparse.Namespace) -> int:
             "--port",
             str(settings.port),
             "--reload",
+            "--reload-dir",
+            "server",
+            "--reload-exclude",
+            "data/*",
         ],
         cwd=str(ROOT),
     )

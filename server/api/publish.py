@@ -14,6 +14,7 @@ from server.config import get_settings
 from server.publish import browser_publisher, commentary, store
 from server.publish.browser_publisher import SHOT_DIR
 from server.publish.settings import get_publish_config, save_auto_publish
+from server.publish.wechat_login import login_status_payload, start_login_subprocess
 
 router = APIRouter(prefix="/api/publish", tags=["publish"])
 
@@ -103,9 +104,14 @@ async def api_config_status() -> dict[str, Any]:
     return await api_publish_config()
 
 
-@router.post("/wechat-login")
-async def api_wechat_login() -> dict[str, Any]:
-    return await browser_publisher.save_login_session()
+@router.post("/wechat-login/start")
+async def api_wechat_login_start() -> dict[str, Any]:
+    return start_login_subprocess()
+
+
+@router.get("/wechat-login/status")
+async def api_wechat_login_status() -> dict[str, Any]:
+    return login_status_payload()
 
 
 @router.get("/runs/{run_id}/shots")

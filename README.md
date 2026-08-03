@@ -189,7 +189,7 @@ uv run alphaflow status
 uv run alphaflow logs -f api
 uv run alphaflow stop
 uv run alphaflow restart
-uv run alphaflow dev          # 前台开发模式
+uv run alphaflow dev          # 前台开发模式（API 仅 --reload-dir server，data/ 写入不触发重启）
 ```
 
 > Windows 推荐全程使用 `uv run --no-sync …`，避免同步锁干扰。
