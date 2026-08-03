@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
+from server.publish.stages import STAGE_KEYS, default_stages, resolve_stages
 from server.storage.db import get_session_factory
 from server.storage.models import PublishRun
 
@@ -56,6 +57,7 @@ async def create_run(pub_date: date, *, overwrite: bool = False) -> PublishRun:
             id=uuid4().hex,
             pub_date=pub_date,
             status="pending",
+            stages=default_stages(),
             created_at=_now(),
             updated_at=_now(),
         )
@@ -78,6 +80,22 @@ async def update_run(run_id: str, **fields: Any) -> PublishRun | None:
         await db.commit()
         await db.refresh(row)
         return row
+
+
+async def set_stage(
+    run_id: str,
+    name: str,
+    state: str,
+    detail: str | None = None,
+) -> PublishRun | None:
+    if name not in STAGE_KEYS:
+        return None
+    row = await get_run(run_id)
+    if row is None:
+        return None
+    stages = dict(resolve_stages(row))
+    stages[name] = {"state": state, "detail": detail or ""}
+    return await update_run(run_id, stages=stages)
 
 
 async def list_runs(*, page: int = 1, page_size: int = 20) -> dict[str, Any]:
@@ -113,6 +131,7 @@ def _brief(row: PublishRun) -> dict[str, Any]:
         "draft_id": row.draft_id,
         "publish_id": row.publish_id,
         "error": row.error,
+        "stages": resolve_stages(row),
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
     }

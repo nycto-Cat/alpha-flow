@@ -1085,6 +1085,7 @@ class PublishRun(Base):
     draft_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     publish_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    stages: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

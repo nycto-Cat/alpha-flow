@@ -16,6 +16,48 @@ def resolve_publish_mode(mode: str) -> str:
     return "auto"
 
 
+async def check_connect(
+    *,
+    mode: str,
+    appid: str,
+    secret: str,
+) -> dict[str, Any]:
+    """Verify WeChat channel connectivity before draft/publish."""
+    resolved = resolve_publish_mode(mode)
+
+    if resolved == "browser":
+        if browser_publisher.session_valid():
+            return {"ok": True, "publish_mode": "browser"}
+        return {"ok": False, "error": "登录态失效，请重新扫码"}
+
+    if resolved == "api":
+        if not appid or not secret:
+            return {
+                "ok": False,
+                "error": "未配置 WECHAT_APPID / WECHAT_APPSECRET，请在 .env 填写或改用 browser 模式",
+            }
+        try:
+            await wechat_mp.get_access_token()
+            return {"ok": True, "publish_mode": "api"}
+        except wechat_mp.WeChatMpError as exc:
+            return {"ok": False, "error": str(exc), "errcode": exc.errcode}
+
+    if appid and secret:
+        try:
+            await wechat_mp.get_access_token()
+            return {"ok": True, "publish_mode": "api"}
+        except wechat_mp.WeChatMpError as exc:
+            if wechat_mp.should_fallback_to_browser(exc.errcode):
+                if browser_publisher.session_valid():
+                    return {"ok": True, "publish_mode": "browser"}
+                return {"ok": False, "error": "登录态失效，请重新扫码"}
+            return {"ok": False, "error": str(exc), "errcode": exc.errcode}
+
+    if browser_publisher.session_valid():
+        return {"ok": True, "publish_mode": "browser"}
+    return {"ok": False, "error": "登录态失效，请重新扫码"}
+
+
 async def publish_via_api(
     *,
     title: str,
@@ -45,6 +87,7 @@ async def publish_via_api(
     if int(status.get("publish_status", 0)) != 0:
         return {
             "ok": False,
+            "failed_stage": "publish",
             "error": f"发布轮询未成功：{status}",
             "draft_id": draft_id,
             "publish_id": publish_id,
@@ -87,6 +130,7 @@ async def publish_article(
         if not appid or not secret:
             return {
                 "ok": False,
+                "failed_stage": "connect",
                 "error": "未配置 WECHAT_APPID / WECHAT_APPSECRET，请在 .env 填写或改用 browser 模式",
             }
         try:
@@ -99,7 +143,7 @@ async def publish_article(
                 draft_only=draft_only,
             )
         except wechat_mp.WeChatMpError as exc:
-            return {"ok": False, "error": str(exc), "errcode": exc.errcode}
+            return {"ok": False, "failed_stage": "draft", "error": str(exc), "errcode": exc.errcode}
 
     # auto
     if appid and secret:
@@ -127,9 +171,10 @@ async def publish_article(
                     return result
                 return {
                     "ok": False,
+                    "failed_stage": result.get("failed_stage") or "draft",
                     "error": f"{exc}; 浏览器降级也失败：{result.get('error')}",
                 }
-            return {"ok": False, "error": str(exc), "errcode": exc.errcode}
+            return {"ok": False, "failed_stage": "draft", "error": str(exc), "errcode": exc.errcode}
 
     return await browser_publisher.publish_via_browser(
         run_id=run_id,

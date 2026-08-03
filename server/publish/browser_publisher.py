@@ -50,7 +50,14 @@ def session_valid() -> bool:
     return False
 
 
-def _fail(run_id: str, step: str, error: str, shots: list[str]) -> dict[str, Any]:
+def _fail(
+    run_id: str,
+    step: str,
+    error: str,
+    shots: list[str],
+    *,
+    failed_stage: str = "draft",
+) -> dict[str, Any]:
     logger.error(
         "browser publish failed: run_id=%s step=%s error=%s shots=%s",
         run_id,
@@ -58,7 +65,7 @@ def _fail(run_id: str, step: str, error: str, shots: list[str]) -> dict[str, Any
         error[:500],
         shots,
     )
-    return {"ok": False, "error": error, "shots": shots}
+    return {"ok": False, "error": error, "shots": shots, "failed_stage": failed_stage}
 
 
 async def _probe_editor_once(page: Any) -> Any | None:
@@ -322,6 +329,7 @@ async def publish_via_browser(
             "session_expired",
             "浏览器登录态失效，请到发布面板点「重新登录扫码」",
             shots,
+            failed_stage="connect",
         )
     try:
         from playwright.async_api import async_playwright
@@ -349,6 +357,7 @@ async def publish_via_browser(
                     "session_expired",
                     "登录态失效，请重新扫码",
                     shots,
+                    failed_stage="connect",
                 )
 
             shot = await _screenshot(page, run_id, "open_editor")
@@ -463,6 +472,7 @@ async def publish_via_browser(
                     "publish_failed",
                     "浏览器发布未检测到成功提示（可能后台改版）",
                     shots,
+                    failed_stage="publish",
                 )
             await browser.close()
             return {"ok": True, "publish_mode": "browser", "shots": shots}

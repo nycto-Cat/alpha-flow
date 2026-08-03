@@ -15,6 +15,7 @@ from server.publish.settings import resolve_auto_publish
 from server.core.model_provider import ModelProvider, ModelProviderError
 from server.core.roles import get_role
 from server.publish import charts, gzh_style, publish_router, store, validate, wechat_mp
+from server.publish.stages import step_to_stage
 from server.publish.validate import AI_LABEL, DISCLAIMER
 from server.research.agent_predictions import list_daily_predictions
 from server.storage.db import get_session_factory
@@ -310,13 +311,21 @@ RETRY_FROM_ERROR = {
 }
 
 
-async def _fail(run_id: str, step: str, message: str) -> dict[str, Any]:
+async def _fail(
+    run_id: str,
+    step: str,
+    message: str,
+    *,
+    stage: str | None = None,
+) -> dict[str, Any]:
+    failed_stage = stage or step_to_stage(step)
     logger.error(
         "publish run failed: run_id=%s step=%s error=%s",
         run_id,
         step,
         message[:500],
     )
+    await store.set_stage(run_id, failed_stage, "failed", message)
     await store.update_run(run_id, status="failed", error=f"[{step}] {message}")
     return {"ok": False, "run_id": run_id, "step": step, "error": message}
 
@@ -355,6 +364,9 @@ async def run_pipeline(
             start = "pending"
 
     try:
+        if start in ("pending", "failed"):
+            await store.set_stage(run_id, "generate", "running")
+
         # Collect facts (always refresh)
         facts = await collect_facts(pub_date)
         if not facts.get("stocks"):
@@ -363,6 +375,7 @@ async def run_pipeline(
                 "collect",
                 f"{pub_date.isoformat()} 无看多预测（当日预测由 T+1 预测任务 19:00 生成）；"
                 f"可 19:00 后重试，或以 run-now?date= 指定已有预测的日期",
+                stage="generate",
             )
 
         if start in ("pending", "failed"):
@@ -386,7 +399,7 @@ async def run_pipeline(
                 run_id, md, facts, title=title
             )
             if not validated:
-                return await _fail(run_id, "validated", val_err)
+                return await _fail(run_id, "validated", val_err, stage="generate")
             await store.update_run(
                 run_id, status="validated", article_md=md, error=None
             )
@@ -402,22 +415,35 @@ async def run_pipeline(
             html = gzh_style.render_gzh_html(md, local_images)
             hv = gzh_style.validate_gzh_html(html, allow_pending=True)
             if not hv.ok:
-                return await _fail(run_id, "styled", "; ".join(i.message for i in hv.issues if i.level == "ERROR"))
+                return await _fail(
+                    run_id,
+                    "styled",
+                    "; ".join(i.message for i in hv.issues if i.level == "ERROR"),
+                    stage="generate",
+                )
             await store.update_run(run_id, status="styled", article_html=html, error=None)
             start = "styled"
 
         if start == "styled":
             assert html is not None
+            await store.set_stage(run_id, "generate", "success")
+
             settings = get_settings()
             mode = publish_router.resolve_publish_mode(settings.wechat_publish_mode)
             appid = (settings.wechat_appid or "").strip()
             secret = (settings.wechat_appsecret or "").strip()
-            if mode == "api" and (not appid or not secret):
-                return await _fail(
-                    run_id,
-                    "drafted",
-                    "未配置 WECHAT_APPID / WECHAT_APPSECRET，请在 .env 填写或改用 browser/auto 模式",
-                )
+
+            await store.set_stage(run_id, "connect", "running")
+            conn = await publish_router.check_connect(
+                mode=settings.wechat_publish_mode,
+                appid=appid,
+                secret=secret,
+            )
+            if not conn.get("ok"):
+                err = str(conn.get("error") or "连接公众号失败")
+                return await _fail(run_id, "connect", err, stage="connect")
+            effective_mode = str(conn.get("publish_mode") or mode)
+            await store.set_stage(run_id, "connect", "success")
 
             publish_html = html
             cover_path = Path(local_images.get("cover", ""))
@@ -426,7 +452,7 @@ async def run_pipeline(
                 cover_path = Path(local_images.get("cover", ""))
 
             # Upload body images for API path
-            if mode in ("api", "auto") and appid and secret:
+            if effective_mode == "api" and appid and secret:
                 try:
                     uploaded = await _upload_images(
                         {k: v for k, v in local_images.items() if k != "cover"}
@@ -438,11 +464,10 @@ async def run_pipeline(
                             run_id,
                             "drafted",
                             "; ".join(i.message for i in hv2.issues if i.level == "ERROR"),
+                            stage="draft",
                         )
                 except wechat_mp.WeChatMpError as exc:
-                    if mode == "api" or not wechat_mp.should_fallback_to_browser(exc.errcode):
-                        return await _fail(run_id, "drafted", str(exc))
-                    publish_html = html
+                    return await _fail(run_id, "drafted", str(exc), stage="draft")
 
             if not title:
                 title = _build_title(facts)
@@ -451,6 +476,16 @@ async def run_pipeline(
 
             resolved_auto, _auto_src = await resolve_auto_publish(override=auto_publish)
             draft_only = not resolved_auto
+
+            if draft_only:
+                await store.set_stage(
+                    run_id,
+                    "publish",
+                    "skipped",
+                    "自动发布已关闭，仅存草稿",
+                )
+
+            await store.set_stage(run_id, "draft", "running")
 
             pub = await publish_router.publish_article(
                 run_id=run_id,
@@ -462,14 +497,24 @@ async def run_pipeline(
                 draft_only=draft_only,
             )
             if not pub.get("ok"):
-                step = "drafted" if draft_only else "published"
-                return await _fail(run_id, step, str(pub.get("error")))
+                failed_stage = str(pub.get("failed_stage") or "draft")
+                err = str(pub.get("error") or "发布失败")
+                step = "drafted" if failed_stage == "draft" else "published"
+                return await _fail(run_id, step, err, stage=failed_stage)
+
+            draft_detail = ""
+            if pub.get("draft_id"):
+                draft_detail = f"draft_id={pub.get('draft_id')}"
+            await store.set_stage(run_id, "draft", "success", draft_detail)
 
             terminal_status = "drafted" if draft_only else "published"
+            if not draft_only:
+                await store.set_stage(run_id, "publish", "success")
+
             await store.update_run(
                 run_id,
                 status=terminal_status,
-                publish_mode=str(pub.get("publish_mode") or mode),
+                publish_mode=str(pub.get("publish_mode") or effective_mode),
                 draft_id=pub.get("draft_id"),
                 publish_id=pub.get("publish_id"),
                 article_html=publish_html,
@@ -486,6 +531,7 @@ async def run_pipeline(
         return {"ok": True, "run_id": run_id, "status": start}
     except Exception as exc:  # noqa: BLE001
         logger.exception("publish pipeline failed run=%s", run_id)
+        await store.set_stage(run_id, "generate", "failed", str(exc))
         await store.update_run(run_id, status="failed", error=f"[pipeline] {exc}")
         return {"ok": False, "run_id": run_id, "error": str(exc)}
 

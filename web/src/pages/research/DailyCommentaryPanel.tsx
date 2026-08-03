@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Banner, Button, Card, Drawer, Table, TBody, TD, TH, THead, TR } from "../../components/ui";
 import { Pagination, readStoredPageSize } from "../../components/Pagination";
 import { formatCnDateTime } from "../../lib/dataAsOf";
+import { StageBadges, type PublishStages } from "./StageBadges";
 
 type PublishRun = {
   id: string;
@@ -13,6 +14,7 @@ type PublishRun = {
   publish_mode: string | null;
   title: string | null;
   error: string | null;
+  stages?: PublishStages | null;
   created_at: string | null;
   updated_at: string | null;
 };
@@ -48,21 +50,6 @@ function sourceLabel(source: ConfigStatus["auto_publish_source"] | undefined): s
       return "系统默认（关）";
     default:
       return "—";
-  }
-}
-
-function statusBadge(status: string) {
-  switch (status) {
-    case "published":
-      return <Badge tone="up">已发布</Badge>;
-    case "drafted":
-      return <Badge tone="fresh">已存草稿</Badge>;
-    case "failed":
-      return <Badge tone="down">失败</Badge>;
-    case "pending":
-      return <Badge tone="muted">待处理</Badge>;
-    default:
-      return <Badge tone="accent">{status}</Badge>;
   }
 }
 
@@ -434,7 +421,9 @@ export function DailyCommentaryPanel() {
                 <TD>{r.pub_date}</TD>
                 <TD className="max-w-[240px] truncate">{r.title || "—"}</TD>
                 <TD>{modeBadge(r.publish_mode)}</TD>
-                <TD>{statusBadge(r.status)}</TD>
+                <TD>
+                  <StageBadges stages={r.stages} />
+                </TD>
                 <TD>{formatCnDateTime(r.updated_at)}</TD>
                 <TD>
                   <div className="flex flex-wrap gap-2">
@@ -478,6 +467,9 @@ export function DailyCommentaryPanel() {
         width={720}
       >
         <div className="flex flex-col gap-3">
+          {previewDetail ? (
+            <StageBadges stages={previewDetail.stages} />
+          ) : null}
           <div className="flex gap-2">
             {showHtmlPreview ? (
               <Button size="sm" onClick={() => void copyHtml()}>
