@@ -10,6 +10,7 @@ import { MemoryPage } from "./pages/MemoryPage";
 import { PaperPage } from "./pages/PaperPage";
 import { PluginsPage } from "./pages/PluginsPage";
 import { PredictionsPage } from "./pages/PredictionsPage";
+import { PublishPage } from "./pages/PublishPage";
 import { ResearchPage } from "./pages/ResearchPage";
 import { RolesPage } from "./pages/RolesPage";
 import { SettingsPage } from "./pages/SettingsPage";
@@ -27,6 +28,7 @@ export default function App() {
           <Route path="roles" element={<RolesPage />} />
           <Route path="memory" element={<MemoryPage />} />
           <Route path="research" element={<ResearchPage />} />
+          <Route path="publish" element={<PublishPage />} />
           <Route path="predictions" element={<PredictionsPage />} />
           <Route path="research/predictions" element={<Navigate to="/predictions" replace />} />
           <Route path="plugins" element={<PluginsPage />} />

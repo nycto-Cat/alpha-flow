@@ -11,6 +11,7 @@ from typing import Any
 from sqlalchemy import select
 
 from server.config import get_settings
+from server.publish.settings import resolve_auto_publish
 from server.core.model_provider import ModelProvider, ModelProviderError
 from server.core.roles import get_role
 from server.publish import charts, gzh_style, publish_router, store, validate, wechat_mp
@@ -320,6 +321,7 @@ async def run_pipeline(
     run_id: str | None = None,
     overwrite: bool = False,
     resume_from: str | None = None,
+    auto_publish: bool | None = None,
 ) -> dict[str, Any]:
     """Execute pending → published state machine."""
     if run_id:
@@ -440,6 +442,9 @@ async def run_pipeline(
             if not digest:
                 digest = _build_digest(facts)
 
+            resolved_auto, _auto_src = await resolve_auto_publish(override=auto_publish)
+            draft_only = not resolved_auto
+
             pub = await publish_router.publish_article(
                 run_id=run_id,
                 title=title,
@@ -447,19 +452,29 @@ async def run_pipeline(
                 digest=digest,
                 html=publish_html,
                 cover_path=cover_path,
+                draft_only=draft_only,
             )
             if not pub.get("ok"):
-                return await _fail(run_id, "published", str(pub.get("error")))
+                step = "drafted" if draft_only else "published"
+                return await _fail(run_id, step, str(pub.get("error")))
+
+            terminal_status = "drafted" if draft_only else "published"
             await store.update_run(
                 run_id,
-                status="published",
+                status=terminal_status,
                 publish_mode=str(pub.get("publish_mode") or mode),
                 draft_id=pub.get("draft_id"),
                 publish_id=pub.get("publish_id"),
                 article_html=publish_html,
                 error=None,
             )
-            return {"ok": True, "run_id": run_id, "publish_mode": pub.get("publish_mode")}
+            return {
+                "ok": True,
+                "run_id": run_id,
+                "status": terminal_status,
+                "publish_mode": pub.get("publish_mode"),
+                "draft_only": draft_only,
+            }
 
         return {"ok": True, "run_id": run_id, "status": start}
     except Exception as exc:  # noqa: BLE001
@@ -472,5 +487,17 @@ async def retry_run(run_id: str) -> dict[str, Any]:
     row = await store.get_run(run_id)
     if row is None:
         return {"ok": False, "error": "记录不存在"}
+    if row.status == "drafted":
+        auto, _ = await resolve_auto_publish()
+        if not auto:
+            return {
+                "ok": False,
+                "error": "自动发布已关闭；开启后可从草稿续发",
+            }
+        logger.info(
+            "retry drafted run=%s: re-running publish from styled (will re-save draft)",
+            run_id,
+        )
+        return await run_pipeline(row.pub_date, run_id=run_id, resume_from="styled")
     resume = row.status if row.status != "failed" else "failed"
     return await run_pipeline(row.pub_date, run_id=run_id, resume_from=resume)

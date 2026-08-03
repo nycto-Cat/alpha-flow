@@ -1222,7 +1222,11 @@ async def job_daily_commentary(job_id: str, **_kw: Any) -> dict[str, Any]:
     await append_run_log(job_id, status="running", message=f"开始生成 {today.isoformat()} 股评")
     result = await commentary.run_pipeline(today)
     if result.get("ok"):
-        msg = f"股评发布成功（{result.get('publish_mode') or '—'}）"
+        status = str(result.get("status") or "published")
+        if status == "drafted":
+            msg = "股评草稿已保存（自动发布关闭，待人工检查）"
+        else:
+            msg = f"股评发布成功（{result.get('publish_mode') or '—'}）"
         await append_run_log(job_id, status="ok", detail=result, message=msg)
     else:
         msg = str(result.get("error") or "股评流水线失败")

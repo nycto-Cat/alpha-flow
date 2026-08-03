@@ -8,12 +8,18 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 
 from server.config import get_settings
 from server.publish import browser_publisher, commentary, store
 from server.publish.browser_publisher import SHOT_DIR
+from server.publish.settings import get_publish_config, save_auto_publish
 
 router = APIRouter(prefix="/api/publish", tags=["publish"])
+
+
+class PublishConfigBody(BaseModel):
+    auto_publish: bool
 
 
 def _mask(s: str) -> str:
@@ -43,6 +49,7 @@ async def api_get_run(run_id: str) -> dict[str, Any]:
 async def api_run_now(
     date_str: str | None = Query(None, alias="date"),
     overwrite: int = Query(0, ge=0, le=1),
+    publish: int | None = Query(None, ge=0, le=1),
 ) -> dict[str, Any]:
     pub_date = date.fromisoformat(date_str[:10]) if date_str else date.today()
     existing = await store.get_run_by_date(pub_date)
@@ -51,7 +58,14 @@ async def api_run_now(
             409,
             detail=f"{pub_date.isoformat()} 已有发布记录，请传 overwrite=1 覆盖",
         )
-    return await commentary.run_pipeline(pub_date, overwrite=bool(overwrite))
+    auto_override: bool | None = None
+    if publish is not None:
+        auto_override = bool(publish)
+    return await commentary.run_pipeline(
+        pub_date,
+        overwrite=bool(overwrite),
+        auto_publish=auto_override,
+    )
 
 
 @router.post("/runs/{run_id}/retry")
@@ -59,12 +73,13 @@ async def api_retry_run(run_id: str) -> dict[str, Any]:
     return await commentary.retry_run(run_id)
 
 
-@router.get("/config-status")
-async def api_config_status() -> dict[str, Any]:
+@router.get("/config")
+async def api_publish_config() -> dict[str, Any]:
     settings = get_settings()
     appid = (settings.wechat_appid or "").strip()
     secret = (settings.wechat_appsecret or "").strip()
     mode = (settings.wechat_publish_mode or "auto").strip().lower()
+    publish_cfg = await get_publish_config()
     return {
         "wechat_appid_configured": bool(appid),
         "wechat_appid_masked": _mask(appid),
@@ -73,7 +88,19 @@ async def api_config_status() -> dict[str, Any]:
         "browser_session_valid": browser_publisher.session_valid(),
         "ready_api": bool(appid and secret),
         "ready_browser": browser_publisher.session_valid(),
+        **publish_cfg,
     }
+
+
+@router.put("/config")
+async def api_put_publish_config(body: PublishConfigBody) -> dict[str, Any]:
+    await save_auto_publish(body.auto_publish)
+    return await api_publish_config()
+
+
+@router.get("/config-status")
+async def api_config_status() -> dict[str, Any]:
+    return await api_publish_config()
 
 
 @router.post("/wechat-login")

@@ -68,6 +68,88 @@ function ThemeCard({
   );
 }
 
+function PublishSettingsCard() {
+  const [autoPublish, setAutoPublish] = useState(false);
+  const [source, setSource] = useState<string>("default");
+  const [saving, setSaving] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    void fetch("/api/publish/config")
+      .then(async (r) => {
+        if (!r.ok) throw new Error(await r.text());
+        const data = await r.json();
+        setAutoPublish(Boolean(data.auto_publish));
+        setSource(String(data.auto_publish_source || "default"));
+      })
+      .catch((e: Error) => setErr(e.message));
+  }, []);
+
+  const save = async () => {
+    setSaving(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      const res = await fetch("/api/publish/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ auto_publish: autoPublish }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      const data = await res.json();
+      setAutoPublish(Boolean(data.auto_publish));
+      setSource(String(data.auto_publish_source || "web"));
+      setMsg("已保存；下次手动触发或定时任务将按新模式执行（无需重启）");
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const sourceHint = (() => {
+    switch (source) {
+      case "web":
+        return "当前生效：Web 配置";
+      case "env":
+        return "当前生效：.env WECHAT_AUTO_PUBLISH";
+      default:
+        return "当前生效：系统默认（关）";
+    }
+  })();
+
+  return (
+    <Card>
+      <CardHeader
+        title="公众号发布"
+        subtitle="WECHAT_AUTO_PUBLISH（.env 默认）与 publish.auto_publish（PG）合并；Web 优先"
+      />
+      <div className="space-y-3 px-4 py-4 text-[13px]">
+        <p className="text-muted">
+          关：流水线存草稿即成功；开：存草稿后继续发表。定时任务 builtin_daily_commentary（16:30）同样读取此开关。
+        </p>
+        <label className="flex items-center gap-2 text-ink">
+          <input
+            type="checkbox"
+            checked={autoPublish}
+            onChange={(e) => setAutoPublish(e.target.checked)}
+          />
+          自动发布股评
+        </label>
+        <p className="text-[12px] text-muted">{sourceHint}</p>
+        {msg ? <p className="text-[12px] text-fresh">{msg}</p> : null}
+        {err ? <p className="text-[12px] text-up">{err}</p> : null}
+        <div className="flex justify-end">
+          <Button size="sm" disabled={saving} onClick={() => void save()}>
+            {saving ? "保存中…" : "保存"}
+          </Button>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
 function TradingConsultCard() {
   const [consultEnabled, setConsultEnabled] = useState(true);
   const [consultTopN, setConsultTopN] = useState(10);
@@ -701,6 +783,8 @@ export function SettingsPage() {
       </section>
 
       <ResearchSettingsCard />
+
+      <PublishSettingsCard />
 
       <TradingConsultCard />
 

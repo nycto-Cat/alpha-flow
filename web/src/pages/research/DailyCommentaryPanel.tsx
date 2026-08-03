@@ -29,12 +29,29 @@ type ConfigStatus = {
   browser_session_valid: boolean;
   ready_api: boolean;
   ready_browser: boolean;
+  auto_publish: boolean;
+  auto_publish_source: "web" | "env" | "default" | "override";
 };
+
+function sourceLabel(source: ConfigStatus["auto_publish_source"] | undefined): string {
+  switch (source) {
+    case "web":
+      return "Web 配置";
+    case "env":
+      return ".env 默认";
+    case "default":
+      return "系统默认（关）";
+    default:
+      return "—";
+  }
+}
 
 function statusBadge(status: string) {
   switch (status) {
     case "published":
       return <Badge tone="up">已发布</Badge>;
+    case "drafted":
+      return <Badge tone="fresh">已存草稿</Badge>;
     case "failed":
       return <Badge tone="down">失败</Badge>;
     case "pending":
@@ -72,9 +89,10 @@ export function DailyCommentaryPanel() {
   const [previewDetail, setPreviewDetail] = useState<RunDetail | null>(null);
   const [shots, setShots] = useState<{ name: string; url: string }[]>([]);
   const [busy, setBusy] = useState(false);
+  const [savingToggle, setSavingToggle] = useState(false);
 
   const loadConfig = useCallback(async () => {
-    const res = await fetch("/api/publish/config-status");
+    const res = await fetch("/api/publish/config");
     if (res.ok) setConfig(await res.json());
   }, []);
 
@@ -102,13 +120,23 @@ export function DailyCommentaryPanel() {
     void loadRuns();
   }, [loadRuns]);
 
-  const runNow = async () => {
+  const confirmOverwriteIfToday = (): boolean => {
     const today = new Date().toISOString().slice(0, 10);
     const hasToday = runs.some((r) => r.pub_date === today);
-    if (hasToday && !window.confirm("今日已有记录，确认覆盖并重新生成？")) return;
+    if (hasToday && !window.confirm("今日已有记录，确认覆盖并重新生成？")) return false;
+    return true;
+  };
+
+  const runNow = async (publishOverride?: 0 | 1) => {
+    if (!confirmOverwriteIfToday()) return;
+    const today = new Date().toISOString().slice(0, 10);
+    const hasToday = runs.some((r) => r.pub_date === today);
     setBusy(true);
     try {
-      const qs = hasToday ? "?overwrite=1" : "";
+      const params = new URLSearchParams();
+      if (hasToday) params.set("overwrite", "1");
+      if (publishOverride !== undefined) params.set("publish", String(publishOverride));
+      const qs = params.toString() ? `?${params.toString()}` : "";
       const res = await fetch(`/api/publish/run-now${qs}`, { method: "POST" });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || data.error || "触发失败");
@@ -117,6 +145,24 @@ export function DailyCommentaryPanel() {
       setError(e instanceof Error ? e.message : "触发失败");
     } finally {
       setBusy(false);
+    }
+  };
+
+  const setAutoPublish = async (enabled: boolean) => {
+    setSavingToggle(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/publish/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ auto_publish: enabled }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      setConfig(await res.json());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "保存开关失败");
+    } finally {
+      setSavingToggle(false);
     }
   };
 
@@ -208,6 +254,9 @@ export function DailyCommentaryPanel() {
     return null;
   };
 
+  const autoPublish = config?.auto_publish ?? false;
+  const modeText = autoPublish ? "草稿 + 自动发布" : "仅存草稿";
+
   const previewHtml = previewDetail?.article_html?.trim() || "";
   const previewMd = previewDetail?.article_md?.trim() || "";
   const validationErrors = parseValidationErrors(previewDetail?.error);
@@ -225,16 +274,35 @@ export function DailyCommentaryPanel() {
 
       <Card className="p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-[15px] font-semibold text-ink">每日股评流水线</h2>
-            <p className="mt-1 text-[12px] text-muted">
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-2 text-[13px] text-ink">
+                <input
+                  type="checkbox"
+                  checked={autoPublish}
+                  disabled={savingToggle || !config}
+                  onChange={(e) => void setAutoPublish(e.target.checked)}
+                />
+                自动发布
+              </label>
+              <Badge tone={autoPublish ? "up" : "muted"}>{modeText}</Badge>
+              <span className="text-[12px] text-muted">
+                生效来源：{sourceLabel(config?.auto_publish_source)}
+              </span>
+            </div>
+            <p className="text-[12px] text-muted">
               模式：{config?.publish_mode || "auto"} · API {config?.ready_api ? "就绪" : "未就绪"} · 浏览器{" "}
               {config?.browser_session_valid ? "已登录" : "未登录"}
             </p>
           </div>
-          <Button onClick={() => void runNow()} disabled={busy || loading}>
-            立即生成今日股评
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button onClick={() => void runNow()} disabled={busy || loading}>
+              生成今日股评
+            </Button>
+            <Button variant="secondary" onClick={() => void runNow(0)} disabled={busy || loading}>
+              仅生成草稿
+            </Button>
+          </div>
         </div>
       </Card>
 
@@ -263,7 +331,7 @@ export function DailyCommentaryPanel() {
                     <Button size="sm" variant="ghost" onClick={() => void openPreview(r.id)}>
                       预览
                     </Button>
-                    {r.status === "failed" ? (
+                    {r.status === "failed" || r.status === "drafted" ? (
                       <Button size="sm" variant="ghost" onClick={() => void retry(r.id)} disabled={busy}>
                         重试
                       </Button>
@@ -314,7 +382,7 @@ export function DailyCommentaryPanel() {
           </div>
           {shots.length > 0 ? (
             <div className="text-[12px] text-muted">
-              失败截图：
+              截图：
               {shots.map((s) => (
                 <a key={s.url} href={s.url} target="_blank" rel="noreferrer" className="ml-2 text-accent">
                   {s.name}

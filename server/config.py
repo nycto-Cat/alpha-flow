@@ -126,6 +126,7 @@ class Settings(BaseSettings):
     wechat_appid: str = Field(default="", alias="WECHAT_APPID")
     wechat_appsecret: str = Field(default="", alias="WECHAT_APPSECRET")
     wechat_publish_mode: str = Field(default="auto", alias="WECHAT_PUBLISH_MODE")
+    wechat_auto_publish: bool = Field(default=False, alias="WECHAT_AUTO_PUBLISH")
 
     @field_validator("database_url", "milvus_uri", "neo4j_uri", "neo4j_password", mode="before")
     @classmethod

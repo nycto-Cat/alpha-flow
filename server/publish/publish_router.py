@@ -23,6 +23,7 @@ async def publish_via_api(
     digest: str,
     html: str,
     cover_path: Path,
+    draft_only: bool = False,
 ) -> dict[str, Any]:
     thumb_id = await wechat_mp.upload_cover_material(cover_path)
     draft_id = await wechat_mp.create_draft(
@@ -32,6 +33,13 @@ async def publish_via_api(
         html=html,
         thumb_media_id=thumb_id,
     )
+    if draft_only:
+        return {
+            "ok": True,
+            "publish_mode": "api",
+            "draft_id": draft_id,
+            "draft_only": True,
+        }
     publish_id = await wechat_mp.submit_publish(draft_id)
     status = await wechat_mp.poll_publish_status(publish_id)
     if int(status.get("publish_status", 0)) != 0:
@@ -57,6 +65,7 @@ async def publish_article(
     digest: str,
     html: str,
     cover_path: Path,
+    draft_only: bool = False,
 ) -> dict[str, Any]:
     settings = get_settings()
     mode = resolve_publish_mode(settings.wechat_publish_mode)
@@ -71,6 +80,7 @@ async def publish_article(
             digest=digest,
             html=html,
             cover_path=cover_path,
+            draft_only=draft_only,
         )
 
     if mode == "api":
@@ -86,6 +96,7 @@ async def publish_article(
                 digest=digest,
                 html=html,
                 cover_path=cover_path,
+                draft_only=draft_only,
             )
         except wechat_mp.WeChatMpError as exc:
             return {"ok": False, "error": str(exc), "errcode": exc.errcode}
@@ -99,6 +110,7 @@ async def publish_article(
                 digest=digest,
                 html=html,
                 cover_path=cover_path,
+                draft_only=draft_only,
             )
         except wechat_mp.WeChatMpError as exc:
             if wechat_mp.should_fallback_to_browser(exc.errcode):
@@ -109,6 +121,7 @@ async def publish_article(
                     digest=digest,
                     html=html,
                     cover_path=cover_path,
+                    draft_only=draft_only,
                 )
                 if result.get("ok"):
                     return result
@@ -125,4 +138,5 @@ async def publish_article(
         digest=digest,
         html=html,
         cover_path=cover_path,
+        draft_only=draft_only,
     )

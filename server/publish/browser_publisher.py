@@ -170,6 +170,17 @@ async def _paste_html_into_editor(
     return False
 
 
+async def _draft_saved(page: Any) -> bool:
+    """Detect WeChat MP draft save success in editor."""
+    try:
+        indicators = page.get_by_text("保存成功", exact=False).or_(
+            page.get_by_text("已保存", exact=False)
+        ).or_(page.get_by_text("保存草稿成功", exact=False))
+        return await indicators.count() > 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
 async def publish_via_browser(
     *,
     run_id: str,
@@ -178,6 +189,7 @@ async def publish_via_browser(
     digest: str,
     html: str,
     cover_path: Path,
+    draft_only: bool = False,
 ) -> dict[str, Any]:
     """Paste rich HTML into MP editor and publish. Never raises — returns ok/error."""
     shots: list[str] = []
@@ -238,6 +250,26 @@ async def publish_via_browser(
             if await save_btn.count():
                 await save_btn.click()
                 await page.wait_for_timeout(2000)
+
+            draft_saved = await _draft_saved(page)
+            shot = await _screenshot(page, run_id, "draft_saved")
+            if shot:
+                shots.append(shot)
+
+            if draft_only:
+                await browser.close()
+                if not draft_saved:
+                    return {
+                        "ok": False,
+                        "error": "草稿保存未检测到成功提示（请查看 draft_saved 截图）",
+                        "shots": shots,
+                    }
+                return {
+                    "ok": True,
+                    "publish_mode": "browser",
+                    "draft_only": True,
+                    "shots": shots,
+                }
 
             pub_btn = page.get_by_text("发表", exact=False).or_(page.get_by_text("发布", exact=False)).first
             if await pub_btn.count():
