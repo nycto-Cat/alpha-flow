@@ -20,6 +20,15 @@ PASTE_PROBE = "AI 生成"
 PASTE_MIN_LEN = 200
 SESSION_EXPIRY_MARGIN_S = 12 * 3600
 
+EDITOR_SELECTORS = (
+    ".ProseMirror",
+    "#edui1_content",
+    ".editor-container",
+    ".edui-body-container",
+    "[contenteditable='true']",
+)
+SAVE_DRAFT_LABELS = ("保存为草稿", "保存草稿", "保存")
+
 
 def session_valid() -> bool:
     """Parse storage_state; at least one mp.qq.com cookie unexpired (12h margin)."""
@@ -38,6 +47,95 @@ def session_valid() -> bool:
             continue
         if exp == -1 or exp > now + SESSION_EXPIRY_MARGIN_S:
             return True
+    return False
+
+
+def _fail(run_id: str, step: str, error: str, shots: list[str]) -> dict[str, Any]:
+    logger.error(
+        "browser publish failed: run_id=%s step=%s error=%s shots=%s",
+        run_id,
+        step,
+        error[:500],
+        shots,
+    )
+    return {"ok": False, "error": error, "shots": shots}
+
+
+async def _find_editor(page: Any) -> Any | None:
+    """Cross-frame editor discovery; returns ElementHandle or None."""
+    try:
+        frame = page.frame(name="ueditor_0") or next(
+            (f for f in page.frames if "ueditor" in (f.name or "")),
+            None,
+        )
+        if frame:
+            body = await frame.query_selector("body")
+            if body and await body.is_visible():
+                return body
+    except Exception:  # noqa: BLE001
+        pass
+
+    for frame in page.frames:
+        for sel in EDITOR_SELECTORS:
+            try:
+                el = await frame.query_selector(sel)
+                if el and await el.is_visible():
+                    return el
+            except Exception:  # noqa: BLE001
+                continue
+    return None
+
+
+async def _dom_outline(page: Any) -> str:
+    """List frames and editor candidates for diagnostics."""
+    lines = [f"url={page.url}", f"frames={len(page.frames)}"]
+    for frame in page.frames:
+        frame_url = (frame.url or "")[:80]
+        lines.append(f"  frame name={frame.name!r} url={frame_url}")
+        for sel in ("[contenteditable]", "iframe", ".ProseMirror", ".edui-body-container"):
+            try:
+                nodes = await frame.query_selector_all(sel)
+                if nodes:
+                    lines.append(f"    {sel} × {len(nodes)}")
+            except Exception:  # noqa: BLE001
+                pass
+    return "\n".join(lines)
+
+
+async def _session_expired_on_page(page: Any) -> bool:
+    url = (page.url or "").lower()
+    if "login" in url:
+        return True
+    try:
+        indicators = page.get_by_text("扫码", exact=False).or_(
+            page.get_by_text("请使用微信扫码", exact=False)
+        )
+        return await indicators.count() > 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _fill_first_visible(page: Any, selectors: tuple[str, ...], value: str) -> bool:
+    for sel in selectors:
+        try:
+            el = await page.query_selector(sel)
+            if el and await el.is_visible():
+                await el.fill(value)
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
+async def _click_save_draft(page: Any) -> bool:
+    for label in SAVE_DRAFT_LABELS:
+        try:
+            btn = page.get_by_text(label, exact=False).first
+            if await btn.count():
+                await btn.click()
+                return True
+        except Exception:  # noqa: BLE001
+            continue
     return False
 
 
@@ -92,17 +190,15 @@ async def _paste_html_into_editor(
     await editor.click()
     await page.wait_for_timeout(300)
 
-    await page.evaluate(
-        """(htmlContent) => {
+    await editor.evaluate(
+        """(node, htmlContent) => {
+            node.focus();
             const dt = new DataTransfer();
             dt.setData('text/html', htmlContent);
             const div = document.createElement('div');
             div.innerHTML = htmlContent;
             dt.setData('text/plain', div.innerText);
-            const target = document.querySelector('.ProseMirror')
-                || document.activeElement
-                || document.body;
-            target.dispatchEvent(new ClipboardEvent('paste', {
+            node.dispatchEvent(new ClipboardEvent('paste', {
                 clipboardData: dt, bubbles: true, cancelable: true,
             }));
         }""",
@@ -120,8 +216,11 @@ async def _paste_html_into_editor(
     logger.info("browser paste lv1 failed, trying execCommand run=%s", run_id)
 
     await editor.click()
-    await page.evaluate(
-        "(htmlContent) => document.execCommand('insertHTML', false, htmlContent)",
+    await editor.evaluate(
+        """(node, htmlContent) => {
+            node.focus();
+            document.execCommand('insertHTML', false, htmlContent);
+        }""",
         html,
     )
     await page.wait_for_timeout(1500)
@@ -190,15 +289,16 @@ async def publish_via_browser(
     """Paste rich HTML into MP editor and publish. Never raises — returns ok/error."""
     shots: list[str] = []
     if not session_valid():
-        return {
-            "ok": False,
-            "error": "浏览器登录态失效，请到发布面板点「重新登录扫码」",
-            "shots": shots,
-        }
+        return _fail(
+            run_id,
+            "session_expired",
+            "浏览器登录态失效，请到发布面板点「重新登录扫码」",
+            shots,
+        )
     try:
         from playwright.async_api import async_playwright
     except ImportError:
-        return {"ok": False, "error": "未安装 playwright", "shots": shots}
+        return _fail(run_id, "playwright_missing", "未安装 playwright", shots)
 
     try:
         async with async_playwright() as p:
@@ -207,11 +307,37 @@ async def publish_via_browser(
             page = await context.new_page()
             await page.goto(f"{MP_URL}cgi-bin/appmsg?t=media/appmsg_edit_v2&action=edit&isNew=1&type=10")
             await page.wait_for_timeout(2000)
+
+            if await _session_expired_on_page(page):
+                shot = await _screenshot(page, run_id, "session_expired")
+                if shot:
+                    shots.append(shot)
+                await browser.close()
+                return _fail(
+                    run_id,
+                    "session_expired",
+                    "登录态失效，请重新扫码",
+                    shots,
+                )
+
             shot = await _screenshot(page, run_id, "open_editor")
             if shot:
                 shots.append(shot)
 
-            editor = page.locator(".ProseMirror, #edui1_content, .editor-container").first
+            editor = await _find_editor(page)
+            if editor is None:
+                outline = await _dom_outline(page)
+                shot = await _screenshot(page, run_id, "editor_not_found")
+                if shot:
+                    shots.append(shot)
+                await browser.close()
+                return _fail(
+                    run_id,
+                    "find_editor",
+                    f"未找到正文编辑器（选择器需按 DOM 轮廓更新）：\n{outline}",
+                    shots,
+                )
+
             pasted = await _paste_html_into_editor(
                 page=page,
                 browser=browser,
@@ -222,30 +348,43 @@ async def publish_via_browser(
             )
             if not pasted:
                 await browser.close()
-                return {
-                    "ok": False,
-                    "error": "三级粘贴均未生效（编辑器选择器可能已改版，请查看截图）",
-                    "shots": shots,
-                }
+                return _fail(
+                    run_id,
+                    "paste_failed",
+                    "三级粘贴均未生效（编辑器选择器可能已改版，请查看截图）",
+                    shots,
+                )
 
-            await page.fill('input[name="title"], #title', title)
-            author_sel = page.locator('input[name="author"], #author')
-            if await author_sel.count():
-                await author_sel.fill(author)
-            digest_sel = page.locator('textarea[name="digest"], #digest')
-            if await digest_sel.count():
-                await digest_sel.fill(digest)
+            await _fill_first_visible(
+                page,
+                ('input[placeholder*="标题"]', 'input[name="title"]', "#title"),
+                title,
+            )
+            await _fill_first_visible(
+                page,
+                ('input[placeholder*="作者"]', 'input[name="author"]', "#author"),
+                author,
+            )
+            await _fill_first_visible(
+                page,
+                ('textarea[placeholder*="摘要"]', 'textarea[name="digest"]', "#digest"),
+                digest,
+            )
 
-            # Cover upload
             file_input = page.locator('input[type="file"]').first
             if await file_input.count():
                 await file_input.set_input_files(str(cover_path))
                 await page.wait_for_timeout(2000)
 
-            save_btn = page.get_by_text("保存", exact=False).first
-            if await save_btn.count():
-                await save_btn.click()
-                await page.wait_for_timeout(2000)
+            if not await _click_save_draft(page):
+                await browser.close()
+                return _fail(
+                    run_id,
+                    "save_draft_button",
+                    "未找到保存草稿按钮",
+                    shots,
+                )
+            await page.wait_for_timeout(2000)
 
             draft_saved = await _draft_saved(page)
             shot = await _screenshot(page, run_id, "draft_saved")
@@ -255,11 +394,12 @@ async def publish_via_browser(
             if draft_only:
                 await browser.close()
                 if not draft_saved:
-                    return {
-                        "ok": False,
-                        "error": "草稿保存未检测到成功提示（请查看 draft_saved 截图）",
-                        "shots": shots,
-                    }
+                    return _fail(
+                        run_id,
+                        "draft_not_saved",
+                        "草稿保存未检测到成功提示（请查看 draft_saved 截图）",
+                        shots,
+                    )
                 return {
                     "ok": True,
                     "publish_mode": "browser",
@@ -284,16 +424,17 @@ async def publish_via_browser(
                 if shot:
                     shots.append(shot)
                 await browser.close()
-                return {
-                    "ok": False,
-                    "error": "浏览器发布未检测到成功提示（可能后台改版）",
-                    "shots": shots,
-                }
+                return _fail(
+                    run_id,
+                    "publish_failed",
+                    "浏览器发布未检测到成功提示（可能后台改版）",
+                    shots,
+                )
             await browser.close()
             return {"ok": True, "publish_mode": "browser", "shots": shots}
     except Exception as exc:  # noqa: BLE001
         logger.exception("browser publish failed run=%s", run_id)
-        return {"ok": False, "error": f"浏览器发布异常：{exc}", "shots": shots}
+        return _fail(run_id, "exception", f"浏览器发布异常：{exc}", shots)
 
 
 def list_shots(run_id: str) -> list[str]:

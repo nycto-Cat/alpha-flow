@@ -74,10 +74,6 @@ class BrowserDraftOnlyTests(unittest.IsolatedAsyncioTestCase):
                 return btn
             if "保存" in text:
                 return save_btn
-            indicator = MagicMock()
-            indicator.count = AsyncMock(return_value=0)
-            indicator.or_ = MagicMock(return_value=indicator)
-            return indicator
 
         def make_locator(*, count: int = 0, with_first: bool = False) -> MagicMock:
             loc = MagicMock()
@@ -95,11 +91,20 @@ class BrowserDraftOnlyTests(unittest.IsolatedAsyncioTestCase):
             return loc
 
         page = MagicMock()
+        page.url = "https://mp.weixin.qq.com/cgi-bin/appmsg"
         page.goto = AsyncMock()
         page.wait_for_timeout = AsyncMock()
         page.fill = AsyncMock()
+        page.query_selector = AsyncMock(return_value=None)
         page.get_by_text = MagicMock(side_effect=get_by_text)
         page.locator = MagicMock(return_value=make_locator(with_first=True))
+        page.frames = []
+        page.frame = MagicMock(return_value=None)
+
+        editor = MagicMock()
+        editor.click = AsyncMock()
+        editor.evaluate = AsyncMock()
+        editor.inner_text = AsyncMock(return_value="本文由 AI 生成" + "x" * 300)
 
         browser = MagicMock()
         context = MagicMock()
@@ -120,7 +125,19 @@ class BrowserDraftOnlyTests(unittest.IsolatedAsyncioTestCase):
             create=True,
         ), patch.object(
             browser_publisher,
+            "_session_expired_on_page",
+            AsyncMock(return_value=False),
+        ), patch.object(
+            browser_publisher,
+            "_find_editor",
+            AsyncMock(return_value=editor),
+        ), patch.object(
+            browser_publisher,
             "_paste_html_into_editor",
+            AsyncMock(return_value=True),
+        ), patch.object(
+            browser_publisher,
+            "_click_save_draft",
             AsyncMock(return_value=True),
         ), patch.object(
             browser_publisher,

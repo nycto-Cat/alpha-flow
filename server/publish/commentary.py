@@ -311,6 +311,12 @@ RETRY_FROM_ERROR = {
 
 
 async def _fail(run_id: str, step: str, message: str) -> dict[str, Any]:
+    logger.error(
+        "publish run failed: run_id=%s step=%s error=%s",
+        run_id,
+        step,
+        message[:500],
+    )
     await store.update_run(run_id, status="failed", error=f"[{step}] {message}")
     return {"ok": False, "run_id": run_id, "step": step, "error": message}
 

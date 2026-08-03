@@ -36,6 +36,7 @@ _ROUTES: list[tuple[str, tuple[str, ...]]] = [
             "server.core.agent_loop",
             "server.core.guardrails",
             "server.knowledge",
+            "server.publish",
             "akshare",
         ),
     ),

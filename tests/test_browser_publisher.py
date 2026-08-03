@@ -1,13 +1,18 @@
-"""Tests for browser publisher paste landing detection."""
+"""Tests for browser publisher paste landing detection and editor discovery."""
 
 from __future__ import annotations
 
+import logging
 import unittest
 from unittest.mock import AsyncMock, MagicMock
 
 from server.publish.browser_publisher import (
     PASTE_MIN_LEN,
     PASTE_PROBE,
+    _dom_outline,
+    _fail,
+    _find_editor,
+    _session_expired_on_page,
     paste_content_landed,
     _paste_landed,
 )
@@ -44,6 +49,94 @@ class PasteLandedAsyncTests(unittest.IsolatedAsyncioTestCase):
         editor = MagicMock()
         editor.inner_text = AsyncMock(side_effect=RuntimeError("no editor"))
         self.assertFalse(await _paste_landed(editor))
+
+
+class FindEditorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_find_editor_in_ueditor_frame_body(self) -> None:
+        body = MagicMock()
+        body.is_visible = AsyncMock(return_value=True)
+        frame = MagicMock()
+        frame.name = "ueditor_0"
+        frame.url = "about:blank"
+        frame.query_selector = AsyncMock(return_value=body)
+
+        page = MagicMock()
+        page.frame = MagicMock(return_value=frame)
+        page.frames = [frame]
+
+        found = await _find_editor(page)
+        self.assertIs(found, body)
+
+    async def test_find_editor_falls_back_to_contenteditable(self) -> None:
+        editor = MagicMock()
+        editor.is_visible = AsyncMock(return_value=True)
+        frame = MagicMock()
+        frame.name = ""
+        frame.url = "https://mp.weixin.qq.com/"
+        frame.query_selector = AsyncMock(
+            side_effect=lambda sel: editor if sel == "[contenteditable='true']" else None
+        )
+
+        page = MagicMock()
+        page.frame = MagicMock(return_value=None)
+        page.frames = [frame]
+
+        found = await _find_editor(page)
+        self.assertIs(found, editor)
+
+    async def test_find_editor_returns_none_when_missing(self) -> None:
+        frame = MagicMock()
+        frame.name = ""
+        frame.url = "https://mp.weixin.qq.com/"
+        frame.query_selector = AsyncMock(return_value=None)
+
+        page = MagicMock()
+        page.frame = MagicMock(return_value=None)
+        page.frames = [frame]
+
+        self.assertIsNone(await _find_editor(page))
+
+
+class DomOutlineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dom_outline_lists_frames_and_counts(self) -> None:
+        node = MagicMock()
+        frame = MagicMock()
+        frame.name = "ueditor_0"
+        frame.url = "https://mp.weixin.qq.com/ueditor"
+        frame.query_selector_all = AsyncMock(return_value=[node, node])
+
+        page = MagicMock()
+        page.url = "https://mp.weixin.qq.com/cgi-bin/appmsg"
+        page.frames = [frame]
+
+        outline = await _dom_outline(page)
+        self.assertIn("frames=1", outline)
+        self.assertIn("frame name='ueditor_0'", outline)
+        self.assertIn("[contenteditable] × 2", outline)
+
+
+class SessionExpiredTests(unittest.IsolatedAsyncioTestCase):
+    async def test_session_expired_when_login_in_url(self) -> None:
+        page = MagicMock()
+        page.url = "https://mp.weixin.qq.com/cgi-bin/login"
+        self.assertTrue(await _session_expired_on_page(page))
+
+    async def test_session_expired_when_qr_prompt_visible(self) -> None:
+        indicator = MagicMock()
+        indicator.count = AsyncMock(return_value=1)
+        indicator.or_ = MagicMock(return_value=indicator)
+        page = MagicMock()
+        page.url = "https://mp.weixin.qq.com/"
+        page.get_by_text = MagicMock(return_value=indicator)
+        self.assertTrue(await _session_expired_on_page(page))
+
+
+class FailLoggingTests(unittest.TestCase):
+    def test_fail_logs_error(self) -> None:
+        with self.assertLogs("server.publish.browser_publisher", level="ERROR") as captured:
+            result = _fail("run1", "find_editor", "missing editor", [])
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("browser publish failed" in msg for msg in captured.output))
 
 
 if __name__ == "__main__":
