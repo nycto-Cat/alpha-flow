@@ -38,7 +38,13 @@ ADVICE_PATTERNS = (
     r"建议持有",
 )
 
-NUMBER_RE = re.compile(r"[\d,]+\.?\d*%?")
+NUMBER_RE = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?%?")
+TIME_RE = re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\b")
+ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+CN_DATE_RE = re.compile(r"\d{1,2}月\d{1,2}日")
+RELATIVE_DAY_RE = re.compile(r"近\d+日")
+T_PLUS_RE = re.compile(r"T\+\d+")
+INDEX_NOUNS = ("沪深300", "中证500", "中证1000", "上证50", "创业板50", "科创50")
 
 
 @dataclass
@@ -76,6 +82,10 @@ def _fmt_number(value: Any) -> set[str]:
         iv = int(round(f))
         out.add(str(iv))
         out.add(f"{iv:,}")
+        out.add(f"{iv}.0")
+        if -100 <= iv <= 100:
+            out.add(str(iv * 100))
+            out.add(f"{iv * 100}%")
     else:
         for prec in (1, 2, 3, 4):
             s = f"{f:.{prec}f}".rstrip("0").rstrip(".")
@@ -118,7 +128,17 @@ def build_allowed_numbers(facts: dict[str, Any]) -> set[str]:
         parts = pub.split("-")
         if len(parts) == 3:
             y, m, d = parts
-            allowed.update({y, str(int(m)), str(int(d)), f"{int(m)}月{int(d)}日"})
+            allowed.update(
+                {
+                    y,
+                    str(int(m)),
+                    str(int(d)),
+                    m,
+                    d,
+                    f"{int(m)}月{int(d)}日",
+                    f"{m}月{d}日",
+                }
+            )
     yr = str(facts.get("yesterday_hit_rate_pct") or "")
     if yr:
         allowed.add(yr)
@@ -129,26 +149,48 @@ def _normalize_token(raw: str) -> str:
     return raw.replace(",", "").strip()
 
 
+def _strip_non_fact_numbers(text: str) -> str:
+    """Remove dates, times, relative day phrases, and index nouns before numeric scan."""
+    out = ISO_DATE_RE.sub(lambda m: " " * len(m.group(0)), text)
+    out = CN_DATE_RE.sub(lambda m: " " * len(m.group(0)), out)
+    out = TIME_RE.sub(" ", out)
+    out = RELATIVE_DAY_RE.sub(lambda m: " " * len(m.group(0)), out)
+    out = T_PLUS_RE.sub(lambda m: " " * len(m.group(0)), out)
+    for noun in INDEX_NOUNS:
+        out = out.replace(noun, " " * len(noun))
+    return out
+
+
+def _number_is_allowed(raw: str, allowed: set[str]) -> bool:
+    token = _normalize_token(raw)
+    if not token or token == "%":
+        return True
+    bare = token.rstrip("%")
+    candidates = {token, bare}
+    if token.endswith("%"):
+        try:
+            pct_val = float(bare)
+            candidates.add(f"{pct_val / 100:.4f}".rstrip("0").rstrip("."))
+        except ValueError:
+            pass
+    return any(c in allowed or _normalize_token(c) in allowed for c in candidates)
+
+
 def validate_commentary(md: str, facts: dict[str, Any]) -> ValidationResult:
     issues: list[ValidationIssue] = []
     text = md or ""
     allowed = build_allowed_numbers(facts)
     stock_syms = {str(s.get("symbol") or "") for s in (facts.get("stocks") or [])}
 
-    for raw in NUMBER_RE.findall(text):
-        token = _normalize_token(raw)
-        if not token or token == "%":
+    text_for_numbers = _strip_non_fact_numbers(text)
+    for m in NUMBER_RE.finditer(text_for_numbers):
+        raw = m.group(0)
+        if _number_is_allowed(raw, allowed):
             continue
-        bare = token.rstrip("%")
-        candidates = {token, bare}
-        if token.endswith("%"):
-            try:
-                pct_val = float(bare)
-                candidates.add(f"{pct_val / 100:.4f}".rstrip("0").rstrip("."))
-            except ValueError:
-                pass
-        if not any(c in allowed or _normalize_token(c) in allowed for c in candidates):
-            issues.append(ValidationIssue("ERROR", f"数值未在事实块中：{raw}"))
+        ctx = text[max(0, m.start() - 15) : m.end() + 15].replace("\n", " ")
+        issues.append(
+            ValidationIssue("ERROR", f"数值未在事实块中：{raw}（上下文：…{ctx}…）")
+        )
 
     for word in BANNED_WORDS:
         if word in text:

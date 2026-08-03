@@ -209,6 +209,71 @@ async def write_commentary(facts: dict[str, Any]) -> str:
     return text.strip()
 
 
+async def revise_commentary(facts: dict[str, Any], md: str, errors: list[str]) -> str:
+    """One-shot LLM revision after validation failure."""
+    try:
+        role = get_role("stock_commentator")
+    except KeyError as exc:
+        raise RuntimeError("未找到 stock_commentator 角色，请检查 agents/stock_commentator.yaml") from exc
+
+    facts_json = json.dumps(facts, ensure_ascii=False, indent=2)
+    err_block = "\n".join(f"- {e}" for e in errors)
+    user_msg = (
+        "请根据以下事实块 JSON 修订已有 Markdown 股评。\n"
+        "以下为校验错误清单，请仅修改违规之处（删除或改用事实块中的数值），"
+        "保持其余内容与结构不变：\n"
+        f"{err_block}\n\n"
+        f"原稿：\n```markdown\n{md}\n```\n\n"
+        f"事实块：\n```json\n{facts_json}\n```"
+    )
+    messages = [
+        {"role": "system", "content": role.system_prompt or ""},
+        {"role": "user", "content": user_msg},
+    ]
+    provider = ModelProvider()
+    try:
+        text = await provider.complete_text(messages, temperature=0.2, max_tokens=4096)
+    except ModelProviderError as exc:
+        raise RuntimeError(str(exc)) from exc
+    if AI_LABEL not in text:
+        text = f"{AI_LABEL}\n\n{text}"
+    if DISCLAIMER not in text:
+        text = f"{text}\n\n{DISCLAIMER}"
+    return text.strip()
+
+
+async def _validate_with_revision(
+    run_id: str,
+    md: str,
+    facts: dict[str, Any],
+    *,
+    title: str,
+) -> tuple[str, bool, str]:
+    """Validate commentary; on failure attempt one LLM revision."""
+    v = validate.validate_commentary(md, facts)
+    if v.ok:
+        return md, True, ""
+
+    if not md.strip():
+        return md, False, "; ".join(v.errors)
+
+    try:
+        md_rev = await revise_commentary(facts, md, v.errors)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("commentary revision failed run=%s: %s", run_id, exc)
+        return md, False, "; ".join(v.errors)
+
+    await store.update_run(run_id, article_md=md_rev)
+    v2 = validate.validate_commentary(md_rev, facts)
+    if v2.ok:
+        rev_title = title if title.startswith("[已修订] ") else f"[已修订] {title}"
+        await store.update_run(run_id, title=rev_title)
+        return md_rev, True, ""
+
+    combined = "; ".join(v.errors) + " | 修订后: " + "; ".join(v2.errors)
+    return md_rev, False, combined
+
+
 def _build_title(facts: dict[str, Any]) -> str:
     d = str(facts.get("pub_date") or "")
     n = int(facts.get("n_bullish") or 0)
@@ -306,10 +371,16 @@ async def run_pipeline(
 
         if start == "written":
             assert md is not None
-            v = validate.validate_commentary(md, facts)
-            if not v.ok:
-                return await _fail(run_id, "validated", "; ".join(v.errors))
-            await store.update_run(run_id, status="validated", error=None)
+            if not title:
+                title = _build_title(facts)
+            md, validated, val_err = await _validate_with_revision(
+                run_id, md, facts, title=title
+            )
+            if not validated:
+                return await _fail(run_id, "validated", val_err)
+            await store.update_run(
+                run_id, status="validated", article_md=md, error=None
+            )
             start = "validated"
 
         if start == "validated":

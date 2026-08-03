@@ -36,13 +36,16 @@ def _sample_facts() -> dict:
 
 def _valid_md(facts: dict | None = None) -> str:
     facts = facts or _sample_facts()
+    pub = str(facts.get("pub_date") or "2026-07-29")
+    hr_pct = facts.get("yesterday_hit_rate_pct") or "75.0%"
+    sym = (facts.get("stocks") or [{}])[0].get("symbol", "600519")
     body = (
         f"{AI_LABEL}\n\n"
         f"## 今日概览\n\n"
-        f"2026-07-29 系统今日标记看多 {facts['n_bullish']} 只。"
-        f"昨日预测命中 {facts['yesterday_hits']} 次，命中率 75.0%。"
-        f"沪深300涨跌幅 -0.42%。\n\n"
-        f"## 600519 贵州茅台\n\n"
+        f"{pub} 系统今日标记看多 {facts['n_bullish']} 只。"
+        f"昨日预测命中 {facts['yesterday_hits']} 次，命中率 {hr_pct}。"
+        f"沪深300涨跌幅 {facts.get('csi300_chg_pct', -0.42)}%。\n\n"
+        f"## {sym} 贵州茅台\n\n"
         f"白酒Ⅱ行业，收盘价 1308.0，涨跌幅 -1.47%，composite 得分 0.83，"
         f"主力净流入占比 2.1%，近20日 T+1 命中率 58.0%。\n\n"
         f"## 风险与失效条件\n\n"
@@ -56,6 +59,44 @@ def _valid_md(facts: dict | None = None) -> str:
 
 
 class ValidateCommentaryTests(unittest.TestCase):
+    def _number_errors(self, result: validate.ValidationResult) -> list[str]:
+        return [e for e in result.errors if "数值未在事实块" in e]
+
+    def test_date_zero_pad_no_false_positive(self) -> None:
+        facts = _sample_facts()
+        facts["pub_date"] = "2026-08-03"
+        md = _valid_md(facts) + "\n另记日期形式 08月03日。"
+        result = validate.validate_commentary(md, facts)
+        self.assertEqual(self._number_errors(result), [])
+
+    def test_hit_rate_one_as_percent_and_decimal(self) -> None:
+        facts = _sample_facts()
+        facts["yesterday_hit_rate"] = 1.0
+        facts["yesterday_hit_rate_pct"] = "100.0%"
+        md = _valid_md(facts).replace("100.0%", "100%")
+        md = md.replace("命中率 100%", "命中率 1.0")
+        result = validate.validate_commentary(md, facts)
+        self.assertEqual(self._number_errors(result), [])
+
+    def test_time_not_counted_as_number(self) -> None:
+        md = _valid_md() + "\n数据截至 16:38 收盘。"
+        result = validate.validate_commentary(md, _sample_facts())
+        self.assertFalse(any("数值未在事实块中：38" in e for e in self._number_errors(result)))
+        self.assertFalse(any("数值未在事实块中：16" in e for e in self._number_errors(result)))
+
+    def test_index_noun_not_counted_as_number(self) -> None:
+        md = _valid_md().replace("沪深300涨跌幅", "沪深300 收跌")
+        result = validate.validate_commentary(md, _sample_facts())
+        self.assertFalse(any("数值未在事实块中：300" in e for e in self._number_errors(result)))
+
+    def test_hallucinated_turnover_still_blocked_with_context(self) -> None:
+        md = _valid_md() + "\n该股换手率 0.62%，属幻觉指标。"
+        result = validate.validate_commentary(md, _sample_facts())
+        self.assertFalse(result.ok)
+        num_errs = self._number_errors(result)
+        self.assertTrue(any("0.62%" in e for e in num_errs))
+        self.assertTrue(any("上下文" in e for e in num_errs))
+
     def test_number_provenance_blocks_unknown(self) -> None:
         md = _valid_md().replace("1308.0", "9999.9")
         result = validate.validate_commentary(md, _sample_facts())

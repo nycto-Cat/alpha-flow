@@ -17,6 +17,11 @@ type PublishRun = {
   updated_at: string | null;
 };
 
+type RunDetail = PublishRun & {
+  article_md?: string | null;
+  article_html?: string | null;
+};
+
 type ConfigStatus = {
   wechat_appid_configured: boolean;
   wechat_appsecret_configured: boolean;
@@ -46,6 +51,15 @@ function modeBadge(mode: string | null) {
   return <Badge tone="muted">{mode}</Badge>;
 }
 
+function parseValidationErrors(error: string | null | undefined): string[] {
+  if (!error) return [];
+  const body = error.replace(/^\[[^\]]+\]\s*/, "");
+  return body
+    .split(/\s*\|\s*修订后:\s*|\s*;\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 export function DailyCommentaryPanel() {
   const [runs, setRuns] = useState<PublishRun[]>([]);
   const [total, setTotal] = useState(0);
@@ -55,7 +69,7 @@ export function DailyCommentaryPanel() {
   const [error, setError] = useState<string | null>(null);
   const [config, setConfig] = useState<ConfigStatus | null>(null);
   const [previewId, setPreviewId] = useState<string | null>(null);
-  const [previewHtml, setPreviewHtml] = useState<string>("");
+  const [previewDetail, setPreviewDetail] = useState<RunDetail | null>(null);
   const [shots, setShots] = useState<{ name: string; url: string }[]>([]);
   const [busy, setBusy] = useState(false);
 
@@ -122,15 +136,14 @@ export function DailyCommentaryPanel() {
 
   const openPreview = async (id: string) => {
     setPreviewId(id);
-    setPreviewHtml("");
+    setPreviewDetail(null);
     setShots([]);
     const [detailRes, shotsRes] = await Promise.all([
       fetch(`/api/publish/runs/${id}`),
       fetch(`/api/publish/runs/${id}/shots`),
     ]);
     if (detailRes.ok) {
-      const d = await detailRes.json();
-      setPreviewHtml(d.article_html || "<p>无 HTML 预览</p>");
+      setPreviewDetail(await detailRes.json());
     }
     if (shotsRes.ok) {
       const s = await shotsRes.json();
@@ -139,8 +152,15 @@ export function DailyCommentaryPanel() {
   };
 
   const copyHtml = async () => {
-    if (!previewHtml) return;
-    await navigator.clipboard.writeText(previewHtml);
+    const html = previewDetail?.article_html;
+    if (!html) return;
+    await navigator.clipboard.writeText(html);
+  };
+
+  const copyMd = async () => {
+    const md = previewDetail?.article_md;
+    if (!md) return;
+    await navigator.clipboard.writeText(md);
   };
 
   const wechatLogin = async () => {
@@ -187,6 +207,12 @@ export function DailyCommentaryPanel() {
     }
     return null;
   };
+
+  const previewHtml = previewDetail?.article_html?.trim() || "";
+  const previewMd = previewDetail?.article_md?.trim() || "";
+  const validationErrors = parseValidationErrors(previewDetail?.error);
+  const showHtmlPreview = previewHtml.length > 0;
+  const showMdFallback = !showHtmlPreview && previewMd.length > 0;
 
   return (
     <div className="flex flex-col gap-4">
@@ -269,15 +295,22 @@ export function DailyCommentaryPanel() {
 
       <Drawer
         open={!!previewId}
-        title="股评 HTML 预览"
+        title={showMdFallback ? "股评原稿预览" : "股评 HTML 预览"}
         onClose={() => setPreviewId(null)}
         width={720}
       >
         <div className="flex flex-col gap-3">
           <div className="flex gap-2">
-            <Button size="sm" onClick={() => void copyHtml()}>
-              复制 HTML
-            </Button>
+            {showHtmlPreview ? (
+              <Button size="sm" onClick={() => void copyHtml()}>
+                复制 HTML
+              </Button>
+            ) : null}
+            {showMdFallback ? (
+              <Button size="sm" onClick={() => void copyMd()}>
+                复制 Markdown
+              </Button>
+            ) : null}
           </div>
           {shots.length > 0 ? (
             <div className="text-[12px] text-muted">
@@ -289,12 +322,37 @@ export function DailyCommentaryPanel() {
               ))}
             </div>
           ) : null}
-          <iframe
-            title="preview"
-            className="h-[70vh] w-full rounded border border-line bg-white"
-            srcDoc={previewHtml}
-            sandbox="allow-same-origin"
-          />
+          {showHtmlPreview ? (
+            <iframe
+              title="preview"
+              className="h-[70vh] w-full rounded border border-line bg-white"
+              srcDoc={previewHtml}
+              sandbox="allow-same-origin"
+            />
+          ) : null}
+          {showMdFallback ? (
+            <>
+              <Banner tone="warn">
+                <span>校验未通过，以下为未排版原稿</span>
+              </Banner>
+              {validationErrors.length > 0 ? (
+                <div className="rounded border border-line bg-panel p-3">
+                  <p className="mb-2 text-[12px] font-semibold text-ink">校验错误</p>
+                  <ul className="list-disc space-y-1 pl-4 text-[12px] text-muted">
+                    {validationErrors.map((msg) => (
+                      <li key={msg}>{msg}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+              <pre className="max-h-[60vh] overflow-auto rounded border border-line bg-elevated p-3 text-[12px] leading-relaxed text-ink whitespace-pre-wrap">
+                {previewMd}
+              </pre>
+            </>
+          ) : null}
+          {!showHtmlPreview && !showMdFallback ? (
+            <p className="text-[13px] text-muted">暂无内容</p>
+          ) : null}
         </div>
       </Drawer>
     </div>
