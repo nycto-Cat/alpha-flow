@@ -84,7 +84,7 @@ async def api_quotes(
 @router.get("/plugins")
 async def api_list_plugins() -> dict[str, Any]:
     get_plugins()  # ensure tools synced
-    items = list_plugins_public()
+    items = await asyncio.to_thread(list_plugins_public)
     by_cat: dict[str, list[dict[str, Any]]] = {}
     for it in items:
         by_cat.setdefault(it["category"], []).append(it)
@@ -105,12 +105,12 @@ async def api_plugin_health(name: str) -> dict[str, Any]:
     if p is None:
         raise HTTPException(404, "plugin not found")
     try:
-        ok = p.healthcheck()
+        ok = await asyncio.to_thread(p.healthcheck)
         err = None
     except Exception as exc:  # noqa: BLE001
         ok = False
         err = str(exc)
-    fr = p.freshness()
+    fr = await asyncio.to_thread(p.freshness)
     return {
         "name": name,
         "ok": ok,
@@ -130,7 +130,7 @@ async def api_qlib_bridge_update() -> dict[str, Any]:
     from server.plugins.qlib_bridge import update_dataset_incremental
 
     result = await asyncio.to_thread(update_dataset_incremental)
-    fr = p.freshness()
+    fr = await asyncio.to_thread(p.freshness)
     return {
         "name": "qlib_bridge",
         "ok": bool(result.get("ok")),
@@ -144,7 +144,7 @@ async def api_qlib_bridge_update() -> dict[str, Any]:
 @router.get("/freshness")
 async def api_freshness() -> dict[str, Any]:
     """Dashboard top bar + plugins page shared freshness view."""
-    cats = freshness_by_category()
+    cats = await asyncio.to_thread(freshness_by_category)
     # Merge PG data_source_status if present (from freshness job)
     factory = get_session_factory()
     async with factory() as db:

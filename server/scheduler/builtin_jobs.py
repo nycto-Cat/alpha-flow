@@ -209,7 +209,7 @@ async def job_freshness_scan(job_id: str, **_kw: Any) -> dict[str, Any]:
     get_plugins()
     settings = get_settings()
     now = datetime.now(timezone.utc)
-    reports = collect_freshness()
+    reports = await asyncio.to_thread(collect_freshness)
     stale = 0
     down_alerts: list[str] = []
     factory = get_session_factory()

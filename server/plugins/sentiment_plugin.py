@@ -147,38 +147,29 @@ async def _load_sentiment_rows(code: str, *, days: int) -> list[Any]:
         )
 
 
-async def _knowledge_count() -> int:
+def _knowledge_count_sync() -> int:
     from sqlalchemy import func, select
 
-    from server.storage.db import get_session_factory
+    from server.storage.db_sync import sync_session
     from server.storage.models import KnowledgeItem
 
-    factory = get_session_factory()
-    async with factory() as db:
-        return int(
-            (
-                await db.execute(select(func.count()).select_from(KnowledgeItem))
-            ).scalar_one()
-            or 0
-        )
+    with sync_session() as db:
+        return int(db.scalar(select(func.count()).select_from(KnowledgeItem)) or 0)
 
 
-async def _max_news_ingested_at() -> datetime | None:
+def _max_news_ingested_at_sync() -> datetime | None:
     from sqlalchemy import func, select
 
-    from server.storage.db import get_session_factory
+    from server.storage.db_sync import sync_session
     from server.storage.models import KnowledgeItem
 
-    factory = get_session_factory()
-    async with factory() as db:
-        return (
-            await db.execute(
-                select(func.max(KnowledgeItem.ingested_at)).where(
-                    KnowledgeItem.status == "active",
-                    KnowledgeItem.source_type.in_(NEWS_SOURCE_TYPES),
-                )
+    with sync_session() as db:
+        return db.scalar(
+            select(func.max(KnowledgeItem.ingested_at)).where(
+                KnowledgeItem.status == "active",
+                KnowledgeItem.source_type.in_(NEWS_SOURCE_TYPES),
             )
-        ).scalar_one_or_none()
+        )
 
 
 def query_sentiment(symbol: str | None = None, days: int = 7, **_kw: Any) -> ToolResult:
@@ -392,13 +383,13 @@ class MarketSentimentPlugin(AlphaFlowPlugin):
         try:
             from server.storage.models import KnowledgeItem  # noqa: F401
 
-            return _run_async(_knowledge_count) > 0
+            return _knowledge_count_sync() > 0
         except Exception:  # noqa: BLE001
             return False
 
     def freshness(self) -> FreshnessReport:
         try:
-            latest = _run_async(_max_news_ingested_at)
+            latest = _max_news_ingested_at_sync()
         except Exception as exc:  # noqa: BLE001
             return FreshnessReport(
                 source="plugin.market_sentiment",

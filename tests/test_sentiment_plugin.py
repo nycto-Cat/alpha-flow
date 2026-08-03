@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -117,12 +117,12 @@ class SentimentPluginTests(unittest.TestCase):
     def test_healthcheck_requires_rows(self) -> None:
         plugin = MarketSentimentPlugin()
         with patch(
-            "server.plugins.sentiment_plugin._run_async",
+            "server.plugins.sentiment_plugin._knowledge_count_sync",
             return_value=0,
         ):
             self.assertFalse(plugin.healthcheck())
         with patch(
-            "server.plugins.sentiment_plugin._run_async",
+            "server.plugins.sentiment_plugin._knowledge_count_sync",
             return_value=3,
         ):
             self.assertTrue(plugin.healthcheck())
@@ -130,12 +130,25 @@ class SentimentPluginTests(unittest.TestCase):
     def test_freshness_down_when_empty(self) -> None:
         plugin = MarketSentimentPlugin()
         with patch(
-            "server.plugins.sentiment_plugin._run_async",
+            "server.plugins.sentiment_plugin._max_news_ingested_at_sync",
             return_value=None,
         ):
             fr = plugin.freshness()
         self.assertEqual(fr.status, "down")
         self.assertIn("无数据", fr.detail)
+
+    def test_freshness_sync_no_inline_bridge_error(self) -> None:
+        """Direct sync freshness() must not hit loopref inline-bridge guard."""
+        plugin = MarketSentimentPlugin()
+        recent = datetime.now(timezone.utc) - timedelta(hours=2)
+        with patch(
+            "server.plugins.sentiment_plugin._max_news_ingested_at_sync",
+            return_value=recent,
+        ):
+            fr = plugin.freshness()
+        self.assertEqual(fr.status, "fresh")
+        self.assertNotIn("内联桥接", fr.detail or "")
+        self.assertIn("最新新闻", fr.detail or "")
 
 
 if __name__ == "__main__":
