@@ -22,8 +22,8 @@ const wsProxy = {
   proxyTimeout: PROXY_TIMEOUT_MS,
 };
 
-/** Hostnames allowed when accessing dev/preview via reverse proxy or custom DNS. */
-const allowedHosts = [".alycat.cn", "alycat.cn", "localhost", "192.168.3.14"];
+/** Allow dev/preview from any Host (IP, domain, reverse proxy). */
+const allowedHosts = true;
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
