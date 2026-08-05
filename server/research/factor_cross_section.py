@@ -21,6 +21,9 @@ sched_log = logging.getLogger("alphaflow.scheduler")
 ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT_PATH = ROOT / "data" / "backfill_factor_cross_section.checkpoint.json"
 
+# Composite scoring drops factors with fewer symbols after winsorize-zscore.
+MIN_CROSS_SECTION_SYMBOLS = 10
+
 _sync_engine = None
 _SyncSession = None
 
@@ -199,7 +202,9 @@ def load_factor_cross_sections_for_day(
             if cs:
                 result[fid] = cs
 
-    missing = [f for f in factors if len(result.get(str(f["id"]), {})) < 10]
+    missing = [
+        f for f in factors if len(result.get(str(f["id"]), {})) < MIN_CROSS_SECTION_SYMBOLS
+    ]
     if missing:
         computed = compute_cross_sections_via_preload(
             missing, start=trade_date, end=trade_date, universe=uni
@@ -317,6 +322,52 @@ def coverage_stats_sync(
     }
 
 
+def purge_thin_cross_sections_sync(
+    *,
+    start: date,
+    end: date,
+    universe: str,
+    max_symbols: int = MIN_CROSS_SECTION_SYMBOLS - 1,
+) -> dict[str, Any]:
+    """Delete cached cross-sections where distinct symbols per day <= max_symbols (stub poison)."""
+    from sqlalchemy import delete
+
+    uni = normalize_universe(universe)
+    Session = _sync_session_factory()
+    purged_dates: list[str] = []
+    with Session() as db:
+        rows = db.execute(
+            select(
+                FactorCrossSectionValue.trade_date,
+                func.count(func.distinct(FactorCrossSectionValue.symbol)).label("n_symbols"),
+            )
+            .where(
+                FactorCrossSectionValue.trade_date >= start,
+                FactorCrossSectionValue.trade_date <= end,
+                FactorCrossSectionValue.universe == uni,
+            )
+            .group_by(FactorCrossSectionValue.trade_date)
+        ).all()
+        for trade_date, n_symbols in rows:
+            if int(n_symbols) <= max_symbols:
+                db.execute(
+                    delete(FactorCrossSectionValue).where(
+                        FactorCrossSectionValue.trade_date == trade_date,
+                        FactorCrossSectionValue.universe == uni,
+                    )
+                )
+                purged_dates.append(trade_date.isoformat())
+        db.commit()
+    return {
+        "universe": uni,
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "max_symbols": max_symbols,
+        "purged_dates": purged_dates,
+        "purged_days": len(purged_dates),
+    }
+
+
 def run_backfill(
     *,
     start: date,
@@ -378,8 +429,17 @@ def run_backfill(
         try:
             day_cs = extract_day_cross_section(panels, trade_date=d)
             non_empty = {fid: cs for fid, cs in day_cs.items() if cs}
+            max_syms = max((len(cs) for cs in non_empty.values()), default=0)
             if not non_empty:
                 msg = "all factors empty for day"
+                failed[day_key] = msg
+                skipped.append({"date": day_key, "reason": msg})
+                sched_log.warning("factor_cs backfill skip %s: %s", day_key, msg)
+            elif max_syms < MIN_CROSS_SECTION_SYMBOLS:
+                msg = (
+                    f"insufficient symbols (max={max_syms}, need>={MIN_CROSS_SECTION_SYMBOLS}); "
+                    "check QLIB_DATA_DIR and scripts/qlib_data_build.py"
+                )
                 failed[day_key] = msg
                 skipped.append({"date": day_key, "reason": msg})
                 sched_log.warning("factor_cs backfill skip %s: %s", day_key, msg)

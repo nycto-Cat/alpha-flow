@@ -605,17 +605,32 @@ def query_dataset_features(
                     if "label" not in r and "fwd_ret" not in r:
                         pass
                     panel.append({k: (None if (isinstance(v, float) and pd.isna(v)) else v) for k, v in r.items()})
+            elif ok:
+                mode = "qlib_empty"
+                panel = []
+                msg = "empty D.features"
+                logger.warning(
+                    "query_dataset_features: qlib returned no rows for %s %s→%s",
+                    inst_arg,
+                    start_d,
+                    end_d,
+                )
             else:
                 raise RuntimeError("empty D.features")
         else:
             raise RuntimeError(msg)
     except Exception as exc:  # noqa: BLE001
-        logger.info("query_dataset_features stub path: %s", exc)
-        mode = "stub"
-        source = f"{source}.stub"
-        insts = _normalize_instruments(instruments)
-        panel = _synthetic_panel(instruments=insts, fields=field_list, start=start_d, end=end_d)
         msg = str(exc)
+        if ok:
+            mode = "qlib_error"
+            panel = []
+            logger.warning("query_dataset_features qlib_error: %s", exc)
+        else:
+            logger.info("query_dataset_features stub path: %s", exc)
+            mode = "stub"
+            source = f"{source}.stub"
+            insts = _normalize_instruments(instruments)
+            panel = _synthetic_panel(instruments=insts, fields=field_list, start=start_d, end=end_d)
 
     coverage_end = end_d
     if panel:

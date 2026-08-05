@@ -575,26 +575,40 @@ def build_composite_day_context(
     factor_zs: dict[str, dict[str, float]] = {}
     meta_by_id = {f["id"]: f for f in factors}
     uni = universe or "CSI300"
-    from server.research.factor_cross_section import load_factor_cross_sections_for_day
+    from server.research.factor_cross_section import (
+        MIN_CROSS_SECTION_SYMBOLS,
+        load_factor_cross_sections_for_day,
+    )
 
     raw_by_id = load_factor_cross_sections_for_day(
         factors, trade_date=score_day, universe=uni, prefer_db=True, write_through=False
     )
+
+    max_raw_syms = 0
     for f in factors:
         raw = raw_by_id.get(f["id"]) or {}
+        max_raw_syms = max(max_raw_syms, len(raw))
         z = winsorize_zscore(raw)
-        if z is None or len(z) < 10:
+        if z is None or len(z) < MIN_CROSS_SECTION_SYMBOLS:
             logger.warning(
-                "因子 %s 当日截面无效（std=0/全空），已剔除",
+                "因子 %s 当日截面无效（std=0/全空/标的<%s），已剔除",
                 f.get("name") or f["id"],
+                MIN_CROSS_SECTION_SYMBOLS,
             )
             continue
         factor_zs[f["id"]] = z
 
     if not factor_zs:
+        reason = "所有有效因子当日截面为空"
+        if max_raw_syms < MIN_CROSS_SECTION_SYMBOLS:
+            reason += (
+                f"（最大截面仅 {max_raw_syms} 只，需≥{MIN_CROSS_SECTION_SYMBOLS}；"
+                "多为 Qlib 未就绪时的 stub 回填，请确认 QLIB_DATA_DIR 为 Linux 路径并运行 "
+                "scripts/qlib_data_build.py --full，再 scripts/backfill_factor_cross_section.py --reset-checkpoint）"
+            )
         return {
             "ok": False,
-            "reason": "所有有效因子当日截面为空",
+            "reason": reason,
             "score_day": score_day,
             "factors": factors,
             "meta_by_id": meta_by_id,

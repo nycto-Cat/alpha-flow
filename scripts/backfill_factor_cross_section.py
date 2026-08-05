@@ -50,6 +50,11 @@ def main(argv: list[str] | None = None) -> int:
         help="忽略断点，重新回填全部日期",
     )
     parser.add_argument(
+        "--purge-thin",
+        action="store_true",
+        help="回填前删除截面标的数≤9 的缓存（Qlib stub 污染）",
+    )
+    parser.add_argument(
         "--migrate",
         action="store_true",
         help="运行前执行 alembic upgrade head",
@@ -90,7 +95,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.factors and args.factors.lower() != "all":
         factor_ids = [x.strip() for x in args.factors.split(",") if x.strip()]
 
-    from server.research.factor_cross_section import run_backfill
+    from server.research.factor_cross_section import purge_thin_cross_sections_sync, run_backfill
+
+    if args.purge_thin:
+        purge = purge_thin_cross_sections_sync(start=start_d, end=end_d, universe=args.universe)
+        print(json.dumps({"purge": purge}, ensure_ascii=False, indent=2, default=str))
 
     result = run_backfill(
         start=start_d,
