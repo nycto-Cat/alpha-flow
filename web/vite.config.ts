@@ -23,7 +23,7 @@ const wsProxy = {
 };
 
 /** Hostnames allowed when accessing dev/preview via reverse proxy or custom DNS. */
-const allowedHosts = [".alycat.cn", "alycat.cn", "localhost", "127.0.0.1"];
+const allowedHosts = [".alycat.cn", "alycat.cn", "localhost", "192.168.3.14"];
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
