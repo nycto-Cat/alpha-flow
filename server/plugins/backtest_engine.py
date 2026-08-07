@@ -17,12 +17,7 @@ import numpy as np
 import pandas as pd
 
 from server.core.tools import ToolResult
-from server.market.qlib_benchmark import (
-    HS300_QLIB,
-    coverage_bounds,
-    ensure_hs300_benchmark,
-    resolve_backtest_instruments,
-)
+from server.market.qlib_const import HS300_QLIB
 from server.plugins.base import AlphaFlowPlugin, FreshnessReport, PluginSpec, Tool, ToolHandler
 from server.plugins.qlib_bridge import calendar_coverage, ensure_qlib_init
 
@@ -110,6 +105,8 @@ def _risk_metric(df: pd.DataFrame | None, key: str, default: float = 0.0) -> flo
 
 
 def _assert_coverage(start: date, end: date) -> tuple[date, date]:
+    from server.market.qlib_benchmark import coverage_bounds
+
     first, last = coverage_bounds()
     if first is None or last is None:
         raise RuntimeError("Qlib 数据覆盖未知：请先运行 scripts/qlib_data_build.py --full")
@@ -384,6 +381,8 @@ def _run_qlib_topk_backtest(
     if not ok:
         raise RuntimeError(f"qlib init failed: {msg}")
 
+    from server.market.qlib_benchmark import ensure_hs300_benchmark
+
     bench_info = ensure_hs300_benchmark()
     if not bench_info.get("ok") and benchmark == HS300_QLIB:
         raise RuntimeError(f"沪深300基准不可用：{bench_info.get('error')}")
@@ -475,6 +474,8 @@ def run_factor_backtest(
                 end_clamped_from.isoformat(),
                 end_d.isoformat(),
             )
+        from server.market.qlib_benchmark import resolve_backtest_instruments
+
         instruments = resolve_backtest_instruments(uni)
         if not instruments:
             raise RuntimeError(f"股票池为空（universe={uni}）")

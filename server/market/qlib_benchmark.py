@@ -10,12 +10,21 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from server.plugins.qlib_bridge import data_dir, ensure_qlib_init
+from server.market.qlib_const import HS300_AK, HS300_QLIB
 
 logger = logging.getLogger(__name__)
 
-HS300_QLIB = "SH000300"
-HS300_AK = "sh000300"
+
+def _data_dir():
+    from server.plugins.qlib_bridge import data_dir
+
+    return data_dir()
+
+
+def _ensure_qlib_init(*, force: bool = False):
+    from server.plugins.qlib_bridge import ensure_qlib_init
+
+    return ensure_qlib_init(force=force)
 
 
 def _read_calendar(root: Path) -> list[pd.Timestamp]:
@@ -57,10 +66,10 @@ def _write_field_bin(
 
 def ensure_hs300_benchmark(*, force: bool = False) -> dict[str, Any]:
     """Fetch 沪深300 via akshare and dump close/open/high/low/volume bins if missing."""
-    ok, msg = ensure_qlib_init()
+    ok, msg = _ensure_qlib_init()
     if not ok:
         return {"ok": False, "error": msg}
-    root = data_dir()
+    root = _data_dir()
     if root is None:
         return {"ok": False, "error": "QLIB_DATA_DIR 未配置"}
     feat_dir = root / "features" / "sh000300"
@@ -121,7 +130,7 @@ def ensure_hs300_benchmark(*, force: bool = False) -> dict[str, Any]:
         inst_path.write_text(line + "\n", encoding="utf-8")
 
     # Force re-init so provider picks up new bins
-    ensure_qlib_init(force=True)
+    _ensure_qlib_init(force=True)
     return {
         "ok": True,
         "cached": False,
@@ -133,7 +142,7 @@ def ensure_hs300_benchmark(*, force: bool = False) -> dict[str, Any]:
 
 def ensure_csi300_instruments(*, force: bool = False) -> dict[str, Any]:
     """Write instruments/csi300.txt from中证成分 if missing."""
-    root = data_dir()
+    root = _data_dir()
     if root is None:
         return {"ok": False, "error": "QLIB_DATA_DIR 未配置", "instruments": []}
     path = root / "instruments" / "csi300.txt"
@@ -177,13 +186,13 @@ def ensure_csi300_instruments(*, force: bool = False) -> dict[str, Any]:
     body = "\n".join(f"{s}\t{start_s}\t{end_s}" for s in present) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(body, encoding="utf-8")
-    ensure_qlib_init(force=True)
+    _ensure_qlib_init(force=True)
     return {"ok": True, "cached": False, "count": len(present), "instruments": present[:20]}
 
 
 def resolve_backtest_instruments(universe: str = "csi300") -> list[str]:
     """Return qlib instrument ids for backtest exchange codes=."""
-    ok, msg = ensure_qlib_init()
+    ok, msg = _ensure_qlib_init()
     if not ok:
         raise RuntimeError(msg)
     from qlib.data import D
